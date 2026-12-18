@@ -1,6 +1,7 @@
 #include "quant/core/fixed.hpp"
 
 #include <limits>
+#include <stdexcept>
 
 namespace quant::core {
 
@@ -68,6 +69,31 @@ std::optional<std::int64_t> from_double(double value, int exp) {
     if (!(scaled >= -0x1p63 && scaled < 0x1p63))
         return std::nullopt; // NaN 也走这里
     return static_cast<std::int64_t>(scaled);
+}
+
+namespace {
+std::int64_t narrow(__int128 v) {
+    if (v > std::numeric_limits<std::int64_t>::max() ||
+        v < std::numeric_limits<std::int64_t>::min())
+        throw std::overflow_error("金额超出 int64 范围");
+    return static_cast<std::int64_t>(v);
+}
+} // namespace
+
+std::int64_t mul_div_round(std::int64_t a, std::int64_t b, std::int64_t den) {
+    if (den <= 0)
+        throw std::invalid_argument("mul_div_round 的除数必须大于 0");
+    __int128 product = static_cast<__int128>(a) * b;
+    __int128 half = den / 2;
+    // C++ 的整数除法向 0 截断，所以正数加半个除数、负数减半个除数。
+    return narrow((product >= 0 ? product + half : product - half) / den);
+}
+
+Money notional(std::int64_t price_raw, int price_exp, std::int64_t qty_raw, int qty_exp) {
+    int shift = kMoneyExp - price_exp - qty_exp;
+    if (price_exp < 0 || qty_exp < 0 || shift < 0)
+        throw std::invalid_argument("price_exp + qty_exp 不能超过 8");
+    return narrow(static_cast<__int128>(price_raw) * qty_raw * pow10(shift));
 }
 
 } // namespace quant::core

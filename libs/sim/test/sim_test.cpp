@@ -1,0 +1,404 @@
+#include "quant/sim/sim.hpp"
+
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <random>
+
+#include <gtest/gtest.h>
+
+using namespace quant::core;
+using namespace quant::sim;
+
+namespace {
+
+constexpr std::int64_t kMin = 60'000'000'000;
+constexpr Money kUsd = kMoneyOne;
+
+// BTCUSDT 的样子：价格 1 位小数，数量 3 位小数。
+Instrument btc() {
+    Instrument i;
+    i.id = 1;
+    i.symbol = "BTCUSDT";
+    i.price_exp = 1;
+    i.qty_exp = 3;
+    i.tick = 1; // 0.1
+    i.lot = 1;  // 0.001
+    i.min_notional = 100 * kUsd;
+    i.maker_fee = 20'000; // 0.02%
+    i.taker_fee = 50'000; // 0.05%
+    i.slippage = 20'000;  // 2 个基点
+    i.half_spread_ticks = 1;
+    return i;
+}
+
+std::int64_t px(const char* text) {
+    return *parse_fixed(text, 1);
+}
+std::int64_t qty(const char* text) {
+    return *parse_fixed(text, 3);
+}
+Money usd(const char* text) {
+    return *parse_fixed(text, kMoneyExp);
+}
+
+Bar bar(std::int64_t minute, const char* o, const char* h, const char* l, const char* c) {
+    return {minute * kMin, px(o), px(h), px(l), px(c)};
+}
+
+OrderRequest order(std::uint64_t id, Side side, OrderKind kind, const char* price, const char* q) {
+    return {id, 1, side, kind, px(price), qty(q)};
+}
+
+struct Fixture {
+    Instrument info = btc();
+    Sim sim{{&info, 1}, {.initial_cash = 10'000 * kUsd}};
+    std::vector<ExecReport> out;
+
+    std::vector<ExecReport> take() { return std::exchange(out, {}); }
+};
+
+} // namespace
+
+// ---- 整数运算 ----
+
+TEST(Money, MulDivRoundsHalfAwayFromZero) {
+    EXPECT_EQ(mul_div_round(5, 1, 10), 1); // 0.5 → 1
+    EXPECT_EQ(mul_div_round(4, 1, 10), 0);
+    EXPECT_EQ(mul_div_round(-5, 1, 10), -1); // −0.5 → −1
+    EXPECT_EQ(mul_div_round(-4, 1, 10), 0);
+    EXPECT_EQ(mul_div_round(15, 1, 10), 2);
+    // 中间值超过 int64 也没关系，只要结果放得下
+    EXPECT_EQ(mul_div_round(4'000'000'000'000'000'000, 4, 8), 2'000'000'000'000'000'000);
+    EXPECT_THROW(mul_div_round(4'000'000'000'000'000'000, 4, 1), std::overflow_error);
+    EXPECT_THROW(mul_div_round(1, 1, 0), std::invalid_argument);
+}
+
+TEST(Money, NotionalIsExact) {
+    EXPECT_EQ(notional(px("67123.1"), 1, qty("0.015"), 3), usd("1006.8465"));
+    EXPECT_EQ(notional(px("67123.1"), 1, -qty("0.015"), 3), -usd("1006.8465"));
+    EXPECT_THROW(notional(1, 5, 1, 4), std::invalid_argument); // 5 + 4 > 8，会丢精度
+    EXPECT_THROW(notional(std::numeric_limits<std::int64_t>::max(), 0, 2, 0), std::overflow_error);
+}
+
+// 手续费和资金费的算法是「名义价值 × 费率，四舍五入到 10^-8」。
+// 期望值由 Python 的 Decimal（任意精度十进制）独立算出，不是用这里的代码反推的。
+TEST(Money, FeeMatchesIndependentDecimalArithmetic) {
+    struct Case {
+        std::int64_t price, qty, rate, expected;
+    };
+    const Case cases[] = {
+        {808019, -1, 10000, -808019},     {71517, -123, 1, -880},
+        {1442305, -7, -37519, 37879689},  {1016165, 99999, 20000, 203230967670},
+        {266627, -123, 17000, -55751706}, {1837171, -123, 10000, -225972033},
+        {972179, -1, -5000, 486090},      {291854, 1, 20000, 583708},
+        {836752, -1, 123457, -10330289},  {1508898, 123, -37519, -696331832},
+        {121018, 123, 50000, 74426070},   {1193257, 1, 1, 119},
+    };
+    for (const auto& c : cases)
+        EXPECT_EQ(mul_div_round(notional(c.price, 1, c.qty, 3), c.rate, kMoneyOne), c.expected)
+            << c.price << " " << c.qty << " " << c.rate;
+}
+
+// ---- 主动单 ----
+
+TEST(Ioc, FillsAtNextOpenPlusSlippageWithTakerFee) {
+    Fixture f;
+    f.sim.submit(order(1, Side::Buy, OrderKind::Ioc, "50100.0", "0.100"), 0, f.out);
+    EXPECT_EQ(f.take().at(0).status, OrderStatus::New);
+
+    f.sim.on_bar(1, bar(0, "50000.0", "50050.0", "49950.0", "50020.0"), f.out);
+    auto r = f.take();
+    ASSERT_EQ(r.size(), 1u);
+    // 开盘 50000，滑点 2 个基点 = 10，成交 50010.0
+    EXPECT_EQ(r[0].status, OrderStatus::Filled);
+    EXPECT_EQ(r[0].fill_price, px("50010.0"));
+    EXPECT_EQ(r[0].fill_qty, qty("0.100"));
+    EXPECT_FALSE(r[0].is_maker);
+    EXPECT_EQ(r[0].ts_ns, 0);
+    // 名义 5001，吃单费 0.05% = 2.5005
+    EXPECT_EQ(r[0].fee, usd("2.5005"));
+    EXPECT_EQ(f.sim.position(1), qty("0.100"));
+    EXPECT_EQ(f.sim.cash(), usd("10000") - usd("5001") - usd("2.5005"));
+    // 权益按收盘价 50020 计：持仓值 5002
+    EXPECT_EQ(f.sim.equity(), usd("10000") - usd("5001") - usd("2.5005") + usd("5002"));
+    EXPECT_EQ(f.sim.open_orders(), 0u);
+}
+
+TEST(Ioc, SellSlipsDownward) {
+    Fixture f;
+    f.sim.submit(order(1, Side::Sell, OrderKind::Ioc, "49000.0", "0.100"), 0, f.out);
+    f.sim.on_bar(1, bar(0, "50000.0", "50000.0", "50000.0", "50000.0"), f.out);
+    EXPECT_EQ(f.out.back().fill_price, px("49990.0"));
+    EXPECT_EQ(f.sim.position(1), -qty("0.100"));
+}
+
+TEST(Ioc, SlippedPriceIsRoundedAgainstUsToTheTick) {
+    Fixture f;       // 开盘 50001.3 × 0.0002 = 10.00026，四舍五入到 10.0；先用一个凑不整的开盘价
+    f.info.tick = 5; // tick 0.5
+    Sim sim{{&f.info, 1}, {.initial_cash = 10'000 * kUsd}};
+    sim.submit(order(1, Side::Buy, OrderKind::Ioc, "60000.0", "0.100"), 0, f.out);
+    sim.submit(order(2, Side::Sell, OrderKind::Ioc, "40000.0", "0.100"), 0, f.out);
+    sim.on_bar(1, bar(0, "50001.5", "50001.5", "50001.5", "50001.5"), f.out);
+    // 滑点 = 50001.5 × 0.0002 = 10.0003 → 10.0（raw 100）。买 50011.5 已在 tick 上；
+    EXPECT_EQ(f.out[2].fill_price, px("50011.5"));
+    EXPECT_EQ(f.out[3].fill_price, px("49991.5"));
+
+    f.out.clear();
+    f.info.slippage =
+        30'000;       // 3 个基点：50001.5 × 0.0003 = 15.00045 → 15.0，买 50016.5，卖 49986.5
+    f.info.tick = 20; // tick 2.0：买往上取到 50018.0，卖往下取到 49986.0
+    Sim sim2{{&f.info, 1}, {.initial_cash = 10'000 * kUsd}};
+    sim2.submit(order(1, Side::Buy, OrderKind::Ioc, "60000.0", "0.100"), 0, f.out);
+    sim2.submit(order(2, Side::Sell, OrderKind::Ioc, "40000.0", "0.100"), 0, f.out);
+    sim2.on_bar(1, bar(0, "50001.5", "50001.5", "50001.5", "50001.5"), f.out);
+    EXPECT_EQ(f.out[2].fill_price, px("50018.0"));
+    EXPECT_EQ(f.out[3].fill_price, px("49986.0"));
+}
+
+TEST(Ioc, CanceledWhenSlippedPriceIsWorseThanTheProtectionPrice) {
+    Fixture f;
+    f.sim.submit(order(1, Side::Buy, OrderKind::Ioc, "50009.9", "0.100"), 0,
+                 f.out); // 成交价会是 50010.0
+    f.sim.submit(order(2, Side::Buy, OrderKind::Ioc, "50010.0", "0.100"), 0,
+                 f.out); // 刚好等于，能成交
+    f.take();
+    f.sim.on_bar(1, bar(0, "50000.0", "50000.0", "50000.0", "50000.0"), f.out);
+    auto r = f.take();
+    ASSERT_EQ(r.size(), 2u);
+    EXPECT_EQ(r[0].status, OrderStatus::Canceled);
+    EXPECT_EQ(r[1].status, OrderStatus::Filled);
+    EXPECT_EQ(f.sim.position(1), qty("0.100"));
+    EXPECT_EQ(f.sim.open_orders(), 0u); // 没成交的主动单不留在场上
+}
+
+TEST(NoLookahead, OrderIsNotMatchedAgainstABarThatStartedBeforeIt) {
+    Fixture f;
+    // 第 0 分钟中途（30 秒）提交。第 0 分钟这根 K 线不能用来撮合它。
+    f.sim.submit(order(1, Side::Buy, OrderKind::Ioc, "60000.0", "0.100"), kMin / 2, f.out);
+    f.sim.submit(order(2, Side::Buy, OrderKind::PostOnly, "49000.0", "0.100"), kMin / 2, f.out);
+    f.take();
+    f.sim.on_bar(1, bar(0, "50000.0", "50000.0", "48000.0", "50000.0"), f.out);
+    EXPECT_TRUE(f.take().empty());
+    f.sim.on_bar(1, bar(1, "50000.0", "50000.0", "48000.0", "50000.0"), f.out);
+    EXPECT_EQ(f.take().size(), 2u);
+}
+
+// ---- 挂单 ----
+
+TEST(PostOnly, FillsOnlyWhenPriceTradesStrictlyThrough) {
+    Fixture f;
+    f.sim.on_bar(1, bar(0, "50000.0", "50000.0", "50000.0", "50000.0"), f.out);
+    f.sim.submit(order(1, Side::Buy, OrderKind::PostOnly, "49900.0", "0.100"), kMin, f.out);
+    f.sim.submit(order(2, Side::Sell, OrderKind::PostOnly, "50100.0", "0.100"), kMin, f.out);
+    f.take();
+
+    // 最低价刚好碰到 49900、最高价刚好碰到 50100：不算成交（排在我们前面的单子可能还没吃完）
+    f.sim.on_bar(1, bar(1, "50000.0", "50100.0", "49900.0", "50000.0"), f.out);
+    EXPECT_TRUE(f.take().empty());
+    EXPECT_EQ(f.sim.open_orders(), 2u);
+
+    // 多穿一个 tick：成交，按挂单价，收挂单费，时间记在这根 K 线结束
+    f.sim.on_bar(1, bar(2, "50000.0", "50100.1", "49899.9", "50000.0"), f.out);
+    auto r = f.take();
+    ASSERT_EQ(r.size(), 2u);
+    EXPECT_EQ(r[0].fill_price, px("49900.0"));
+    EXPECT_TRUE(r[0].is_maker);
+    EXPECT_EQ(r[0].fee, usd("0.998")); // 4990 × 0.02%
+    EXPECT_EQ(r[0].ts_ns, 3 * kMin);
+    EXPECT_EQ(r[1].fill_price, px("50100.0"));
+    EXPECT_EQ(f.sim.position(1), 0);
+    // 低买高卖赚 20，减两笔挂单费
+    EXPECT_EQ(f.sim.cash(), usd("10000") + usd("20") - usd("0.998") - usd("1.002"));
+}
+
+TEST(PostOnly, FillsAtItsOwnPriceEvenWhenTheBarGapsThrough) {
+    Fixture f;
+    f.sim.on_bar(1, bar(0, "50000.0", "50000.0", "50000.0", "50000.0"), f.out);
+    f.sim.submit(order(1, Side::Buy, OrderKind::PostOnly, "49900.0", "0.100"), kMin, f.out);
+    f.take();
+    f.sim.on_bar(1, bar(1, "49000.0", "49000.0", "48000.0", "48500.0"), f.out); // 直接跳空到下面
+    EXPECT_EQ(f.take().at(0).fill_price, px("49900.0"));
+}
+
+TEST(PostOnly, RejectedWhenItWouldCrossTheEstimatedBook) {
+    Fixture f;
+    f.sim.on_bar(1, bar(0, "50000.0", "50000.0", "50000.0", "50000.0"), f.out);
+    EXPECT_EQ(f.sim.bbo(1).bid, px("49999.9"));
+    EXPECT_EQ(f.sim.bbo(1).ask, px("50000.1"));
+    f.sim.submit(order(1, Side::Buy, OrderKind::PostOnly, "50000.1", "0.100"), kMin,
+                 f.out); // 碰到卖一
+    f.sim.submit(order(2, Side::Sell, OrderKind::PostOnly, "49999.9", "0.100"), kMin,
+                 f.out); // 碰到买一
+    f.sim.submit(order(3, Side::Buy, OrderKind::PostOnly, "50000.0", "0.100"), kMin,
+                 f.out); // 在价差里面，可以
+    auto r = f.take();
+    EXPECT_EQ(r[0].reason, RejectReason::WouldCross);
+    EXPECT_EQ(r[1].reason, RejectReason::WouldCross);
+    EXPECT_EQ(r[2].status, OrderStatus::New);
+}
+
+TEST(Cancel, RemovesARestingOrderAndRejectsUnknownOnes) {
+    Fixture f;
+    f.sim.submit(order(1, Side::Buy, OrderKind::PostOnly, "49900.0", "0.100"), 0, f.out);
+    f.sim.cancel(1, 1, f.out);
+    f.sim.cancel(1, 2, f.out);
+    auto r = f.take();
+    EXPECT_EQ(r[1].status, OrderStatus::Canceled);
+    EXPECT_EQ(r[2].reason, RejectReason::UnknownOrder);
+    f.sim.on_bar(1, bar(1, "49000.0", "49000.0", "48000.0", "48500.0"), f.out);
+    EXPECT_TRUE(f.take().empty());
+}
+
+// ---- 下单校验 ----
+
+TEST(Submit, RejectsOrdersThatBreakTheTradingRules) {
+    Fixture f;
+    f.info.tick = 5;
+    f.info.lot = 10;
+    Sim sim{{&f.info, 1}, {.initial_cash = 0}};
+    auto reason = [&](OrderRequest o) {
+        f.out.clear();
+        sim.submit(o, 0, f.out);
+        return f.out.at(0).reason;
+    };
+    auto ok = order(1, Side::Buy, OrderKind::PostOnly, "50000.0", "0.010");
+    auto with = [&](auto change) {
+        auto o = ok;
+        change(o);
+        return o;
+    };
+    EXPECT_EQ(reason(with([](auto& o) { o.instrument_id = 9; })), RejectReason::UnknownInstrument);
+    EXPECT_EQ(reason(with([](auto& o) { o.price = 500001; })),
+              RejectReason::BadPrice); // 不是 0.5 的倍数
+    EXPECT_EQ(reason(with([](auto& o) { o.price = 0; })), RejectReason::BadPrice);
+    EXPECT_EQ(reason(with([](auto& o) { o.qty = 15; })), RejectReason::BadQty); // 不是 0.010 的倍数
+    EXPECT_EQ(reason(with([](auto& o) { o.qty = -10; })), RejectReason::BadQty);
+    EXPECT_EQ(reason(with([](auto& o) { o.price = 50000; })),
+              RejectReason::BelowMinNotional); // 5000.0 × 0.01 = 50 < 100
+    EXPECT_EQ(reason(ok), RejectReason::None);
+    EXPECT_EQ(reason(ok), RejectReason::DuplicateId);
+}
+
+// ---- 资金费 ----
+
+TEST(Funding, LongsPayWhenTheRateIsPositive) {
+    Fixture f;
+    EXPECT_EQ(f.sim.on_funding(1, 10'000, px("50000.0")), 0); // 没有持仓
+    f.sim.submit(order(1, Side::Buy, OrderKind::Ioc, "60000.0", "0.100"), 0, f.out);
+    f.sim.on_bar(1, bar(0, "50000.0", "50000.0", "50000.0", "50000.0"), f.out);
+    Money before = f.sim.cash();
+    // 持仓 0.1 × 标记价 50000 = 5000，费率 0.01% → 付 0.5
+    EXPECT_EQ(f.sim.on_funding(1, 10'000, px("50000.0")), usd("0.5"));
+    EXPECT_EQ(f.sim.cash(), before - usd("0.5"));
+    // 费率为负：多头收钱
+    EXPECT_EQ(f.sim.on_funding(1, -10'000, px("50000.0")), -usd("0.5"));
+    EXPECT_EQ(f.sim.funding_paid(), 0);
+}
+
+TEST(Funding, ShortsReceiveWhenTheRateIsPositive) {
+    Fixture f;
+    f.sim.submit(order(1, Side::Sell, OrderKind::Ioc, "40000.0", "0.100"), 0, f.out);
+    f.sim.on_bar(1, bar(0, "50000.0", "50000.0", "50000.0", "50000.0"), f.out);
+    EXPECT_EQ(f.sim.on_funding(1, 10'000, px("50000.0")), -usd("0.5"));
+}
+
+// ---- 成本倍数 ----
+
+TEST(Config, FeeAndSlippageMultipliersScaleCosts) {
+    Fixture f;
+    Sim sim{{&f.info, 1},
+            {.initial_cash = 10'000 * kUsd, .fee_mult_bp = 20'000, .slip_mult_bp = 5'000}};
+    sim.submit(order(1, Side::Buy, OrderKind::Ioc, "60000.0", "0.100"), 0, f.out);
+    sim.on_bar(1, bar(0, "50000.0", "50000.0", "50000.0", "50000.0"), f.out);
+    EXPECT_EQ(f.out[1].fill_price, px("50005.0")); // 滑点减半：1 个基点
+    EXPECT_EQ(f.out[1].fee, usd("5.0005"));        // 手续费翻倍：5000.5 × 0.1%
+}
+
+// ---- 账本的守恒 ----
+
+// 随机下一串主动单，最后全部平掉。这时没有持仓，权益就等于现金，而且：
+//   现金 = 初始资金 + Σ卖出金额 − Σ买入金额 − Σ手续费
+// 右边用回报里的数字自己加一遍，必须和账本一分不差。
+TEST(Ledger, CashEqualsInitialPlusFlowsMinusFeesAfterRandomTrading) {
+    Fixture f;
+    std::mt19937_64 rng(7);
+    std::uniform_int_distribution<int> price(300'000, 900'000), size(1, 50), coin(0, 1);
+    Money flows = 0, fees = 0;
+    std::uint64_t id = 0;
+    for (int minute = 0; minute < 2'000; ++minute) {
+        auto side = coin(rng) ? Side::Buy : Side::Sell;
+        f.sim.submit({++id, 1, side, OrderKind::Ioc, side == Side::Buy ? 10'000'000 : 100'000,
+                      size(rng) * 10},
+                     minute * kMin, f.out);
+        std::int64_t p = price(rng);
+        f.sim.on_bar(1, {minute * kMin, p, p, p, p}, f.out);
+    }
+    std::int64_t pos = f.sim.position(1);
+    if (pos != 0) {
+        f.sim.submit({++id, 1, pos > 0 ? Side::Sell : Side::Buy, OrderKind::Ioc,
+                      pos > 0 ? 100'000 : 10'000'000, std::abs(pos)},
+                     2'000 * kMin, f.out);
+        f.sim.on_bar(1, {2'000 * kMin, 500'000, 500'000, 500'000, 500'000}, f.out);
+    }
+    int fills = 0;
+    for (const auto& r : f.out)
+        if (r.status == OrderStatus::Filled) {
+            ++fills;
+            Money value = notional(r.fill_price, 1, r.fill_qty, 3);
+            flows += r.side == Side::Sell ? value : -value;
+            fees += r.fee;
+        }
+    EXPECT_EQ(f.sim.position(1), 0);
+    EXPECT_EQ(f.sim.cash(), 10'000 * kUsd + flows - fees);
+    EXPECT_EQ(f.sim.equity(), f.sim.cash());
+    EXPECT_EQ(f.sim.fees_paid(), fees);
+    EXPECT_GE(fills, 2'000); // 每张单都成交了，不是被拒绝掉的
+}
+
+// 同一个价格买进再卖出：只亏手续费和两次滑点，一分不多。
+TEST(Ledger, RoundTripAtAFlatPriceLosesExactlyFeesAndSlippage) {
+    Fixture f;
+    f.sim.submit(order(1, Side::Buy, OrderKind::Ioc, "60000.0", "1.000"), 0, f.out);
+    f.sim.on_bar(1, bar(0, "50000.0", "50000.0", "50000.0", "50000.0"), f.out);
+    f.sim.submit(order(2, Side::Sell, OrderKind::Ioc, "40000.0", "1.000"), kMin, f.out);
+    f.sim.on_bar(1, bar(1, "50000.0", "50000.0", "50000.0", "50000.0"), f.out);
+    // 买 50010、卖 49990：滑点亏 20；手续费 25.005 + 24.995 = 50
+    EXPECT_EQ(f.sim.equity(), usd("10000") - usd("20") - usd("50"));
+}
+
+// ---- 品种信息 ----
+
+TEST(Refdata, LoadsFromJsonWithoutGoingThroughFloats) {
+    auto path = (std::filesystem::temp_directory_path() / "quant_refdata_test.json").string();
+    std::ofstream(path) << R"({"instruments":[{"id":1,"symbol":"BTCUSDT","price_exp":1,"qty_exp":3,
+        "tick":"0.1","lot":"0.001","min_notional":"100","maker_fee":"0.0002","taker_fee":"0.0005",
+        "slippage":"0.0002"}]})";
+    auto list = load_refdata(path);
+    ASSERT_EQ(list.size(), 1u);
+    EXPECT_EQ(list[0].tick, 1);
+    EXPECT_EQ(list[0].lot, 1);
+    EXPECT_EQ(list[0].min_notional, 100 * kUsd);
+    EXPECT_EQ(list[0].maker_fee, 20'000);
+    EXPECT_EQ(list[0].taker_fee, 50'000);
+    EXPECT_EQ(list[0].half_spread_ticks, 1);
+
+    std::ofstream(path) << R"({"instruments":[{"id":1,"symbol":"X","price_exp":1,"qty_exp":3,
+        "tick":"0.15","lot":"0.001","min_notional":"100","maker_fee":"0.0002","taker_fee":"0.0005","slippage":"0"}]})";
+    EXPECT_THROW(load_refdata(path), std::invalid_argument); // 0.15 用 1 位小数表示不了
+    std::remove(path.c_str());
+}
+
+TEST(Refdata, ValidateRejectsInconsistentInstruments) {
+    auto bad = [](auto change) {
+        Instrument i = btc();
+        change(i);
+        EXPECT_THROW(validate(i), std::invalid_argument);
+    };
+    validate(btc());
+    bad([](auto& i) { i.price_exp = 6; }); // 6 + 3 > 8
+    bad([](auto& i) { i.tick = 0; });
+    bad([](auto& i) { i.lot = -1; });
+    bad([](auto& i) { i.taker_fee = -1; });
+    bad([](auto& i) { i.half_spread_ticks = 0; });
+}

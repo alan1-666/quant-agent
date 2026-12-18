@@ -1,0 +1,58 @@
+#pragma once
+
+// 下单请求和回报。实盘、模拟盘、回测用同一组类型：成交模型只是把「交易所」换掉。
+
+#include <cstdint>
+#include <type_traits>
+
+#include "quant/core/fixed.hpp"
+
+namespace quant::core {
+
+enum class Side : std::uint8_t { Buy, Sell };
+
+enum class OrderKind : std::uint8_t {
+    PostOnly, // 只挂单：会立刻成交的话直接拒绝。一直挂到成交或被撤
+    Ioc,      // 立刻成交、剩余撤销。price 是保护价：买单最多付这个价，卖单最少收这个价
+};
+
+struct OrderRequest {
+    std::uint64_t cl_id{}; // 我们自己编的订单号
+    std::uint32_t instrument_id{};
+    Side side{};
+    OrderKind kind{};
+    std::int64_t price{}; // raw
+    std::int64_t qty{};   // raw，正数
+};
+
+enum class OrderStatus : std::uint8_t { New, Rejected, Filled, Canceled };
+
+enum class RejectReason : std::uint8_t {
+    None,
+    UnknownInstrument,
+    DuplicateId,
+    BadPrice, // 不是 tick 的整数倍，或者不是正数
+    BadQty,   // 不是 lot 的整数倍，或者不是正数
+    BelowMinNotional,
+    WouldCross,   // 只挂单的订单会立刻成交
+    UnknownOrder, // 撤一个不存在的订单
+};
+
+struct ExecReport {
+    std::int64_t ts_ns{};
+    std::uint64_t cl_id{};
+    std::uint32_t instrument_id{};
+    OrderStatus status{};
+    RejectReason reason{};
+    Side side{};
+    bool is_maker{};
+    std::int64_t fill_price{}; // raw；只有 Filled 时有意义
+    std::int64_t fill_qty{};   // raw
+    Money fee{};               // 正数是付出，负数是返佣
+    friend bool operator==(const ExecReport&, const ExecReport&) = default;
+};
+
+static_assert(std::is_trivially_copyable_v<OrderRequest> &&
+              std::is_trivially_copyable_v<ExecReport>);
+
+} // namespace quant::core

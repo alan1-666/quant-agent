@@ -1,5 +1,5 @@
 # core：定点数、列文件，以及后面的消息结构体和队列。不依赖线程和网络（架构文档 D4）。
-add_library(quant_core src/fixed.cpp src/colfile.cpp)
+add_library(quant_core src/fixed.cpp src/colfile.cpp src/refdata.cpp)
 target_include_directories(quant_core PUBLIC include)
 target_link_libraries(quant_core PRIVATE quant_options nlohmann_json::nlohmann_json)
 

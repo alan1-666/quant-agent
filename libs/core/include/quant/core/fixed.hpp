@@ -73,4 +73,18 @@ constexpr std::int64_t trunc_to_step(std::int64_t raw, std::int64_t step) {
     return raw - raw % step;
 }
 
+// ---- 金额 ----
+// 钱（现金、名义价值、手续费、资金费）统一用 int64，单位是 10^-8 个计价货币（USDT）。
+// 最大能表示约 922 亿，远超我们的规模。费率也用同样的 10^-8：0.0005 就是 50'000。
+using Money = std::int64_t;
+inline constexpr int kMoneyExp = 8;
+inline constexpr std::int64_t kMoneyOne = 100'000'000;
+
+// a × b ÷ den，中间用 128 位，结果四舍五入（刚好一半时远离 0）。den 必须大于 0。
+// 结果放不进 int64 时抛 std::overflow_error：金额算错比程序停下更糟。
+std::int64_t mul_div_round(std::int64_t a, std::int64_t b, std::int64_t den);
+
+// 价格 × 数量 = 名义价值（Money）。要求 price_exp + qty_exp <= 8，这样结果是精确的，没有舍入。
+Money notional(std::int64_t price_raw, int price_exp, std::int64_t qty_raw, int qty_exp);
+
 } // namespace quant::core

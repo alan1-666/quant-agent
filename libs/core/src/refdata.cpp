@@ -1,0 +1,64 @@
+#include "quant/core/refdata.hpp"
+
+#include <fstream>
+#include <stdexcept>
+
+#include <nlohmann/json.hpp>
+
+namespace quant::core {
+
+void validate(const Instrument& i) {
+    auto fail = [&](const char* why) { throw std::invalid_argument(i.symbol + "：" + why); };
+    if (i.price_exp < 0 || i.qty_exp < 0 || i.price_exp + i.qty_exp > kMoneyExp)
+        fail("price_exp + qty_exp 必须在 0 到 8 之间");
+    if (i.tick <= 0 || i.lot <= 0)
+        fail("tick 和 lot 必须大于 0");
+    if (i.min_notional < 0)
+        fail("min_notional 不能是负数");
+    if (i.taker_fee < 0 || i.taker_fee >= kMoneyOne)
+        fail("taker_fee 必须在 [0, 1) 内");
+    if (i.maker_fee <= -kMoneyOne || i.maker_fee >= kMoneyOne)
+        fail("maker_fee 必须在 (-1, 1) 内");
+    if (i.slippage < 0 || i.slippage >= kMoneyOne)
+        fail("slippage 必须在 [0, 1) 内");
+    if (i.half_spread_ticks < 1)
+        fail("half_spread_ticks 至少是 1");
+}
+
+std::vector<Instrument> load_refdata(const std::string& path) {
+    std::ifstream in(path);
+    if (!in)
+        throw std::runtime_error("打不开 " + path);
+    auto doc = nlohmann::json::parse(in);
+    std::vector<Instrument> out;
+    for (const auto& j : doc.at("instruments")) {
+        Instrument i;
+        i.id = j.at("id").get<std::uint32_t>();
+        i.symbol = j.at("symbol").get<std::string>();
+        i.price_exp = j.at("price_exp").get<int>();
+        i.qty_exp = j.at("qty_exp").get<int>();
+        auto fixed = [&](const char* key, int exp) {
+            auto text = j.at(key).get<std::string>();
+            auto value = parse_fixed(text, exp);
+            if (!value)
+                throw std::invalid_argument(i.symbol + "：" + key + " = \"" + text + "\" 按 " +
+                                            std::to_string(exp) + " 位小数解析不了");
+            return *value;
+        };
+        i.tick = fixed("tick", i.price_exp);
+        i.lot = fixed("lot", i.qty_exp);
+        i.min_notional = fixed("min_notional", kMoneyExp);
+        i.maker_fee = fixed("maker_fee", kMoneyExp);
+        i.taker_fee = fixed("taker_fee", kMoneyExp);
+        i.slippage = fixed("slippage", kMoneyExp);
+        i.half_spread_ticks = j.value("half_spread_ticks", std::int64_t{1});
+        validate(i);
+        for (const auto& other : out)
+            if (other.id == i.id)
+                throw std::invalid_argument(i.symbol + "：id 和 " + other.symbol + " 重复");
+        out.push_back(std::move(i));
+    }
+    return out;
+}
+
+} // namespace quant::core
