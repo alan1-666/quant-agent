@@ -1,6 +1,6 @@
-# core：时钟接口、定点数、消息结构体、队列、文件格式。只有头文件，不依赖线程和网络（架构文档 D4）。
-add_library(quant_core INTERFACE)
-target_include_directories(quant_core INTERFACE include)
-target_compile_features(quant_core INTERFACE cxx_std_20)
+# core：定点数、列文件，以及后面的消息结构体和队列。不依赖线程和网络（架构文档 D4）。
+add_library(quant_core src/fixed.cpp src/colfile.cpp)
+target_include_directories(quant_core PUBLIC include)
+target_link_libraries(quant_core PRIVATE quant_options nlohmann_json::nlohmann_json)
 
-quant_test(core_test test/build_test.cpp LIBS quant_core)
+quant_test(core_test test/build_test.cpp test/fixed_test.cpp test/colfile_test.cpp LIBS quant_core)

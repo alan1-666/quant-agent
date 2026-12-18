@@ -34,6 +34,11 @@ FetchContent_Declare(googletest
 set(INSTALL_GTEST OFF CACHE BOOL "" FORCE)
 FetchContent_MakeAvailable(googletest)
 include(GoogleTest)
+
+# JSON：只用在冷路径上（数据集的 meta.json、配置）。行情解析这类热路径以后用 simdjson。
+FetchContent_Declare(json
+    URL https://github.com/nlohmann/json/releases/download/v3.12.0/json.tar.xz)
+FetchContent_MakeAvailable(json)
 enable_testing()
 
 # 加一个测试：quant_test(名字 源文件... LIBS 依赖的库...)
