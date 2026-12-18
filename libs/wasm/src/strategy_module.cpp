@@ -23,6 +23,9 @@ wasmtime::Engine make_engine() {
     // NaN 的位模式在不同 CPU 上可能不同，统一成一种，保证跨平台结果一致。
     config.cranelift_nan_canonicalization(true);
     // 策略不需要线程；relaxed-simd 的结果依赖 CPU，关掉。
+    // 编译在调用线程上做，不起线程池：交易进程里不要有我们不知道的线程。
+    // （预编译库没有经过 tsan 插桩，它的线程池在 Linux 的 tsan 下还会被误报成数据竞争。）
+    config.parallel_compilation(false);
     config.wasm_threads(false);
     config.wasm_relaxed_simd(false);
     return wasmtime::Engine(std::move(config));
