@@ -82,6 +82,25 @@ def combo_rows(conn: psycopg.Connection, min_event_volume: float) -> list[tuple]
     ).fetchall()
 
 
+def ladder_rows(conn: psycopg.Connection, min_event_volume: float) -> list[tuple]:
+    """ladders.build_ladders 的输入：成交额达标的事件里，能交易的普通（非互斥）盘口。"""
+    return conn.execute(
+        """
+        with live as (
+            select * from poly_market
+            where last_seen >= (select max(last_seen) from poly_market) - interval '3 hours'
+              and accepting_orders and tokens is not null and event_id is not null
+        ), busy as (
+            select event_id from live group by event_id
+            having count(*) >= 2 and sum(volume_24h) >= %s
+        )
+        select event_id, event_title, id, group_item_title, tokens->>0, fee_rate, end_date
+        from live where not neg_risk and event_id in (select * from busy)
+        """,
+        (min_event_volume,),
+    ).fetchall()
+
+
 class OppSink:
     """把引擎的结果写进 poly_opp。"""
 

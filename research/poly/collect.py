@@ -16,6 +16,7 @@ from datetime import UTC, datetime
 from . import clob, gamma, store
 from .engine import Engine, build_combos
 from .feed import Shard, make_shards
+from .ladders import build_ladders
 from .http import new_client
 
 HEARTBEAT = 30  # 秒
@@ -116,7 +117,7 @@ async def refresh_tokens(conn, shards: list[Shard], books: dict, engine: Engine)
     """盘口列表每小时更新一次，新出现的代币加到最空的那条连接上，组合也跟着重建。"""
     while True:
         await asyncio.sleep(TOKEN_REFRESH)
-        combos = build_combos(store.combo_rows(conn, MIN_EVENT_VOLUME))
+        combos = load_combos(conn)
         for token in combo_tokens(combos):
             if token not in books:
                 shard = min(shards, key=lambda s: len(s.tokens))
@@ -131,13 +132,20 @@ async def run_engine(engine: Engine) -> None:
         engine.tick(time.monotonic(), now())
 
 
+def load_combos(conn) -> list:
+    """互斥选项的组合，加上同事件内的日期和价格梯子。"""
+    return build_combos(store.combo_rows(conn, MIN_EVENT_VOLUME)) + build_ladders(
+        store.ladder_rows(conn, MIN_EVENT_VOLUME)
+    )
+
+
 def combo_tokens(combos) -> list[str]:
     """只订组合用得到的代币。实测按事件成交额全订的话，八成的代币不在任何组合里，白占流量。"""
     return sorted({leg.token for combo in combos for leg in combo.legs})
 
 
 async def run_feed(conn, client) -> None:
-    combos = build_combos(store.combo_rows(conn, MIN_EVENT_VOLUME))
+    combos = load_combos(conn)
     tokens = combo_tokens(combos)
     books: dict = {}
     engine = Engine(books, store.OppSink(conn))

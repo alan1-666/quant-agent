@@ -103,3 +103,33 @@ def test_combo_rows_and_opportunity_lifecycle(conn):
     ).fetchone()
     assert row == ("yes:e", "yes_all", 2, 100, D("90.00"), D("10.00"), "0.40", "gone", D("10.00"),
                    100, D("10.00"), "full", timedelta(seconds=6))  # fmt: skip
+
+
+def test_ladder_rows_only_tradable_non_exclusive_markets_in_busy_events(conn):
+    from research.poly.ladders import build_ladders
+
+    seen = datetime.now(UTC)
+    rows = []
+    for id, item, end in (
+        (1, "December 31, 2026", "2027-01-01T04:59:00Z"),
+        (2, "June 30, 2027", "2027-07-01T03:59:00Z"),
+    ):
+        r = market(id, "e", 800)
+        r.update(event_title="X by...?", group_item_title=item, end_date=end)
+        rows.append(r)
+    exclusive = market(3, "e", 800)
+    exclusive["neg_risk"] = True
+    store.upsert_markets(
+        conn,
+        rows
+        + [
+            exclusive,
+            market(4, "e", 0, accepting=False),
+            market(5, "quiet", 1),
+            market(6, "quiet", 1),
+        ],
+        seen,
+    )
+    got = store.ladder_rows(conn, 1000)
+    assert sorted(r[2] for r in got) == ["1", "2"]
+    assert [c.key for c in build_ladders(got)] == ["date_ladder:e:1>2"]
