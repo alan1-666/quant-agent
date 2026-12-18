@@ -7,7 +7,10 @@ AI 交易研究员：agent 负责发现机会、写策略、跑回测；通过�
 
 ## 本地检查
 
+需要 uv、CMake、Ninja、clang、Rust（版本见 `rust-toolchain.toml`）。
+
 ```bash
-uv sync
-uv run ruff check . && uv run ruff format --check . && uv run pytest
+./check.sh
 ```
+
+和 CI 跑的是同一套：Python 的 ruff 和 pytest；C++ 的格式检查，以及 release、asan、tsan 三种构建下的测试；Rust 的格式、clippy、测试和 wasm 编译。

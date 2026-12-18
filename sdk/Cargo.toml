@@ -1,0 +1,9 @@
+[package]
+name = "quant-sdk"
+description = "策略接口、指标库和宿主边界（ABI）。本机版只给策略单测用，wasm 版随策略一起编进模块。"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[lints.rust]
+unsafe_code = "deny"
