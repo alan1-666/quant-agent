@@ -68,13 +68,14 @@ endif()
 
 enable_testing()
 
-# 加一个测试：quant_test(名字 源文件... LIBS 依赖的库...)
+# 加一个测试：quant_test(名字 源文件... LIBS 依赖的库... [ENV 环境变量])
 function(quant_test name)
-    cmake_parse_arguments(ARG "" "" "LIBS" ${ARGN})
+    cmake_parse_arguments(ARG "" "ENV" "LIBS" ${ARGN})
     add_executable(${name} ${ARG_UNPARSED_ARGUMENTS})
     target_link_libraries(${name} PRIVATE quant_options GTest::gtest_main ${ARG_LIBS})
-    gtest_discover_tests(${name})
+    gtest_discover_tests(${name} PROPERTIES ENVIRONMENT "${ARG_ENV}")
 endfunction()
 
 add_subdirectory(libs/core)
 add_subdirectory(libs/wasm)
+add_subdirectory(libs/sim)

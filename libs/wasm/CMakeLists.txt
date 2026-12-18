@@ -10,6 +10,9 @@ add_custom_target(seed_wasm
     BYPRODUCTS ${_seed}
     USES_TERMINAL)
 
-quant_test(wasm_test test/strategy_module_test.cpp LIBS quant_wasm wasmtime)
+# 模块 trap 时 wasmtime 从信号处理函数里直接跳回来，Linux 的 tsan 会把之后的内存分配
+# 报成「信号处理函数里调用了不安全的函数」。只对这个测试关掉这一项报告，数据竞争照查。
+quant_test(wasm_test test/strategy_module_test.cpp LIBS quant_wasm wasmtime
+    ENV TSAN_OPTIONS=report_signal_unsafe=0)
 target_compile_definitions(wasm_test PRIVATE QUANT_SEED_WASM="${_seed}")
 add_dependencies(wasm_test seed_wasm)
