@@ -7,7 +7,7 @@ Wants=network-online.target
 User=quant
 WorkingDirectory=/opt/quant/app
 Environment=QUANT_DATABASE_URL=postgresql:///quant
-Environment=POLY_MIN_EVENT_VOLUME=20000
+Environment=POLY_MIN_EVENT_VOLUME=1000
 ExecStart=/opt/quant/venv/bin/python -m research.poly.collect feed
 Restart=always
 RestartSec=10

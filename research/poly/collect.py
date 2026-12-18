@@ -116,12 +116,13 @@ async def refresh_tokens(conn, shards: list[Shard], books: dict, engine: Engine)
     """盘口列表每小时更新一次，新出现的代币加到最空的那条连接上，组合也跟着重建。"""
     while True:
         await asyncio.sleep(TOKEN_REFRESH)
-        new = [t for t in store.tokens_to_poll(conn, MIN_EVENT_VOLUME) if t not in books]
-        for token in new:
-            shard = min(shards, key=lambda s: len(s.tokens))
-            shard.add_tokens([token])
-            books[token] = shard.books[token]
-        engine.set_combos(build_combos(store.combo_rows(conn, MIN_EVENT_VOLUME)))
+        combos = build_combos(store.combo_rows(conn, MIN_EVENT_VOLUME))
+        for token in combo_tokens(combos):
+            if token not in books:
+                shard = min(shards, key=lambda s: len(s.tokens))
+                shard.add_tokens([token])
+                books[token] = shard.books[token]
+        engine.set_combos(combos)
 
 
 async def run_engine(engine: Engine) -> None:
@@ -130,14 +131,20 @@ async def run_engine(engine: Engine) -> None:
         engine.tick(time.monotonic(), now())
 
 
+def combo_tokens(combos) -> list[str]:
+    """只订组合用得到的代币。实测按事件成交额全订的话，八成的代币不在任何组合里，白占流量。"""
+    return sorted({leg.token for combo in combos for leg in combo.legs})
+
+
 async def run_feed(conn, client) -> None:
-    tokens = store.tokens_to_poll(conn, MIN_EVENT_VOLUME)
+    combos = build_combos(store.combo_rows(conn, MIN_EVENT_VOLUME))
+    tokens = combo_tokens(combos)
     books: dict = {}
     engine = Engine(books, store.OppSink(conn))
     shards = make_shards(tokens, SHARDS, engine.on_change)
     for shard in shards:
         books.update(shard.books)
-    engine.set_combos(build_combos(store.combo_rows(conn, MIN_EVENT_VOLUME)))
+    engine.set_combos(combos)
     print(
         f"订阅 {len(tokens)} 个代币，分 {SHARDS} 条连接；组合 {len(engine.combos)} 个", flush=True
     )
@@ -155,12 +162,14 @@ def main(argv: list[str]) -> int:
     conn = store.connect()
     store.init_schema(conn)
     if command == "check":
+        failed = False
         for kind, limit in (("feed", HEARTBEAT * 4), ("markets", 2 * 3600)):
             n, gap = store.max_gap_seconds(conn, kind, 24)
             ok = gap is not None and n > 0 and gap <= limit
             state = "正常" if ok else "有中断"
             print(f"{kind}: 成功 {n} 轮，最大间隔 {gap} 秒，上限 {limit} 秒，{state}")
-        return 0
+            failed = failed or not ok
+        return 1 if failed else 0  # 有中断时退出码非 0，方便接告警
     client = new_client()
     if command == "markets":
         print(f"盘口 {collect_markets(conn, client)} 个")

@@ -49,28 +49,6 @@ def test_upsert_is_idempotent_and_keeps_first_seen(conn):
     store.upsert_markets(conn, [], t1)
 
 
-def test_tokens_to_poll_needs_two_live_markets_and_enough_volume(conn):
-    seen = datetime.now(UTC)
-    store.upsert_markets(
-        conn,
-        [
-            market(1, "busy", 600),
-            market(2, "busy", 500),
-            market(3, "quiet", 10),
-            market(4, "quiet", 10),
-            market(5, "single", 9999),
-            market(6, None, 9999),
-            market(7, "busy", 0, accepting=False),
-            market(8, "busy", 0, tokens=False),
-        ],
-        seen,
-    )
-    # 很久没再出现在未关闭列表里的盘口，视为已关闭
-    store.upsert_markets(conn, [market(9, "busy", 5000)], seen - timedelta(hours=5))
-    assert store.tokens_to_poll(conn, 1000) == ["1a", "2a"]
-    assert store.tokens_to_poll(conn, 10) == ["1a", "2a", "3a", "4a"]
-
-
 def test_gap_check(conn):
     now = datetime.now(UTC)
     assert store.max_gap_seconds(conn, "feed", 24) == (0, None)
@@ -98,8 +76,16 @@ def test_combo_rows_and_opportunity_lifecycle(conn):
         conn, [neg(1, "e", 900), neg(2, "e", 900), neg(3, "quiet", 1), neg(4, "quiet", 1)], seen
     )
     store.upsert_markets(conn, [market(5, "e", 0)], seen)  # 同事件里不是互斥选项的盘口不算
+    # 很久没再出现在未关闭列表里的盘口视为已关闭；暂时不能交易的仍算事件的一个选项
+    store.upsert_markets(conn, [neg(6, "e", 5000)], seen - timedelta(hours=5))
+    store.upsert_markets(conn, [neg(7, "e", 0, accepting=False)], seen)
     rows = store.combo_rows(conn, 1000)
-    assert sorted(rows) == [("e", "1a", D(0), True, False), ("e", "2a", D(0), True, False)]
+    assert sorted(rows) == [
+        ("e", "1a", D(0), True, False),
+        ("e", "2a", D(0), True, False),
+        ("e", "7a", D(0), False, False),
+    ]
+    rows = [r for r in rows if r[3]]
 
     books = {"1a": Book(), "2a": Book()}
     engine = Engine(books, store.OppSink(conn))

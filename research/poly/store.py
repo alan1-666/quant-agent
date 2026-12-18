@@ -45,28 +45,6 @@ def record_round(conn, kind: str, started: datetime, finished: datetime, n: int,
     )
 
 
-def tokens_to_poll(conn: psycopg.Connection, min_event_volume: float) -> list[str]:
-    """同一事件里有两个以上盘口、事件 24 小时成交额达到门槛的，订阅每个盘口的第一个代币。
-
-    另一个代币的订单簿是它的镜像（卖价 = 1 − 买价，数量相同），不用再取。
-    """
-    rows = conn.execute(
-        """
-        with live as (
-            select * from poly_market
-            where accepting_orders and tokens is not null
-              and last_seen >= (select max(last_seen) from poly_market) - interval '3 hours'
-        ), busy as (
-            select event_id from live where event_id is not null
-            group by event_id having count(*) >= 2 and sum(volume_24h) >= %s
-        )
-        select tokens->>0 from live where event_id in (select * from busy)
-        """,
-        (min_event_volume,),
-    ).fetchall()
-    return sorted({r[0] for r in rows})
-
-
 def max_gap_seconds(conn: psycopg.Connection, kind: str, hours: int) -> tuple[int, float | None]:
     """最近若干小时里成功的轮数，以及相邻两轮开始时间的最大间隔（含最后一轮到现在）。"""
     row = conn.execute(

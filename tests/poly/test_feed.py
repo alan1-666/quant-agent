@@ -101,3 +101,17 @@ def test_reconcile_compares_only_when_hashes_match_and_resyncs_mismatches():
     assert compare([shard], ["same", "moved", "wrong", "cold"], rest) == (2, 1, 1)
     assert shard._resync.get_nowait() == "wrong" and not shard.books["wrong"].synced
     assert shard.books["same"].synced and shard.books["moved"].synced
+
+
+def test_only_tokens_used_by_some_combo_are_subscribed():
+    from decimal import Decimal as D
+
+    from research.poly.collect import combo_tokens
+    from research.poly.engine import build_combos
+
+    rows = [
+        ("e1", "b", D(0), True, False),
+        ("e1", "a", D(0), True, False),
+        ("e2", "lonely", D(0), True, False),
+    ]
+    assert combo_tokens(build_combos(rows)) == ["a", "b"]
