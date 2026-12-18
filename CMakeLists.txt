@@ -39,6 +39,33 @@ include(GoogleTest)
 FetchContent_Declare(json
     URL https://github.com/nlohmann/json/releases/download/v3.12.0/json.tar.xz)
 FetchContent_MakeAvailable(json)
+
+# wasmtime：运行策略模块的沙箱。用官方发布的预编译 C 接口库，版本和校验值都写死。
+set(_wt_ver v51.0.2)
+if(APPLE AND CMAKE_SYSTEM_PROCESSOR STREQUAL "arm64")
+    set(_wt_arch aarch64-macos)
+    set(_wt_sha 74f4af5c75168c6ddd10003459519e2bbb5dcb783fc51c25faa400d0a83e899c)
+elseif(UNIX AND CMAKE_SYSTEM_PROCESSOR STREQUAL "x86_64")
+    set(_wt_arch x86_64-linux)
+    set(_wt_sha f3ba9833ebf8de262d21e1fa0c3ad584911d4525719d17c4ad912edf3efdfd72)
+elseif(UNIX AND CMAKE_SYSTEM_PROCESSOR STREQUAL "aarch64")
+    set(_wt_arch aarch64-linux)
+    set(_wt_sha 8862c10642ebab729ee64531c776f2002839d8851e6ff7079654ec4396562028)
+else()
+    message(FATAL_ERROR "没有为 ${CMAKE_SYSTEM_NAME} ${CMAKE_SYSTEM_PROCESSOR} 配置 wasmtime")
+endif()
+FetchContent_Declare(wasmtime
+    URL https://github.com/bytecodealliance/wasmtime/releases/download/${_wt_ver}/wasmtime-${_wt_ver}-${_wt_arch}-c-api.tar.xz
+    URL_HASH SHA256=${_wt_sha})
+FetchContent_MakeAvailable(wasmtime)
+add_library(wasmtime STATIC IMPORTED)
+set_target_properties(wasmtime PROPERTIES IMPORTED_LOCATION ${wasmtime_SOURCE_DIR}/lib/libwasmtime.a)
+# SYSTEM：第三方头文件里的警告不算我们的错。
+target_include_directories(wasmtime SYSTEM INTERFACE ${wasmtime_SOURCE_DIR}/include)
+if(NOT APPLE)
+    target_link_libraries(wasmtime INTERFACE pthread dl m)
+endif()
+
 enable_testing()
 
 # 加一个测试：quant_test(名字 源文件... LIBS 依赖的库...)
@@ -50,3 +77,4 @@ function(quant_test name)
 endfunction()
 
 add_subdirectory(libs/core)
+add_subdirectory(libs/wasm)

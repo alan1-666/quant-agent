@@ -186,7 +186,7 @@ extern "C" fn qs_panic_buf() -> u32;       // 返回 panic 信息缓冲区的地
 ```
 
 ```cpp
-// libs/wasm/abi.h —— cbindgen 从 abi.rs 生成，提交进仓库；CI 重新生成并比对，不一致就失败
+// libs/wasm/include/quant/wasm/abi.hpp —— 手写，和 abi.rs 用同一组大小和偏移的断言（只有五个结构体，不值得引入 cbindgen）
 ```
 
 - **两个 crate**：LLM 写的策略文件单独成一个 crate，开头固定加 `#![forbid(unsafe_code)]`，越界访问一定 panic。导出宏放在固定模板的外壳 crate 里（`strategies/template`），它依赖策略 crate 并调用 `export_strategy!(策略类型)`。编译用 `panic = "abort"`。
@@ -484,7 +484,7 @@ P2 之后穿插着做，不挡主线。每项做完写一页 `docs/perf` 记录�
 |---|---|
 | 语言 / 构建 | C++20、CMake + Ninja、GoogleTest（P0 用 FetchContent 拉取）；vcpkg 从 P2 引入 Boost 时开始用；编译选项 `-ffp-contract=off`，不开 `-ffast-math` |
 | 线程间通信 | 自己写的 `spsc_ring`；发往 io 线程用 `asio::post` |
-| 策略 | Rust stable，编译目标 `wasm32-unknown-unknown`，`panic = "abort"`；cbindgen 生成 `abi.h` |
+| 策略 | Rust stable，编译目标 `wasm32-unknown-unknown`，`panic = "abort"`；C++ 一侧的 `abi.hpp` 手写加断言 |
 | 策略沙箱 | wasmtime 官方 C API 预编译包，自带 C++ 头文件 `wasmtime.hh` |
 | 交易所 HTTP / WebSocket，admin HTTP | Boost.Beast + Boost.Asio + OpenSSL |
 | JSON | simdjson |
@@ -508,7 +508,7 @@ web3-quant/
   libs/            C++20，与线程、传输无关（D4）
     core/          时钟接口、定点数、refdata、instrument_id、消息结构体、spsc_ring、延迟直方图、记录文件和列文件读写
     md/            行情归一化、补数、去重、陈旧检测；L2 盘口（练习项 X3）
-    wasm/          wasmtime 宿主：加载检查（导入表、abi_version）、限额、调用 qs_on_bar、读 panic 信息；abi.h（生成）
+    wasm/          wasmtime 宿主：加载检查（导入表、abi_version）、限额、调用 qs_on_bar、读 panic 信息；abi.hpp（手写加断言）
     oms/           目标仓位→订单、订单状态机、持仓（纯函数 + 显式状态）
     risk/          事前检查、实时规则、熔断状态（纯函数）
     sim/           成交模型
