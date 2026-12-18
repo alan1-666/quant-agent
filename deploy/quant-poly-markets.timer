@@ -1,0 +1,9 @@
+[Unit]
+Description=每小时拉一遍 Polymarket 盘口
+
+[Timer]
+OnCalendar=hourly
+Persistent=true
+
+[Install]
+WantedBy=timers.target
