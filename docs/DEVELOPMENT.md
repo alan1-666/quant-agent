@@ -20,7 +20,7 @@
 
 ## 2. 环境
 
-- **开发机（Mac）**：Homebrew 的 LLVM（固定一个大版本；Apple 自带的 clang 不带 libFuzzer）、CMake + Ninja、vcpkg（manifest 模式，开二进制缓存）、rustup（加 `wasm32-unknown-unknown` 目标）、Python 用 uv 管理、Node ≥ 22.19（跑 harness）。
+- **开发机（Mac）**：Apple 自带的 clang、CMake + Ninja、rustup（版本和 wasm 目标由 `rust-toolchain.toml` 锁定）。Homebrew 的 LLVM 等做 fuzz 时再装（Apple 的 clang 不带 libFuzzer），vcpkg 等 P2 再装、Python 用 uv 管理、Node ≥ 22.19（跑 harness）。
 - **CI**：GitHub 私有仓库，用 Actions 的 Linux x86-64 runner。
 - **研究机**：现有一台 2 核 8 GB 的 VPS，放 Postgres、数据和看板，记录见 `docs/notes/research-host.md`。跑 agent、编译和运行模型写的策略另用一台，A1 时准备。两台都只放 LLM 的 API Key，不放交易所 Key。
 - **交易机**：P2 开始需要，AWS 东京的 Linux x86-64，长期开着。链路延迟数字在这台上测。
@@ -61,7 +61,7 @@
 
 | # | 步骤 | 谁 | 完成标准 |
 |---|---|---|---|
-| 0.1 | CMake + vcpkg、cargo workspace、CI 加上 C++ 和 Rust、clang-format | Claude | 空工程在 Mac 和 CI 上都能构建，跑通一个空测试 |
+| 0.1 | CMake、cargo workspace、CI 加上 C++ 和 Rust、clang-format | Claude | **完成（12-18）**：Mac 上 `./check.sh` 全过；CI 没推送，还没跑过。GoogleTest 先用 FetchContent，vcpkg 等 P2 用到 Boost 时再引入 |
 | 0.2 | `libs/core`：定点数、refdata、消息结构体、时钟接口、列文件 mmap 读写 | Claude | 单测覆盖定点数运算和取整的边界；列文件写出再读回逐字节一致 |
 | 0.3 | `sdk` + `strategies/template` + 种子策略 | Claude | `cargo test` 通过；编出的 .wasm 导入表为空 |
 | 0.4 | `libs/wasm`：加载检查、fuel、内存上限、读 panic 信息 | Claude | 故意写越界、死循环、带导入的模块，各自按预期被拒绝或 trap |

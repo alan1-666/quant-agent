@@ -482,7 +482,7 @@ P2 之后穿插着做，不挡主线。每项做完写一页 `docs/perf` 记录�
 
 | 用途 | 选择 |
 |---|---|
-| 语言 / 构建 | C++20、CMake、vcpkg（开二进制缓存）、GoogleTest；编译选项 `-ffp-contract=off`，不开 `-ffast-math` |
+| 语言 / 构建 | C++20、CMake + Ninja、GoogleTest（P0 用 FetchContent 拉取）；vcpkg 从 P2 引入 Boost 时开始用；编译选项 `-ffp-contract=off`，不开 `-ffast-math` |
 | 线程间通信 | 自己写的 `spsc_ring`；发往 io 线程用 `asio::post` |
 | 策略 | Rust stable，编译目标 `wasm32-unknown-unknown`，`panic = "abort"`；cbindgen 生成 `abi.h` |
 | 策略沙箱 | wasmtime 官方 C API 预编译包，自带 C++ 头文件 `wasmtime.hh` |
