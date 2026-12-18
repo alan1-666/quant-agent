@@ -1,7 +1,9 @@
 #include "quant/core/fixed.hpp"
 
+#include <cstdlib>
 #include <gtest/gtest.h>
 #include <limits>
+#include <random>
 
 using namespace quant::core;
 
@@ -96,6 +98,53 @@ TEST(Fixed, FromDoubleRejectsNonFiniteAndOutOfRange) {
     EXPECT_EQ(from_double(-0x1p63, 0), kMin);
     EXPECT_EQ(from_double(1e10, 10), std::nullopt);
     EXPECT_EQ(from_double(1.0, 19), std::nullopt);
+}
+
+// 下面几条是「不引入误差」的保证，用固定种子的随机数大量验证。
+
+// 整数 → double → 整数，必须回到原值。保证的范围是 |raw| < 10^15：
+// double 只保证 15 位有效数字的十进制数往返不变（DBL_DIG）。真实的价格和数量远小于它。
+TEST(Fixed, DoubleRoundTripIsExactBelow1e15) {
+    static_assert(std::numeric_limits<double>::digits10 == 15);
+    constexpr std::int64_t kLimit = 1'000'000'000'000'000;
+    std::mt19937_64 rng(20261218);
+    std::uniform_int_distribution<std::int64_t> any(-kLimit + 1, kLimit - 1);
+    std::uniform_int_distribution<std::int64_t> small(-10'000'000, 10'000'000); // 常见的量级
+    for (int exp = 0; exp <= 12; ++exp) {
+        for (int i = 0; i < 20'000; ++i)
+            for (std::int64_t raw : {any(rng), small(rng)})
+                ASSERT_EQ(from_double(to_double(raw, exp), exp), raw) << raw << " exp " << exp;
+        for (std::int64_t raw : {kLimit - 1, -(kLimit - 1)})
+            ASSERT_EQ(from_double(to_double(raw, exp), exp), raw) << raw << " exp " << exp;
+    }
+}
+
+// 超出这个范围就不保证了。这是随机测试实际找到的反例：16 位有效数字，往返后差 1。
+TEST(Fixed, DoubleRoundTripFailsBeyond15Digits) {
+    EXPECT_EQ(from_double(to_double(-6637342260045733, 1), 1), -6637342260045732);
+}
+
+// to_double 得到的，必须和标准库把同一个十进制字符串解析成 double 的结果一位不差。
+// 也就是说策略看到的 67123.1，和任何语言里写 67123.1 是同一个数。
+TEST(Fixed, ToDoubleEqualsParsingTheDecimalText) {
+    std::mt19937_64 rng(42);
+    std::uniform_int_distribution<std::int64_t> any(-(1LL << 53) + 1, (1LL << 53) - 1);
+    for (int exp = 0; exp <= 12; ++exp)
+        for (int i = 0; i < 20'000; ++i) {
+            std::int64_t raw = any(rng);
+            std::string text = format_fixed(raw, exp);
+            ASSERT_EQ(to_double(raw, exp), std::strtod(text.c_str(), nullptr)) << text;
+        }
+    EXPECT_EQ(to_double(671231, 1), 67123.1);
+    EXPECT_EQ(to_double(1, 8), 0.00000001);
+}
+
+// 最小变动单位不一定是 10 的幂：0.05、0.25 都很常见。步长是整数，照样精确。
+TEST(Fixed, StepsThatAreNotPowersOfTen) {
+    auto raw = *parse_fixed("101.37", 2);
+    EXPECT_EQ(format_fixed(floor_to_step(raw, 5), 2), "101.35"); // 步长 0.05
+    EXPECT_EQ(format_fixed(ceil_to_step(raw, 25), 2), "101.50"); // 步长 0.25
+    EXPECT_EQ(format_fixed(trunc_to_step(-raw, 25), 2), "-101.25");
 }
 
 TEST(Fixed, StepRoundingIsCorrectForNegatives) {

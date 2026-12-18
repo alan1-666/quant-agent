@@ -62,7 +62,7 @@
 | # | 步骤 | 谁 | 完成标准 |
 |---|---|---|---|
 | 0.1 | CMake、cargo workspace、CI 加上 C++ 和 Rust、clang-format | Claude | **完成（12-18）**：Mac 上 `./check.sh` 全过；CI 在 Linux 上六个任务全过。GoogleTest 先用 FetchContent，vcpkg 等 P2 用到 Boost 时再引入 |
-| 0.2 | `libs/core`：定点数、列文件 mmap 读写 | Claude | **完成（12-18）**：20 条测试在三种构建下全过，讲解见 `docs/notes/core.md`。品种信息、消息结构体、时钟接口挪到 0.5 和 0.6，和第一个用它们的模块一起写 |
+| 0.2 | `libs/core`：定点数、列文件 mmap 读写 | Claude | **完成（12-18）**：24 条测试在三种构建下全过，讲解见 `docs/notes/core.md`。品种信息、消息结构体、时钟接口挪到 0.5 和 0.6，和第一个用它们的模块一起写 |
 | 0.3 | `sdk` + `strategies/template` + 种子策略 | Claude | `cargo test` 通过；编出的 .wasm 导入表为空 |
 | 0.4 | `libs/wasm`：加载检查、fuel、内存上限、读 panic 信息 | Claude | 故意写越界、死循环、带导入的模块，各自按预期被拒绝或 trap |
 | 0.5 | `libs/sim`，以及它要用的品种信息（refdata）和时钟接口 | Claude | 单测覆盖架构文档 §7.2 的每条规则 |

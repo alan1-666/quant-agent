@@ -37,7 +37,7 @@ constexpr std::int64_t pow10(int exp) {
 }
 
 // 把十进制字符串精确地转成 raw，比如 ("123.45", 2) → 12345。
-// 不接受：空串、多余字符、指数写法、溢出、小数位超过 exp 且多出来的不是 0。
+// 不接受：空串、多余字符、指数写法（如 "1e-05"）、溢出、小数位超过 exp 且多出来的不是 0。
 // 多出来的 0 可以有：交易所常把 "0.001" 写成 "0.00100000"。
 std::optional<std::int64_t> parse_fixed(std::string_view text, int exp);
 
@@ -45,6 +45,9 @@ std::optional<std::int64_t> parse_fixed(std::string_view text, int exp);
 std::string format_fixed(std::int64_t raw, int exp);
 
 // raw 转 double，给策略算信号用。
+// |raw| < 2^53 时，结果就是离真实十进制值最近的那个 double，和把 "67123.1" 这样的文本直接
+// 解析成 double 一位不差。|raw| < 10^15（15 位有效数字）时，再用 from_double 转回来保证得到原值；
+// 更大的数往返可能差 1。真实的价格和数量远小于这个范围。
 inline double to_double(std::int64_t raw, int exp) {
     return static_cast<double>(raw) / static_cast<double>(pow10(exp));
 }
