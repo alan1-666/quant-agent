@@ -1,0 +1,111 @@
+// backtest --strategy x.wasm --data data/col/binance_um --refdata data/refdata.json --out runs/x
+//          [--from 2026-09-01] [--to 2026-12-01] [--capital 10000] [--leverage 1]
+//          [--fee-mult 1] [--slip-mult 1] [--algo passive|immediate]
+// 日期是 UTC，--from 含、--to 不含。倍数最多四位小数。
+
+#include <chrono>
+#include <cstdio>
+#include <cstring>
+#include <exception>
+#include <map>
+#include <string>
+
+#include "engine.hpp"
+
+using namespace quant;
+
+namespace {
+
+[[noreturn]] void usage(const std::string& why) {
+    std::fprintf(stderr, "%s\n用法见 apps/backtest/main.cpp 开头\n", why.c_str());
+    std::exit(2);
+}
+
+std::int64_t parse_date(const std::string& s) {
+    int y = 0, m = 0, d = 0;
+    char extra = 0;
+    if (std::sscanf(s.c_str(), "%4d-%2d-%2d%c", &y, &m, &d, &extra) != 3)
+        usage("日期要写成 2026-09-01：" + s);
+    using namespace std::chrono;
+    year_month_day ymd{year{y}, month{static_cast<unsigned>(m)}, day{static_cast<unsigned>(d)}};
+    if (!ymd.ok())
+        usage("不是合法的日期：" + s);
+    return sys_days{ymd}.time_since_epoch().count() * backtest::kDayNs;
+}
+
+std::int64_t parse_number(const std::string& s, int exp, const char* name) {
+    auto v = core::parse_fixed(s, exp);
+    if (!v || *v <= 0)
+        usage(std::string("--") + name + " 要是正数，最多 " + std::to_string(exp) + " 位小数：" +
+              s);
+    return *v;
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    std::map<std::string, std::string> args;
+    for (int i = 1; i < argc; i += 2) {
+        if (std::strncmp(argv[i], "--", 2) != 0 || i + 1 >= argc)
+            usage(std::string("参数不成对：") + argv[i]);
+        args[argv[i] + 2] = argv[i + 1];
+    }
+    auto take = [&](const char* key, bool required = false) {
+        auto it = args.find(key);
+        if (it == args.end()) {
+            if (required)
+                usage(std::string("缺少 --") + key);
+            return std::string();
+        }
+        std::string v = it->second;
+        args.erase(it);
+        return v;
+    };
+
+    backtest::Params p;
+    p.strategy = take("strategy", true);
+    p.data = take("data", true);
+    p.refdata = take("refdata", true);
+    std::string out = take("out", true);
+    if (auto v = take("from"); !v.empty())
+        p.from_ns = parse_date(v);
+    if (auto v = take("to"); !v.empty())
+        p.to_ns = parse_date(v);
+    if (auto v = take("capital"); !v.empty())
+        p.capital = parse_number(v, core::kMoneyExp, "capital");
+    if (auto v = take("leverage"); !v.empty())
+        p.leverage_bp = parse_number(v, 4, "leverage");
+    if (auto v = take("fee-mult"); !v.empty())
+        p.fee_mult_bp = parse_number(v, 4, "fee-mult");
+    if (auto v = take("slip-mult"); !v.empty())
+        p.slip_mult_bp = parse_number(v, 4, "slip-mult");
+    if (auto v = take("algo"); !v.empty()) {
+        if (v != "passive" && v != "immediate")
+            usage("--algo 只能是 passive 或 immediate");
+        p.algo = v == "immediate" ? oms::Algo::Immediate : oms::Algo::PassiveThenCross;
+    }
+    if (!args.empty())
+        usage("不认识的参数 --" + args.begin()->first);
+
+    try {
+        auto result = backtest::run(p);
+        backtest::write(result, p, out);
+        const auto& m = result.metrics;
+        std::printf("%zu 根 K 线，%d 天；总收益 %.2f%%，夏普 %.2f，最大回撤 %.2f%%；成交 %zu 笔\n",
+                    result.bars, m.days, m.total_return * 100, m.sharpe, m.max_drawdown * 100,
+                    result.fills.size());
+        if (!result.ended_active || result.risk_rejects > 0) {
+            // 风控拦过单，说明策略有一段时间没能按自己的意图调仓，上面的收益数字不能直接用。
+            std::fprintf(stderr,
+                         "警告：风控拒绝了 %llu 次，结束时策略%s处于正常状态。原因见 result.json "
+                         "的 risk_reject_reasons\n",
+                         static_cast<unsigned long long>(result.risk_rejects),
+                         result.ended_active ? "" : "不");
+            return 3;
+        }
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "回测失败：%s\n", e.what());
+        return 1;
+    }
+    return 0;
+}

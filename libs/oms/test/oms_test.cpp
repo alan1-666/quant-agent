@@ -141,6 +141,35 @@ TEST(Sizing, PositionWeightIsTheInverseOfSizing) {
     EXPECT_EQ(f.oms.position_weight(1), 0.5);
 }
 
+// 真实回测里出现过：从满仓多翻到满仓空，一张单的名义超过单笔上限，被风控反复拒绝，
+// 连续 10 次后策略被降到只许减仓，之后再也调不了仓。大单应该按上限切成几笔。
+TEST(Sizing, OrdersLargerThanThePerOrderLimitAreSliced) {
+    auto cfg = config();
+    cfg.algo = Algo::Immediate;
+    cfg.leverage_bp = 30'000;
+    cfg.limits.instruments[1].max_order_notional = 10'000 * kUsd; // 保护价 50250.1 时最多 0.199 个
+    Fixture f(cfg);
+    f.oms.on_equity(100'000 * kUsd);
+    f.oms.on_target(1, 0.5, 0, f.out); // 目标 0.3 个 = 15000 美元
+    auto first = f.only().order;
+    EXPECT_EQ(first.qty, 199);
+    EXPECT_LE(notional(first.price, 1, first.qty, 3), 10'000 * kUsd);
+    f.report(first, OrderStatus::Filled, 0, 199);
+    auto second = f.only().order; // 剩下的紧接着下
+    EXPECT_EQ(second.qty, 101);
+    f.report(second, OrderStatus::Filled, 0, 101);
+    EXPECT_EQ(f.oms.position(1), 300);
+    EXPECT_TRUE(f.take().empty());
+    EXPECT_EQ(f.oms.counters().risk_rejects, 0u);
+
+    cfg.limits.instruments[1].max_order_notional = 50'000 * kUsd;
+    cfg.limits.instruments[1].max_order_qty = 120; // 数量上限同样会切
+    Fixture g(cfg);
+    g.oms.on_equity(100'000 * kUsd);
+    g.oms.on_target(1, -0.5, 0, g.out);
+    EXPECT_EQ(g.only().order.qty, 120);
+}
+
 // ---- 先挂单后吃单 ----
 
 TEST(Passive, RequotesAfterTwentySecondsThenCrossesAtTheDeadline) {
@@ -299,7 +328,7 @@ TEST(Reject, VenueRejectIsNotRetriedAtTheSameInstant) {
 
 TEST(Reject, RiskRejectsAreCountedAndEventuallyForceReduceOnly) {
     auto cfg = config();
-    cfg.limits.instruments[1].max_order_qty = 50; // 0.1 个的单子过不了
+    cfg.limits.instruments[1].max_order_qty = 0; // 连一个最小下单量都不许：没法切小，只能拒绝
     cfg.retry_ns = kSec;
     Fixture f(cfg);
     f.oms.on_target(1, 0.5, 0, f.out);

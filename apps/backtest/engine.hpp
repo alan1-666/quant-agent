@@ -1,0 +1,67 @@
+#pragma once
+
+// 回测：单进程、单线程、确定性。把真实的策略模块、订单管理、风控和成交模型接在一起，
+// 用历史的 1 分钟线一根一根往前推。除了「交易所」换成成交模型、时间来自数据，其他都是实盘的代码。
+
+#include <cstdint>
+#include <filesystem>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "metrics.hpp"
+#include "quant/core/fixed.hpp"
+#include "quant/core/order.hpp"
+#include "quant/oms/oms.hpp"
+
+namespace quant::backtest {
+
+using core::Money;
+
+struct Params {
+    std::filesystem::path strategy; // .wasm
+    std::filesystem::path data;     // 列文件的根目录，下面是 <品种>/bars 和 <品种>/funding
+    std::filesystem::path refdata;  // refdata.json
+    std::int64_t from_ns = 0;       // 含
+    std::int64_t to_ns = INT64_MAX; // 不含
+    Money capital = 10'000 * core::kMoneyOne;
+    std::int64_t leverage_bp = 10'000;
+    std::int64_t fee_mult_bp = 10'000;
+    std::int64_t slip_mult_bp = 10'000;
+    oms::Algo algo = oms::Algo::PassiveThenCross;
+};
+
+struct Fill {
+    std::int64_t ts_ns{};
+    std::uint32_t instrument_id{};
+    core::Side side{};
+    bool is_maker{};
+    std::int64_t price{}, qty{};
+    Money fee{};
+};
+
+struct Result {
+    Metrics metrics;
+    std::int64_t first_ns{}, last_ns{}; // 实际跑到的时间范围：第一根线的开始、最后一根线的结束
+    std::size_t bars{};
+    Money initial{}, final_equity{};
+    Money fees{}, funding{};
+    Money traded_notional{};    // 所有成交的名义价值之和
+    double turnover_per_year{}; // 成交名义 ÷ 初始资金 ÷ 年数
+    std::size_t maker_fills{}, taker_fills{};
+    std::uint64_t orders{}, risk_rejects{}, venue_rejects{};
+    std::vector<std::pair<std::string, std::uint64_t>> reject_reasons; // 风控拒绝的原因和次数
+    bool ended_active{};                                               // 结束时策略是否还在正常状态
+    std::vector<std::int64_t> times_ns;                                // 每分钟一个点
+    std::vector<Money> equity;
+    std::vector<Fill> fills;
+};
+
+// 出错抛异常：数据或品种信息有问题是 std::runtime_error / std::invalid_argument，
+// 策略模块有问题是 wasm::LoadError / wasm::StrategyError。
+Result run(const Params& params);
+
+// 把结果写到目录里：result.json、equity/（列文件）、fills/（列文件）。
+void write(const Result& result, const Params& params, const std::filesystem::path& out_dir);
+
+} // namespace quant::backtest

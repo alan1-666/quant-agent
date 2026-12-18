@@ -10,6 +10,7 @@
 // ponytail: 一个 Oms 对象管一个策略、一家交易所。频率限制的「策略级」和「交易所级」
 // 现在数的是同一批订单；多策略共用一家交易所时，交易所级的计数要提到上一层。
 
+#include <array>
 #include <cstdint>
 #include <deque>
 #include <optional>
@@ -58,6 +59,7 @@ struct Counters {
     std::uint64_t unexpected_reports = 0; // 对不上订单，或者状态机不接受的回报
     std::uint64_t timeouts = 0;
     risk::Verdict last_risk_verdict = risk::Verdict::Ok;
+    std::array<std::uint64_t, 16> risk_rejects_by_verdict{}; // 下标是 risk::Verdict 的值
 };
 
 class Oms {

@@ -22,7 +22,11 @@ def fixture_columns() -> dict[str, np.ndarray]:
 def test_python_output_is_byte_identical_to_the_fixture_cpp_reads(tmp_path):
     write_dataset(tmp_path, fixture_columns())
     names = sorted(p.name for p in FIXTURE.iterdir())
-    assert names == sorted(p.name for p in tmp_path.iterdir()) == ["close.bin", "meta.json", "open_time_ns.bin", "volume.bin"]
+    assert (
+        names
+        == sorted(p.name for p in tmp_path.iterdir())
+        == ["close.bin", "meta.json", "open_time_ns.bin", "volume.bin"]
+    )
     for name in names:
         assert (tmp_path / name).read_bytes() == (FIXTURE / name).read_bytes(), name
 
@@ -38,7 +42,11 @@ def test_round_trip_preserves_values_and_order(tmp_path):
     assert meta == {
         "format": 1,
         "rows": 3,
-        "columns": [{"name": "open_time_ns", "type": "i64"}, {"name": "close", "type": "i64"}, {"name": "volume", "type": "f64"}],
+        "columns": [
+            {"name": "open_time_ns", "type": "i64"},
+            {"name": "close", "type": "i64"},
+            {"name": "volume", "type": "f64"},
+        ],
     }
 
 

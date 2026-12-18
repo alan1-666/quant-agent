@@ -32,7 +32,9 @@ def write_dataset(path: Path, columns: dict[str, np.ndarray]) -> None:
         array.astype(_TYPES[kind], copy=False).tofile(path / f"{name}.bin")
         meta.append({"name": name, "type": kind})
     # 写法和 C++ 的 nlohmann::json::dump() 一致：没有空格，键的顺序固定
-    text = json.dumps({"format": FORMAT, "rows": rows.pop(), "columns": meta}, separators=(",", ":"))
+    text = json.dumps(
+        {"format": FORMAT, "rows": rows.pop(), "columns": meta}, separators=(",", ":")
+    )
     (path / "meta.json").write_text(text + "\n")
 
 

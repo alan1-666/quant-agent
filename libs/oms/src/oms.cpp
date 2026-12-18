@@ -153,6 +153,16 @@ void Oms::pump(Leg& l, std::int64_t now_ns, std::vector<Command>& out) {
                           : ceil_to_step(whole + (has_fraction ? 1 : 0), l.info.tick);
     }
 
+    // 超过单笔上限就按上限切小，剩下的等这一笔结束后接着下。
+    // 上限的本意是让大单分几笔走，不是让它永远发不出去。
+    if (auto it = config_.limits.instruments.find(l.info.id);
+        it != config_.limits.instruments.end()) {
+        // 一个最小数量单位在这个价格上值多少钱
+        std::int64_t unit = order.price * pow10(kMoneyExp - l.info.price_exp - l.info.qty_exp);
+        std::int64_t cap = std::min(it->second.max_order_qty, it->second.max_order_notional / unit);
+        order.qty = std::min(order.qty, trunc_to_step(cap, l.info.lot));
+    }
+
     while (!recent_orders_.empty() && now_ns - recent_orders_.front() >= config_.rate_window_ns)
         recent_orders_.pop_front();
     risk::Context ctx;
@@ -166,11 +176,14 @@ void Oms::pump(Leg& l, std::int64_t now_ns, std::vector<Command>& out) {
     ctx.equity = equity_;
     ctx.strategy_orders_in_window = ctx.venue_orders_in_window =
         static_cast<int>(recent_orders_.size());
-    auto verdict = risk::check(config_.limits, ctx, order);
+    // 上限小到连一个最小下单量都放不下：按「单笔超限」拒绝，不能发出数量为 0 的单
+    auto verdict =
+        order.qty > 0 ? risk::check(config_.limits, ctx, order) : risk::Verdict::OrderTooLarge;
     if (verdict != risk::Verdict::Ok) {
         --seq_; // 没发出去，序号不占用
         ++counters_.risk_rejects;
         counters_.last_risk_verdict = verdict;
+        ++counters_.risk_rejects_by_verdict[static_cast<std::size_t>(verdict)];
         l.next_try_ns = now_ns + config_.retry_ns;
         // 连续被拒：策略切到只许减仓。已经不是 Active 时不重复计。
         if (state_ == CircuitState::Active &&
