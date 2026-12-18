@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["sdk"]
+members = ["sdk", "strategies/seed", "strategies/template"]
 
 [workspace.package]
 edition = "2021"

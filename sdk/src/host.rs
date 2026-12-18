@@ -1,0 +1,328 @@
+//! 模块内部的「宿主侧胶水」：解码输入、合成 K 线、调用策略、编码输出。
+//! 全是安全代码，按字节切片工作；和 wasm 线性内存打交道的那几行在 `export_strategy!` 宏里。
+
+use std::sync::Mutex;
+
+use crate::abi::{self, BAR_INPUT, FLAG_WARMUP, INPUT_HEADER, SPEC_HEADER};
+use crate::bars::{Aggregator, Bar, BarSeries};
+use crate::strategy::{Context, Slot, Spec, Strategy, Targets};
+
+const PANIC_TEXT_MAX: usize = 1024;
+
+/// panic 信息：前 4 字节是长度，后面是 UTF-8 文本。trap 之后宿主直接读这块内存。
+static PANIC_BUF: Mutex<[u8; 4 + PANIC_TEXT_MAX]> = Mutex::new([0; 4 + PANIC_TEXT_MAX]);
+
+fn record_panic(text: &str) {
+    let mut buf = PANIC_BUF.lock().unwrap_or_else(|e| e.into_inner());
+    let mut len = text.len().min(PANIC_TEXT_MAX);
+    while !text.is_char_boundary(len) {
+        len -= 1; // 不在一个字的中间截断
+    }
+    buf[..4].copy_from_slice(&(len as u32).to_le_bytes());
+    buf[4..4 + len].copy_from_slice(&text.as_bytes()[..len]);
+}
+
+pub fn panic_buf_ptr() -> *const u8 {
+    PANIC_BUF.lock().unwrap_or_else(|e| e.into_inner()).as_ptr()
+}
+
+pub struct Host<S: Strategy> {
+    strategy: S,
+    spec: Spec,
+    spec_bytes: Vec<u8>,
+    input: Vec<u8>,
+    output: Vec<u8>,
+    slots: Vec<Slot>,
+    aggregators: Vec<Aggregator>,
+    targets: Targets,
+}
+
+impl<S: Strategy> Default for Host<S> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<S: Strategy> Host<S> {
+    pub fn new() -> Self {
+        std::panic::set_hook(Box::new(|info| record_panic(&info.to_string())));
+        let strategy = S::default();
+        let spec = strategy.spec();
+        assert!(!spec.instruments.is_empty(), "spec().instruments 不能为空");
+        assert!(spec.bar_minutes >= 1, "spec().bar_minutes 至少是 1");
+        assert!(spec.warmup_bars >= 1, "spec().warmup_bars 至少是 1");
+        for (i, id) in spec.instruments.iter().enumerate() {
+            assert!(
+                !spec.instruments[..i].contains(id),
+                "spec().instruments 里品种 {id} 重复了"
+            );
+        }
+
+        let mut spec_bytes = Vec::with_capacity(SPEC_HEADER + 4 * spec.instruments.len());
+        for v in [
+            abi::ABI_VERSION,
+            spec.bar_minutes,
+            spec.warmup_bars,
+            spec.instruments.len() as u32,
+        ] {
+            spec_bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        for id in &spec.instruments {
+            spec_bytes.extend_from_slice(&id.to_le_bytes());
+        }
+
+        let slots = spec
+            .instruments
+            .iter()
+            .map(|&id| Slot {
+                id,
+                series: BarSeries::new(spec.warmup_bars as usize),
+                funding_rate: 0.0,
+                position_weight: 0.0,
+            })
+            .collect();
+        let aggregators = spec
+            .instruments
+            .iter()
+            .map(|_| Aggregator::new(spec.bar_minutes))
+            .collect();
+        Self {
+            strategy,
+            spec,
+            spec_bytes,
+            input: Vec::new(),
+            output: Vec::new(),
+            slots,
+            aggregators,
+            targets: Targets::default(),
+        }
+    }
+
+    pub fn spec_bytes(&self) -> &[u8] {
+        &self.spec_bytes
+    }
+
+    /// 一块至少 `bytes` 字节的缓冲区，宿主把输入写进去。
+    pub fn input_buffer(&mut self, bytes: usize) -> &mut [u8] {
+        if self.input.len() < bytes {
+            self.input.resize(bytes, 0);
+        }
+        &mut self.input
+    }
+
+    /// 处理输入缓冲区里的前 `len` 字节，返回编码好的输出。
+    pub fn on_bar(&mut self, len: usize) -> &[u8] {
+        assert!(
+            len <= self.input.len(),
+            "输入长度 {len} 超过了缓冲区 {}",
+            self.input.len()
+        );
+        let input = &self.input[..len];
+        let now_ns = abi::i64_at(input, 0);
+        let n_bars = abi::u32_at(input, 8) as usize;
+        let warmup = abi::u32_at(input, 12) & FLAG_WARMUP != 0;
+        assert!(
+            len == INPUT_HEADER + n_bars * BAR_INPUT,
+            "输入长度 {len} 和 K 线数 {n_bars} 对不上"
+        );
+
+        let mut closed = false;
+        for i in 0..n_bars {
+            let at = INPUT_HEADER + i * BAR_INPUT;
+            let id = abi::u32_at(input, at);
+            let index = match self.slots.iter().position(|s| s.id == id) {
+                Some(index) => index,
+                None => panic!("输入里的品种 {id} 不在 spec().instruments 里"),
+            };
+            let minute = Bar {
+                open_time_ns: abi::i64_at(input, at + 8),
+                open: abi::f64_at(input, at + 16),
+                high: abi::f64_at(input, at + 24),
+                low: abi::f64_at(input, at + 32),
+                close: abi::f64_at(input, at + 40),
+                volume: abi::f64_at(input, at + 48),
+            };
+            self.slots[index].funding_rate = abi::f64_at(input, at + 56);
+            self.slots[index].position_weight = abi::f64_at(input, at + 64);
+            if let Some(bar) = self.aggregators[index].push(minute) {
+                self.slots[index].series.push(bar);
+                closed = true;
+            }
+        }
+
+        self.targets.items.clear();
+        let ready = self
+            .slots
+            .iter()
+            .all(|s| s.series.len() >= self.spec.warmup_bars as usize);
+        if closed && ready {
+            let ctx = Context {
+                slots: &self.slots,
+                now_ns,
+            };
+            self.strategy.on_bar(&ctx, &mut self.targets);
+            for (id, _) in &self.targets.items {
+                assert!(
+                    self.spec.instruments.contains(id),
+                    "策略给品种 {id} 设了目标，但它不在 spec().instruments 里"
+                );
+            }
+            if warmup {
+                self.targets.items.clear(); // 预热：状态照常更新，输出不算数
+            }
+        }
+
+        self.output.clear();
+        self.output
+            .extend_from_slice(&(self.targets.items.len() as u32).to_le_bytes());
+        self.output.extend_from_slice(&0u32.to_le_bytes());
+        for (id, weight) in &self.targets.items {
+            self.output.extend_from_slice(&id.to_le_bytes());
+            self.output.extend_from_slice(&0u32.to_le_bytes());
+            self.output.extend_from_slice(&weight.to_le_bytes());
+        }
+        &self.output
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::abi::{decode_output, encode_input, BarInput};
+    use crate::bars::MINUTE_NS;
+
+    /// 两个品种、2 分钟线、回看 2 根。输出：品种 1 = 最新收盘价的十分之一，品种 2 = 负的持仓比例。
+    #[derive(Default)]
+    struct Toy {
+        calls: u32,
+    }
+    impl Strategy for Toy {
+        fn spec(&self) -> Spec {
+            Spec {
+                instruments: vec![1, 2],
+                bar_minutes: 2,
+                warmup_bars: 2,
+            }
+        }
+        fn on_bar(&mut self, ctx: &Context, out: &mut Targets) {
+            self.calls += 1;
+            assert!(ctx.bars(1).len() >= 2 && ctx.bars(2).len() >= 2);
+            out.set(1, ctx.bars(1).get(0).close / 10.0);
+            out.set(2, -ctx.position_weight(2));
+            if ctx.funding_rate(2) > 0.5 {
+                out.set(2, 7.0); // 会被截到 1
+            }
+        }
+    }
+
+    fn bar(id: u32, minute: i64, close: f64, funding: f64, position: f64) -> BarInput {
+        BarInput {
+            instrument_id: id,
+            reserved: 0,
+            open_time_ns: minute * MINUTE_NS,
+            open: close,
+            high: close,
+            low: close,
+            close,
+            volume: 1.0,
+            funding_rate: funding,
+            position_weight: position,
+        }
+    }
+
+    fn step(host: &mut Host<Toy>, minute: i64, flags: u32, bars: &[BarInput]) -> Vec<(u32, f64)> {
+        let bytes = encode_input((minute + 1) * MINUTE_NS, flags, bars);
+        host.input_buffer(bytes.len())[..bytes.len()].copy_from_slice(&bytes);
+        decode_output(host.on_bar(bytes.len()))
+    }
+
+    #[test]
+    fn spec_is_encoded_with_the_abi_version_first() {
+        let host = Host::<Toy>::new();
+        let words: Vec<u32> = host
+            .spec_bytes()
+            .chunks(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        assert_eq!(words, vec![abi::ABI_VERSION, 2, 2, 2, 1, 2]);
+    }
+
+    #[test]
+    fn strategy_runs_only_when_a_bar_closes_and_every_instrument_is_warm() {
+        let mut host = Host::<Toy>::new();
+        let both = |m: i64, c: f64| [bar(1, m, c, 0.0, 0.0), bar(2, m, c, 0.0, 0.25)];
+        assert_eq!(step(&mut host, 0, 0, &both(0, 1.0)), vec![]); // 窗口没收完
+        assert_eq!(step(&mut host, 1, 0, &both(1, 2.0)), vec![]); // 第 1 根，还不够 2 根
+        assert_eq!(step(&mut host, 2, 0, &both(2, 3.0)), vec![]);
+        assert_eq!(host.strategy.calls, 0);
+        assert_eq!(
+            step(&mut host, 3, 0, &both(3, 4.0)),
+            vec![(1, 0.4), (2, -0.25)]
+        ); // 第 2 根，开始调用
+        assert_eq!(step(&mut host, 4, 0, &both(4, 5.0)), vec![]); // 窗口中间不调用
+        assert_eq!(host.strategy.calls, 1);
+    }
+
+    #[test]
+    fn warmup_flag_runs_the_strategy_but_discards_its_output() {
+        let mut host = Host::<Toy>::new();
+        for m in 0..4 {
+            let out = step(
+                &mut host,
+                m,
+                FLAG_WARMUP,
+                &[bar(1, m, 5.0, 0.0, 0.0), bar(2, m, 5.0, 0.0, 0.0)],
+            );
+            assert_eq!(out, vec![]);
+        }
+        assert_eq!(host.strategy.calls, 1);
+    }
+
+    #[test]
+    fn weights_are_clamped_and_one_instrument_can_lag_behind() {
+        let mut host = Host::<Toy>::new();
+        for m in 0..4 {
+            step(
+                &mut host,
+                m,
+                0,
+                &[bar(1, m, 99.0, 0.0, 0.0), bar(2, m, 1.0, 0.9, 0.0)],
+            );
+        }
+        // 这一分钟只有品种 1 的数据：照常工作，品种 2 沿用上次的资金费率
+        step(&mut host, 4, 0, &[bar(1, 4, 99.0, 0.0, 0.0)]);
+        assert_eq!(
+            step(&mut host, 5, 0, &[bar(1, 5, 99.0, 0.0, 0.0)]),
+            vec![(1, 1.0), (2, 1.0)]
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "对不上")]
+    fn malformed_input_length_panics() {
+        let mut host = Host::<Toy>::new();
+        let bytes = encode_input(0, 0, &[bar(1, 0, 1.0, 0.0, 0.0)]);
+        host.input_buffer(bytes.len())[..bytes.len()].copy_from_slice(&bytes);
+        host.on_bar(bytes.len() - 8);
+    }
+
+    #[test]
+    #[should_panic(expected = "品种 9 不在")]
+    fn unknown_instrument_in_input_panics() {
+        let mut host = Host::<Toy>::new();
+        step(&mut host, 0, 0, &[bar(9, 0, 1.0, 0.0, 0.0)]);
+    }
+
+    #[test]
+    fn panic_text_is_recorded_with_a_length_prefix_and_never_splits_a_character() {
+        record_panic("出错了");
+        let read = || {
+            let buf = PANIC_BUF.lock().unwrap_or_else(|e| e.into_inner());
+            let len = u32::from_le_bytes(buf[..4].try_into().unwrap()) as usize;
+            String::from_utf8(buf[4..4 + len].to_vec()).unwrap()
+        };
+        assert_eq!(read(), "出错了");
+        record_panic(&"错".repeat(400)); // 1200 字节，超过上限
+        assert_eq!(read(), "错".repeat(341)); // 1023 字节：再多一个字就超了
+    }
+}

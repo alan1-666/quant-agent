@@ -1,9 +1,13 @@
 [package]
 name = "quant-sdk"
-description = "策略接口、指标库和宿主边界（ABI）。本机版只给策略单测用，wasm 版随策略一起编进模块。"
+description = "策略接口、K 线合成和宿主边界（ABI）。本机版只给策略单测用，wasm 版随策略一起编进模块。"
 edition.workspace = true
 version.workspace = true
 publish.workspace = true
 
+[dependencies]
+# 数学函数用纯 Rust 实现，不用系统的 libm：本机单测和 wasm 里算出来的结果逐位一致。
+libm = "0.2"
+
 [lints.rust]
-unsafe_code = "deny"
+unsafe_code = "forbid"

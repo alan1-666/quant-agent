@@ -1,0 +1,13 @@
+[package]
+name = "strategy-module"
+description = "固定的外壳：把 strategy crate 里的策略导出成 wasm 模块。内容不随策略变化。"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+quant-sdk = { path = "../../sdk" }
+strategy = { path = "../seed" }

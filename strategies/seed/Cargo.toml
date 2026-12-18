@@ -1,0 +1,9 @@
+[package]
+name = "strategy"
+description = "策略本体。LLM 只改这个 crate 里的 src/lib.rs。"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[dependencies]
+quant-sdk = { path = "../../sdk" }
