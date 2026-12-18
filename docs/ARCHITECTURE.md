@@ -66,7 +66,8 @@ C++ 部分（线程、消息、行情、交易链路、风控、回测、性能�
 ```
 开发机（本机 Mac）：写代码、跑单测、手动回测；不跑 7×24 的循环
 
-研究机（A1 起，AWS 东京云主机，Linux x86-64；只有 LLM 的 API Key，没有任何交易所 Key）
+研究机（A1 起，Linux x86-64 云主机；没有任何交易所 Key。A1 用一台 2 核 8 GB 的机器只跑采集和测量，
+        执行模型生成代码的部分另放一台，见 docs/notes/research-host.md）
   agent harness（pi-durable，Node，§8.1）+ MCP 服务（Python，§8.2）
   Polymarket 套利测量（Python，常驻，§8.6）
   llm-loop (OpenEvolve，P1 起) ──▶ cargo 编译成 .wasm ──▶ backtest CLI（C++）──▶ 打分，反馈给模型

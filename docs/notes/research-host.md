@@ -1,0 +1,68 @@
+# 研究机记录
+
+> 不写 IP、密码和密钥。登录用本机 `~/.ssh/config` 里的别名，只用密钥。
+
+## 机器
+
+- 2 核、内存 7 GB、硬盘 96 GB，Ubuntu 24.04，归属马来西亚。Polymarket 的地区检测接口返回不拦。
+- 这台机器还有别的用途，所以**只放不执行模型生成代码的东西**：采集、订单簿重建、机会计算、Postgres、看板。模型写的策略的编译和运行、OpenEvolve、agent 放到另一台机器上。
+
+## 2026-12-18 初始化
+
+**停掉的旧服务**（只停止并取消开机自启，数据和配置都没删）：
+
+| 服务 | 怎么停的 | 恢复方法 |
+|---|---|---|
+| mcp-gateway 的 6 个容器 | `docker stop` | `docker start` 对应容器 |
+| mcp-gateway-sport-link（它的隧道） | `systemctl disable --now` | `systemctl enable --now` |
+| nginx（只挂了 mcp-gateway 一个站点） | 同上 | 同上 |
+| sing-box | 同上 | 同上 |
+| openclaw-gateway（root 的用户级服务） | `systemctl --user disable --now` | `systemctl --user enable --now` |
+
+没让停、所以没动的：8000 端口的订阅文件服务（feixing-sub）、pm2 管的两个 node 进程（4517、4518 端口）。
+
+**新装的**
+
+- 系统用户 `quant`：不能登录，家目录 `/opt/quant`，权限 750。
+- Postgres 16（系统包）：只监听本机。库 `quant`，角色 `quant`，通过本机套接字按系统用户认证，没有密码。
+- Python 3.12 虚拟环境：`/opt/quant/venv`。
+- 代码：`/opt/quant/app`，由 `deploy/deploy.sh <别名>` 从本机当前提交打包过去，上一版留在 `/opt/quant/app.old`。
+
+**服务**
+
+| 单元 | 作用 |
+|---|---|
+| `quant-poly-markets.timer` | 每小时触发一次 `quant-poly-markets.service`，拉全部未关闭盘口 |
+| `quant-poly-feed.service` | 订单簿推送、重建、对账、机会计算，常驻，挂了 10 秒后自动拉起 |
+
+两个服务都以 `quant` 身份运行，系统目录只读，看不到 `/home`。门槛目前是 20,000 美元，写在服务文件的环境变量里。
+
+## 常用命令
+
+```bash
+ssh <别名> 'journalctl -u quant-poly-feed -n 20 -o cat'
+```
+
+```bash
+ssh <别名> 'cd /opt/quant/app && sudo -u quant env QUANT_DATABASE_URL=postgresql:///quant /opt/quant/venv/bin/python -m research.poly.collect check'
+```
+
+## 实测
+
+2026-12-18，门槛 20,000 美元，刚部署完的前 6 分钟：
+
+| 项 | 研究机 | 本机（经代理）对比 |
+|---|---|---|
+| 拉一遍全量盘口 | 103,618 个，4 分 12 秒 | 22 分 45 秒 |
+| 订阅 | 6,383 个代币，79 个组合，30 秒内全部同步 | 相同 |
+| 断线 | 0 次 | 三分钟约 1 次 |
+| 序号跳号 | 0 | 0 |
+| 对账 | 5 次共 1,935 个可比，不一致 0 | 零不一致 |
+| 每秒增量 | 约 2,700 条 | 约 1,800 条 |
+| 资源 | CPU 约占一个核的 23%，内存 147 MB | — |
+| 入流量 | 约每秒 1.9 MB，折合一天约 165 GB | — |
+| 机会 | 0 | 0 |
+
+- 本机那个「连接被直接掐断」的问题，在研究机上没有出现，基本可以确定是本地代理造成的。观察时间只有 6 分钟，还要看更长时间。
+- **流量比预想的大**：一个月约 5 TB。要对照机器套餐的月流量上限；超了就提高门槛，或者只订属于互斥选项事件的代币（现在 6,383 个代币里只有一部分进了组合）。
+- 还没做：中断 10 分钟告警、看板、连续 24 小时验收。
