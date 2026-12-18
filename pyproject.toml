@@ -5,6 +5,8 @@ description = "AI 交易研究员：agent harness + MCP + 量化引擎"
 requires-python = ">=3.12"
 dependencies = [
     "httpx>=0.29.0",
+    "numpy>=2.5.5",
+    "polars>=2.2.0",
     "psycopg[binary]>=3.3.10",
     "websockets>=17.4",
 ]

@@ -4,3 +4,4 @@ target_include_directories(quant_core PUBLIC include)
 target_link_libraries(quant_core PRIVATE quant_options nlohmann_json::nlohmann_json)
 
 quant_test(core_test test/build_test.cpp test/fixed_test.cpp test/colfile_test.cpp LIBS quant_core)
+target_compile_definitions(core_test PRIVATE QUANT_CORE_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/test/fixtures")

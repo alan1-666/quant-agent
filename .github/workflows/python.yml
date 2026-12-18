@@ -2,9 +2,9 @@ name: python
 # Python：研究侧代码和脚本。
 on:
   push:
-    paths: ['research/**', 'tests/**', 'scripts/*.py', 'deploy/**', 'pyproject.toml', 'uv.lock', '.github/workflows/python.yml']
+    paths: ['research/**', 'libs/core/test/fixtures/**', 'config/**', 'tests/**', 'scripts/*.py', 'deploy/**', 'pyproject.toml', 'uv.lock', '.github/workflows/python.yml']
   pull_request:
-    paths: ['research/**', 'tests/**', 'scripts/*.py', 'deploy/**', 'pyproject.toml', 'uv.lock', '.github/workflows/python.yml']
+    paths: ['research/**', 'libs/core/test/fixtures/**', 'config/**', 'tests/**', 'scripts/*.py', 'deploy/**', 'pyproject.toml', 'uv.lock', '.github/workflows/python.yml']
 jobs:
   python:
     runs-on: ubuntu-latest

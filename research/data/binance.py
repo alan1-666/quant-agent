@@ -1,0 +1,294 @@
+"""币安 U 本位永续的历史数据：下载 → 数据湖（Parquet）→ 回测用的列文件，以及 refdata.json。
+
+    python -m research.data.binance download --symbol BTCUSDT --from 2024-01 --to 2024-12
+    python -m research.data.binance convert  --symbol BTCUSDT --from 2024-01 --to 2024-12
+    python -m research.data.binance refdata  --exchange-info exchangeInfo.json
+
+目录（都在 data/ 下，不进仓库）：
+    data/raw/binance_um/<klines_1m|funding>/<SYMBOL>/<文件名>.zip   官方原始文件，校验过 sha256
+    data/lake/binance_um/<klines_1m|funding>/<SYMBOL>/<月份>.parquet
+    data/col/binance_um/<SYMBOL>/<bars|funding>/                     列文件
+    data/refdata.json
+
+价格在列文件里是整数（真实值 × 10^price_exp），转换时逐行核对没有丢精度。
+"""
+
+import argparse
+import hashlib
+import io
+import json
+import zipfile
+from decimal import Decimal
+from pathlib import Path
+
+import httpx
+import numpy as np
+import polars as pl
+
+from research.data.colfile import write_dataset
+
+BASE = "https://data.binance.vision/data/futures/um/monthly"
+MINUTE_MS = 60_000
+RATE_EXP = 8  # 资金费率和费率类的数都放大 10^8，和 C++ 的 Money 一致
+
+KLINE_COLUMNS = [
+    "open_time", "open", "high", "low", "close", "volume", "close_time",
+    "quote_volume", "count", "taker_buy_volume", "taker_buy_quote_volume", "ignore",
+]  # fmt: skip
+FUNDING_COLUMNS = ["calc_time", "funding_interval_hours", "last_funding_rate"]
+
+
+class DataError(Exception):
+    """数据不符合预期：校验值不对、有洞、有重复、精度对不上。"""
+
+
+# ---- 下载 ----
+
+
+def source_url(kind: str, symbol: str, month: str) -> str:
+    if kind == "klines_1m":
+        return f"{BASE}/klines/{symbol}/1m/{symbol}-1m-{month}.zip"
+    if kind == "funding":
+        return f"{BASE}/fundingRate/{symbol}/{symbol}-fundingRate-{month}.zip"
+    raise ValueError(kind)
+
+
+def verify(content: bytes, checksum_text: str, name: str) -> None:
+    """checksum_text 是官方 .CHECKSUM 文件的内容：`<sha256>  <文件名>`。"""
+    expected = checksum_text.split()[0]
+    actual = hashlib.sha256(content).hexdigest()
+    if actual != expected:
+        raise DataError(f"{name}：sha256 是 {actual}，官方给的是 {expected}")
+
+
+def download(client: httpx.Client, root: Path, kind: str, symbol: str, month: str) -> Path:
+    """下载一个月的原始文件并校验。已经有了就跳过（落盘前校验过，所以存在即可信）。"""
+    url = source_url(kind, symbol, month)
+    path = root / "raw" / "binance_um" / kind / symbol / url.rsplit("/", 1)[1]
+    if path.exists():
+        return path
+    content = client.get(url).raise_for_status().content
+    verify(content, client.get(url + ".CHECKSUM").raise_for_status().text, path.name)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".part")
+    tmp.write_bytes(content)
+    tmp.rename(path)  # 写完再改名：中途断掉不会留下半个文件
+    return path
+
+
+# ---- 解析 ----
+
+
+def _read_csv(zip_bytes: bytes, columns: list[str]) -> pl.DataFrame:
+    with zipfile.ZipFile(io.BytesIO(zip_bytes)) as z:
+        (name,) = z.namelist()
+        raw = z.read(name)
+    # 老文件没有表头，新文件有。看第一个字符是不是数字来判断。
+    has_header = not raw[:1].isdigit()
+    return pl.read_csv(raw, has_header=has_header, new_columns=columns, infer_schema=False)
+
+
+def parse_klines(zip_bytes: bytes) -> pl.DataFrame:
+    """一个月的 1 分钟线。价格和成交量保留成十进制字符串，不在这里转浮点。"""
+    df = _read_csv(zip_bytes, KLINE_COLUMNS)
+    return df.select(
+        pl.col("open_time").cast(pl.Int64).alias("open_time_ms"),
+        "open", "high", "low", "close", "volume", "quote_volume",
+        pl.col("count").cast(pl.Int64).alias("trades"),
+    )  # fmt: skip
+
+
+def parse_funding(zip_bytes: bytes) -> pl.DataFrame:
+    df = _read_csv(zip_bytes, FUNDING_COLUMNS)
+    return df.select(
+        pl.col("calc_time").cast(pl.Int64).alias("calc_time_ms"),
+        pl.col("funding_interval_hours").cast(pl.Int64).alias("interval_hours"),
+        pl.col("last_funding_rate").alias("rate"),
+    )
+
+
+# ---- 十进制字符串 → 整数，精确 ----
+
+
+def to_fixed(text: pl.Series, exp: int) -> np.ndarray:
+    """把十进制字符串精确转成整数（真实值 × 10^exp）。小数位超过 exp 就报错，绝不四舍五入。
+
+    做法是纯字符串操作：去掉小数点、右边补 0。不经过浮点，所以没有任何舍入。
+    """
+    # 官方的老文件里偶尔有科学计数法（2020 年的资金费率出现过 "8.4E-7"）。
+    # 用任意精度的十进制把它展开成普通写法，仍然是精确的。
+    scientific = text.str.contains("[eE]")
+    if scientific.any():
+        plain = [f"{Decimal(t):f}" if s else t for t, s in zip(text, scientific)]
+        text = pl.Series(text.name, plain, dtype=pl.String)
+    parts = text.str.split_exact(".", 1).struct.rename_fields(["whole", "frac"]).struct.unnest()
+    frac = parts["frac"].fill_null("")
+    too_long = frac.str.strip_chars_end("0").str.len_chars() > exp
+    if too_long.any():
+        bad = text.filter(too_long)[0]
+        raise DataError(f"{text.name}：{bad!r} 的小数位超过 {exp} 位，转成整数会丢精度")
+    digits = parts["whole"] + frac.str.slice(0, exp).str.pad_end(exp, "0")
+    return digits.cast(pl.Int64).to_numpy()
+
+
+# ---- 检查 ----
+
+
+def check_minutes(open_time_ms: np.ndarray, label: str) -> None:
+    """1 分钟线必须从头到尾一分钟一根：没有洞、没有重复、没有乱序、都落在整分钟上。"""
+    if len(open_time_ms) == 0:
+        raise DataError(f"{label}：没有数据")
+    if (open_time_ms % MINUTE_MS != 0).any():
+        raise DataError(f"{label}：有不在整分钟上的时间")
+    steps = np.diff(open_time_ms)
+    bad = np.flatnonzero(steps != MINUTE_MS)
+    if len(bad):
+        i = int(bad[0])
+        kind = "重复或乱序" if steps[i] <= 0 else f"缺了 {int(steps[i]) // MINUTE_MS - 1} 分钟"
+        raise DataError(f"{label}：{int(open_time_ms[i])} 之后{kind}（一共 {len(bad)} 处不连续）")
+
+
+def snap_funding_time(calc_time_ms: np.ndarray, label: str) -> np.ndarray:
+    """资金费的结算时间在文件里有几毫秒的抖动（…800001、…600005），对齐到整分钟。偏差超过 1 秒就报错。"""
+    snapped = (calc_time_ms + MINUTE_MS // 2) // MINUTE_MS * MINUTE_MS
+    off = np.abs(calc_time_ms - snapped)
+    if len(off) and off.max() > 1_000:
+        raise DataError(f"{label}：结算时间 {int(calc_time_ms[off.argmax()])} 离整分钟超过 1 秒")
+    if (np.diff(snapped) <= 0).any():
+        raise DataError(f"{label}：结算时间有重复或乱序")
+    return snapped
+
+
+# ---- 数据湖和列文件 ----
+
+
+def months(first: str, last: str) -> list[str]:
+    y, m = map(int, first.split("-"))
+    end = tuple(map(int, last.split("-")))
+    out = []
+    while (y, m) <= end:
+        out.append(f"{y:04d}-{m:02d}")
+        y, m = (y + 1, 1) if m == 12 else (y, m + 1)
+    return out
+
+
+def lake_path(root: Path, kind: str, symbol: str, month: str) -> Path:
+    return root / "lake" / "binance_um" / kind / symbol / f"{month}.parquet"
+
+
+def to_lake(root: Path, kind: str, symbol: str, month: str, zip_path: Path) -> Path:
+    """原始文件 → Parquet。数值列在湖里仍是十进制字符串，原样保留；另加一份 float 列方便研究时直接用。"""
+    parse = parse_klines if kind == "klines_1m" else parse_funding
+    df = parse(zip_path.read_bytes())
+    numeric = ["open", "high", "low", "close", "volume", "quote_volume"] if kind == "klines_1m" else ["rate"]
+    df = df.with_columns(pl.col(c).cast(pl.Float64).alias(f"{c}_f") for c in numeric)
+    path = lake_path(root, kind, symbol, month)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    df.write_parquet(path)
+    return path
+
+
+def build_bars(frames: list[pl.DataFrame], price_exp: int, label: str) -> dict[str, np.ndarray]:
+    df = pl.concat(frames)
+    time_ms = df["open_time_ms"].to_numpy()
+    check_minutes(time_ms, label)
+    columns = {"open_time_ns": time_ms * 1_000_000}
+    for name in ("open", "high", "low", "close"):
+        columns[name] = to_fixed(df[name], price_exp)
+    columns["volume"] = df["volume"].cast(pl.Float64).to_numpy()  # 成交量只给策略算信号用，用浮点
+    o, h, lo, c = (columns[k] for k in ("open", "high", "low", "close"))
+    if ((h < np.maximum(o, c)) | (lo > np.minimum(o, c)) | (lo <= 0)).any():
+        raise DataError(f"{label}：有 K 线的最高最低价和开收盘价对不上")
+    return columns
+
+
+def build_funding(frames: list[pl.DataFrame], label: str) -> dict[str, np.ndarray]:
+    df = pl.concat(frames)
+    time_ms = snap_funding_time(df["calc_time_ms"].to_numpy(), label)
+    return {"funding_time_ns": time_ms * 1_000_000, "rate": to_fixed(df["rate"], RATE_EXP)}
+
+
+def convert(root: Path, symbol: str, first: str, last: str, price_exp: int) -> dict[str, int]:
+    """数据湖 → 列文件。返回各数据集的行数。"""
+    span = months(first, last)
+    out = root / "col" / "binance_um" / symbol
+    bars = build_bars([pl.read_parquet(lake_path(root, "klines_1m", symbol, m)) for m in span], price_exp, f"{symbol} K 线")
+    funding = build_funding([pl.read_parquet(lake_path(root, "funding", symbol, m)) for m in span], f"{symbol} 资金费")
+    write_dataset(out / "bars", bars)
+    write_dataset(out / "funding", funding)
+    return {"bars": len(bars["open_time_ns"]), "funding": len(funding["rate"])}
+
+
+# ---- refdata.json ----
+
+
+def _decimals(text: str) -> int:
+    return len(text.rstrip("0").partition(".")[2]) if "." in text else 0
+
+
+def refdata_from_exchange_info(info: dict, ids: dict[str, int], maker_fee: str, taker_fee: str, slippage: str) -> dict:
+    """从 /fapi/v1/exchangeInfo 的返回生成 refdata.json 的内容。数值全部以十进制字符串原样传递。"""
+    by_symbol = {s["symbol"]: s for s in info["symbols"]}
+    out = []
+    for symbol, instrument_id in sorted(ids.items(), key=lambda kv: kv[1]):
+        s = by_symbol.get(symbol)
+        if s is None:
+            raise DataError(f"exchangeInfo 里没有 {symbol}")
+        filters = {f["filterType"]: f for f in s["filters"]}
+        tick, lot = filters["PRICE_FILTER"]["tickSize"], filters["LOT_SIZE"]["stepSize"]
+        # price_exp 取交易所声明的价格精度，不取 tick 的小数位：
+        # BTCUSDT 现在的 tick 是 0.1，但早年的历史价格有两位小数。
+        price_exp, qty_exp = s["pricePrecision"], s["quantityPrecision"]
+        if _decimals(tick) > price_exp or _decimals(lot) > qty_exp:
+            raise DataError(f"{symbol}：tick {tick} 或 lot {lot} 的小数位超过了声明的精度")
+        if price_exp + qty_exp > 8:
+            raise DataError(f"{symbol}：价格和数量的小数位加起来超过 8，名义价值没法精确表示")
+        out.append({
+            "id": instrument_id, "symbol": symbol, "price_exp": price_exp, "qty_exp": qty_exp,
+            "tick": tick, "lot": lot, "min_notional": filters["MIN_NOTIONAL"]["notional"],
+            "maker_fee": maker_fee, "taker_fee": taker_fee, "slippage": slippage,
+        })  # fmt: skip
+    return {"instruments": out}
+
+
+# ---- 命令行 ----
+
+
+def main(argv: list[str] | None = None) -> None:
+    p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    p.add_argument("--root", type=Path, default=Path("data"))
+    sub = p.add_subparsers(dest="cmd", required=True)
+    for name in ("download", "convert"):
+        s = sub.add_parser(name)
+        s.add_argument("--symbol", required=True)
+        s.add_argument("--from", dest="first", required=True, help="起始月份，如 2024-01")
+        s.add_argument("--to", dest="last", required=True)
+    sub.choices["convert"].add_argument("--refdata", type=Path, help="默认 <root>/refdata.json")
+    r = sub.add_parser("refdata")
+    r.add_argument("--exchange-info", type=Path, required=True, help="/fapi/v1/exchangeInfo 的返回，存成文件")
+    r.add_argument("--instruments", type=Path, default=Path("config/instruments.json"))
+    r.add_argument("--maker-fee", default="0.0002")
+    r.add_argument("--taker-fee", default="0.0005")
+    r.add_argument("--slippage", default="0.0002")
+    a = p.parse_args(argv)
+
+    if a.cmd == "download":
+        with httpx.Client(timeout=120, follow_redirects=True) as client:
+            for month in months(a.first, a.last):
+                for kind in ("klines_1m", "funding"):
+                    to_lake(a.root, kind, a.symbol, month, download(client, a.root, kind, a.symbol, month))
+                print(month, "完成")
+    elif a.cmd == "convert":
+        refdata = json.loads((a.refdata or a.root / "refdata.json").read_text())
+        (info,) = [i for i in refdata["instruments"] if i["symbol"] == a.symbol]
+        print(convert(a.root, a.symbol, a.first, a.last, info["price_exp"]))
+    elif a.cmd == "refdata":
+        ids = json.loads(a.instruments.read_text())["binance_um"]
+        doc = refdata_from_exchange_info(json.loads(a.exchange_info.read_text()), ids, a.maker_fee, a.taker_fee, a.slippage)
+        a.root.mkdir(parents=True, exist_ok=True)
+        (a.root / "refdata.json").write_text(json.dumps(doc, indent=2) + "\n")
+        print(f"写了 {len(doc['instruments'])} 个品种")
+
+
+if __name__ == "__main__":
+    main()

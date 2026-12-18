@@ -124,3 +124,45 @@ TEST_F(ColFile, MoveTransfersTheMapping) {
     fs::remove_all(dir);
     EXPECT_EQ(c.i64("open_time")[0], 1);
 }
+
+// ---- 和 Python 的互通 ----
+// fixtures/py_dataset 是 Python（research/data/colfile.py）写出来、提交进仓库的。
+// Python 那边有一条测试保证它现在写出来的和这份逐字节相同；这里保证 C++
+// 读得对、写出来的也逐字节相同。
+
+namespace {
+std::string slurp(const fs::path& p) {
+    std::ifstream in(p, std::ios::binary);
+    return {std::istreambuf_iterator<char>(in), {}};
+}
+const fs::path kPyDataset = fs::path(QUANT_CORE_FIXTURES) / "py_dataset";
+const std::vector<std::int64_t> kTimes{0, 60'000'000'000, -1};
+const std::vector<std::int64_t> kCloses{6712310, -5, std::int64_t{1} << 62};
+const std::vector<double> kVolumes{0.1, -2.5, 1e300};
+} // namespace
+
+TEST(ColFileInterop, ReadsADatasetWrittenByPython) {
+    Dataset d(kPyDataset);
+    ASSERT_EQ(d.rows(), 3u);
+    auto times = d.i64("open_time_ns");
+    auto closes = d.i64("close");
+    auto volumes = d.f64("volume");
+    EXPECT_EQ(std::vector(times.begin(), times.end()), kTimes);
+    EXPECT_EQ(std::vector(closes.begin(), closes.end()), kCloses);
+    EXPECT_EQ(std::vector(volumes.begin(), volumes.end()), kVolumes);
+}
+
+TEST(ColFileInterop, WritesTheSameBytesAsPython) {
+    auto dir = fs::temp_directory_path() / ("quant_interop_" + std::to_string(::getpid()));
+    fs::remove_all(dir);
+    {
+        DatasetWriter w(dir);
+        w.add("open_time_ns", std::span<const std::int64_t>(kTimes));
+        w.add("close", std::span<const std::int64_t>(kCloses));
+        w.add("volume", std::span<const double>(kVolumes));
+        w.finish();
+    }
+    for (const char* name : {"meta.json", "open_time_ns.bin", "close.bin", "volume.bin"})
+        EXPECT_EQ(slurp(dir / name), slurp(kPyDataset / name)) << name;
+    fs::remove_all(dir);
+}

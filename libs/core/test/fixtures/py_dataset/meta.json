@@ -1,0 +1,1 @@
+{"format":1,"rows":3,"columns":[{"name":"open_time_ns","type":"i64"},{"name":"close","type":"i64"},{"name":"volume","type":"f64"}]}

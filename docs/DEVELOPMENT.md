@@ -67,7 +67,7 @@
 | 0.4 | `libs/wasm`：加载检查、fuel、内存上限、读 panic 信息 | Claude | 故意写越界、死循环、带导入的模块，各自按预期被拒绝或 trap。**完成（12-18）**：18 条测试在三种构建下全过，种子策略经 C++ 宿主的结果与 Rust 本机逐位一致；讲解 `docs/notes/wasm.md` |
 | 0.5 | `libs/sim`，以及它要用的品种信息（refdata）和时钟接口 | Claude | 单测覆盖架构文档 §7.2 的每条规则。**完成（12-18）**：20 条测试在三种构建下全过，手续费用 Python Decimal 独立对照，账本守恒；讲解 `docs/notes/sim.md`。时钟接口挪到 0.6 |
 | 0.6 | `libs/risk`（事前部分）、`libs/oms`，以及它们之间传递的消息结构体 | Claude | 单测覆盖 §5.1、§6.1 第 1 层的每条规则和订单状态机的每条边。**完成（12-18）**：risk 15 条、状态机 64 种组合全核对、oms 22 条、接成交模型的端到端 1 条，三种构建全过；讲解 `docs/notes/oms.md`。时钟接口、线程间的消息结构体、对账和重启恢复属于 P2 的交易进程 |
-| 0.7 | Python 数据下载：币安永续 1m K 线、资金费率 → Parquet，再转成 backtest 用的列文件 | Claude | 和 REST 抽查一致，没有洞、没有重复；Parquet 和列文件逐行对得上 |
+| 0.7 | Python 数据下载：币安永续 1m K 线、资金费率 → Parquet，再转成 backtest 用的列文件 | Claude | 和 REST 抽查一致，没有洞、没有重复；Parquet 和列文件逐行对得上。**完成（12-18）**：BTCUSDT 三个月实测 131,040 根 K 线、273 条资金费，和 REST 抽查全部一致；Python 写、C++ 读的互通测试；同时生成 refdata.json；讲解 `docs/notes/data.md` |
 | 0.8 | `apps/backtest` | Claude | 跑通种子策略，输出 result.json 和权益曲线 |
 | 0.9 | 确定性验收 | 一起 | 两次运行逐字节一致；Mac 和 Linux 逐字节一致；手算的小样例对得上 |
 | 0.10 | 回测吞吐基线 | Claude | 第一页 `docs/perf` 记录：每秒处理的 K 线条数、火焰图 |
