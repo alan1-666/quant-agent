@@ -134,26 +134,49 @@ TEST(Ioc, SellSlipsDownward) {
 }
 
 TEST(Ioc, SlippedPriceIsRoundedAgainstUsToTheTick) {
-    Fixture f;       // 开盘 50001.3 × 0.0002 = 10.00026，四舍五入到 10.0；先用一个凑不整的开盘价
+    Fixture f;
     f.info.tick = 5; // tick 0.5
     Sim sim{{&f.info, 1}, {.initial_cash = 10'000 * kUsd}};
     sim.submit(order(1, Side::Buy, OrderKind::Ioc, "60000.0", "0.100"), 0, f.out);
     sim.submit(order(2, Side::Sell, OrderKind::Ioc, "40000.0", "0.100"), 0, f.out);
     sim.on_bar(1, bar(0, "50001.5", "50001.5", "50001.5", "50001.5"), f.out);
-    // 滑点 = 50001.5 × 0.0002 = 10.0003 → 10.0（raw 100）。买 50011.5 已在 tick 上；
-    EXPECT_EQ(f.out[2].fill_price, px("50011.5"));
-    EXPECT_EQ(f.out[3].fill_price, px("49991.5"));
+    // 买：50001.5 × 1.0002 = 50011.5003，哪怕只多出 0.0003 也往上取到下一个 tick：50012.0
+    // 卖：50001.5 × 0.9998 = 49991.4997，往下取到 49991.0
+    EXPECT_EQ(f.out[2].fill_price, px("50012.0"));
+    EXPECT_EQ(f.out[3].fill_price, px("49991.0"));
 
     f.out.clear();
-    f.info.slippage =
-        30'000;       // 3 个基点：50001.5 × 0.0003 = 15.00045 → 15.0，买 50016.5，卖 49986.5
-    f.info.tick = 20; // tick 2.0：买往上取到 50018.0，卖往下取到 49986.0
+    f.info.slippage = 30'000; // 3 个基点：买 50016.50045，卖 49986.49955
+    f.info.tick = 20;         // tick 2.0：买往上取到 50018.0，卖往下取到 49986.0
     Sim sim2{{&f.info, 1}, {.initial_cash = 10'000 * kUsd}};
     sim2.submit(order(1, Side::Buy, OrderKind::Ioc, "60000.0", "0.100"), 0, f.out);
     sim2.submit(order(2, Side::Sell, OrderKind::Ioc, "40000.0", "0.100"), 0, f.out);
     sim2.on_bar(1, bar(0, "50001.5", "50001.5", "50001.5", "50001.5"), f.out);
     EXPECT_EQ(f.out[2].fill_price, px("50018.0"));
     EXPECT_EQ(f.out[3].fill_price, px("49986.0"));
+}
+
+// 成交价永远不比「开盘价 × (1 ± 滑点)」对我们更有利，而且离它不到一个 tick。
+TEST(Ioc, FillPriceIsNeverBetterThanTheExactSlippedPrice) {
+    for (std::int64_t tick : {1, 5, 10})
+        for (std::int64_t open = 300'000; open < 300'400; open += tick) {
+            Fixture f;
+            f.info.tick = tick;
+            f.info.slippage = 33'333; // 除不尽
+            Sim sim{{&f.info, 1}, {.initial_cash = 10'000 * kUsd}};
+            sim.submit({1, 1, Side::Buy, OrderKind::Ioc, 400'000, 100}, 0, f.out);
+            sim.submit({2, 1, Side::Sell, OrderKind::Ioc, 200'000, 100}, 0, f.out);
+            sim.on_bar(1, {0, open, open, open, open}, f.out);
+            __int128 buy = static_cast<__int128>(f.out[2].fill_price) * kMoneyOne;
+            __int128 sell = static_cast<__int128>(f.out[3].fill_price) * kMoneyOne;
+            __int128 buy_exact = static_cast<__int128>(open) * (kMoneyOne + 33'333);
+            __int128 sell_exact = static_cast<__int128>(open) * (kMoneyOne - 33'333);
+            __int128 step = static_cast<__int128>(tick) * kMoneyOne;
+            ASSERT_GE(buy, buy_exact) << open;
+            ASSERT_LT(buy - step, buy_exact) << open;
+            ASSERT_LE(sell, sell_exact) << open;
+            ASSERT_GT(sell + step, sell_exact) << open;
+        }
 }
 
 TEST(Ioc, CanceledWhenSlippedPriceIsWorseThanTheProtectionPrice) {

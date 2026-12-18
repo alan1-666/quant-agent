@@ -132,10 +132,14 @@ void Sim::on_bar(std::uint32_t id, const Bar& bar, std::vector<ExecReport>& out)
         }
         bool buy = o.side == Side::Buy;
         if (o.kind == OrderKind::Ioc) {
-            // 开盘价往不利方向加滑点，再往不利方向取整到 tick。
-            std::int64_t slip = mul_div_round(bar.open, slip_rate, kMoneyOne);
-            std::int64_t price = buy ? ceil_to_step(bar.open + slip, b->info.tick)
-                                     : floor_to_step(bar.open - slip, b->info.tick);
+            // 开盘价往不利方向加滑点：先精确算出 开盘价 × (1 ± 滑点)，再往不利方向取整到 tick。
+            // 买价只会往上取、卖价只会往下取，不会因为舍入少算滑点。
+            __int128 exact =
+                static_cast<__int128>(bar.open) * (kMoneyOne + (buy ? slip_rate : -slip_rate));
+            std::int64_t whole = static_cast<std::int64_t>(exact / kMoneyOne); // 向下取整
+            bool has_fraction = exact % kMoneyOne != 0;
+            std::int64_t price = buy ? ceil_to_step(whole + (has_fraction ? 1 : 0), b->info.tick)
+                                     : floor_to_step(whole, b->info.tick);
             if (buy ? price <= o.price : price >= o.price)
                 fill(*b, o, price, false, bar.open_time_ns, out);
             else

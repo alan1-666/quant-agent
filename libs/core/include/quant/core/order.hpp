@@ -25,7 +25,8 @@ struct OrderRequest {
     std::int64_t qty{};   // raw，正数
 };
 
-enum class OrderStatus : std::uint8_t { New, Rejected, Filled, Canceled };
+// PartiallyFilled 和 Filled 的回报都带这一笔成交的价格和数量（不是累计）。
+enum class OrderStatus : std::uint8_t { New, Rejected, PartiallyFilled, Filled, Canceled };
 
 enum class RejectReason : std::uint8_t {
     None,
@@ -46,7 +47,7 @@ struct ExecReport {
     RejectReason reason{};
     Side side{};
     bool is_maker{};
-    std::int64_t fill_price{}; // raw；只有 Filled 时有意义
+    std::int64_t fill_price{}; // raw；只有成交回报里有意义
     std::int64_t fill_qty{};   // raw
     Money fee{};               // 正数是付出，负数是返佣
     friend bool operator==(const ExecReport&, const ExecReport&) = default;
