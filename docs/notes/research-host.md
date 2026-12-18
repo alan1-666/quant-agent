@@ -70,3 +70,7 @@ ssh <别名> 'cd /opt/quant/app && sudo -u quant env QUANT_DATABASE_URL=postgres
 同一天晚些时候改成「只订组合用到的代币」，门槛降到 1,000 美元：订阅 6,757 个代币、599 个组合；每秒增量约 3,400 条，CPU 约占一个核的 35%，内存 187 MB，入流量约每秒 2.7 MB（一天约 230 GB）。零断线、零跳号，对账零不一致。流量没有降下来，因为多选项的大事件本身就很活跃。
 
 加入梯子之后：订阅 8,100 个代币、6,260 个组合；每秒增量约 5,000 条，CPU 约占一个核的 43%，内存 210 MB。零断线、零跳号，对账零不一致。
+
+## 2026-12-18 停掉 Polymarket 采集
+
+项目收窄到只做币安永续。`quant-poly-feed.service` 和 `quant-poly-markets.timer` 已停止并取消开机自启，入流量从每秒 2.7 MB 降到约 31 KB。数据库里的数据（约 835 MB）和 `/opt/quant/app` 里的代码都留着。这台机器现在只有 Postgres 在跑，等 P0 的数据下载和 A1 的 registry 来用。
