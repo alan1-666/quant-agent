@@ -65,7 +65,7 @@
 | 0.2 | `libs/core`：定点数、列文件 mmap 读写 | Claude | **完成（12-18）**：24 条测试在三种构建下全过，讲解见 `docs/notes/core.md`。品种信息、消息结构体、时钟接口挪到 0.5 和 0.6，和第一个用它们的模块一起写 |
 | 0.3 | `sdk` + `strategies/template` + 种子策略 | Claude | `cargo test` 通过；编出的 .wasm 导入表为空。**完成（12-18）**：19 条测试通过，模块无导入，wasmtime 实际加载后结果与本机逐位一致；讲解 `docs/notes/sdk.md`。`abi.h` 挪到 0.4 |
 | 0.4 | `libs/wasm`：加载检查、fuel、内存上限、读 panic 信息 | Claude | 故意写越界、死循环、带导入的模块，各自按预期被拒绝或 trap。**完成（12-18）**：18 条测试在三种构建下全过，种子策略经 C++ 宿主的结果与 Rust 本机逐位一致；讲解 `docs/notes/wasm.md` |
-| 0.5 | `libs/sim`，以及它要用的品种信息（refdata）和时钟接口 | Claude | 单测覆盖架构文档 §7.2 的每条规则 |
+| 0.5 | `libs/sim`，以及它要用的品种信息（refdata）和时钟接口 | Claude | 单测覆盖架构文档 §7.2 的每条规则。**完成（12-18）**：20 条测试在三种构建下全过，手续费用 Python Decimal 独立对照，账本守恒；讲解 `docs/notes/sim.md`。时钟接口挪到 0.6 |
 | 0.6 | `libs/risk`（事前部分）、`libs/oms`，以及它们之间传递的消息结构体 | Claude | 单测覆盖 §5.1、§6.1 第 1 层的每条规则和订单状态机的每条边 |
 | 0.7 | Python 数据下载：币安永续 1m K 线、资金费率 → Parquet，再转成 backtest 用的列文件 | Claude | 和 REST 抽查一致，没有洞、没有重复；Parquet 和列文件逐行对得上 |
 | 0.8 | `apps/backtest` | Claude | 跑通种子策略，输出 result.json 和权益曲线 |
