@@ -540,7 +540,7 @@ P2 之后穿插着做，不挡主线。每项做完写一页 `docs/perf` 记录�
 | 存储 | Postgres（registry、批准签名、agent 运行记录、测量结果、成交记录）；C++ 侧客户端用 libpq |
 | Agent harness | TypeScript，Node ≥ 22.19；`pi-durable`、`pi-ai`、`pi-mcp`、`chord`、`pi-schema` 全部锁定 1.10.0（`npm ci --ignore-scripts`）；存储用 Node 自带的 SQLite |
 | MCP 服务和批量流程 | Python ≥ 3.11，uv 管理；MCP 官方 SDK `mcp` 2.x；批量判断盘口关系直接用模型厂商的官方 SDK；pytest、ruff |
-| Polymarket 数据 | 官方 SDK `polymarket-client`（还没到 1.0，锁定版本），只用不需要 Key 的公开客户端 |
+| Polymarket 数据 | 用 httpx 直接调两个公开接口（Gamma 的盘口列表、CLOB 的 `POST /books`），不需要 Key。没用官方 SDK：它还没到 1.0，而我们只用到这两个接口 |
 | 研究侧 | Python：OpenEvolve、polars、数据下载脚本 |
 | 部署 | Linux（AWS 东京），trader 和 risk-guard 各一个二进制；systemd 管理（`Restart=always`，trader 用 libsystemd 的 `sd_notify` 喂 watchdog） |
 
