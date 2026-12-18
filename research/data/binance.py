@@ -119,7 +119,7 @@ def to_fixed(text: pl.Series, exp: int) -> np.ndarray:
     # 用任意精度的十进制把它展开成普通写法，仍然是精确的。
     scientific = text.str.contains("[eE]")
     if scientific.any():
-        plain = [f"{Decimal(t):f}" if s else t for t, s in zip(text, scientific)]
+        plain = [f"{Decimal(t):f}" if s else t for t, s in zip(text, scientific, strict=True)]
         text = pl.Series(text.name, plain, dtype=pl.String)
     parts = text.str.split_exact(".", 1).struct.rename_fields(["whole", "frac"]).struct.unnest()
     frac = parts["frac"].fill_null("")
@@ -180,7 +180,11 @@ def to_lake(root: Path, kind: str, symbol: str, month: str, zip_path: Path) -> P
     """原始文件 → Parquet。数值列在湖里仍是十进制字符串，原样保留；另加一份 float 列方便研究时直接用。"""
     parse = parse_klines if kind == "klines_1m" else parse_funding
     df = parse(zip_path.read_bytes())
-    numeric = ["open", "high", "low", "close", "volume", "quote_volume"] if kind == "klines_1m" else ["rate"]
+    numeric = (
+        ["open", "high", "low", "close", "volume", "quote_volume"]
+        if kind == "klines_1m"
+        else ["rate"]
+    )
     df = df.with_columns(pl.col(c).cast(pl.Float64).alias(f"{c}_f") for c in numeric)
     path = lake_path(root, kind, symbol, month)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -212,8 +216,14 @@ def convert(root: Path, symbol: str, first: str, last: str, price_exp: int) -> d
     """数据湖 → 列文件。返回各数据集的行数。"""
     span = months(first, last)
     out = root / "col" / "binance_um" / symbol
-    bars = build_bars([pl.read_parquet(lake_path(root, "klines_1m", symbol, m)) for m in span], price_exp, f"{symbol} K 线")
-    funding = build_funding([pl.read_parquet(lake_path(root, "funding", symbol, m)) for m in span], f"{symbol} 资金费")
+    bars = build_bars(
+        [pl.read_parquet(lake_path(root, "klines_1m", symbol, m)) for m in span],
+        price_exp,
+        f"{symbol} K 线",
+    )
+    funding = build_funding(
+        [pl.read_parquet(lake_path(root, "funding", symbol, m)) for m in span], f"{symbol} 资金费"
+    )
     write_dataset(out / "bars", bars)
     write_dataset(out / "funding", funding)
     return {"bars": len(bars["open_time_ns"]), "funding": len(funding["rate"])}
@@ -226,7 +236,9 @@ def _decimals(text: str) -> int:
     return len(text.rstrip("0").partition(".")[2]) if "." in text else 0
 
 
-def refdata_from_exchange_info(info: dict, ids: dict[str, int], maker_fee: str, taker_fee: str, slippage: str) -> dict:
+def refdata_from_exchange_info(
+    info: dict, ids: dict[str, int], maker_fee: str, taker_fee: str, slippage: str
+) -> dict:
     """从 /fapi/v1/exchangeInfo 的返回生成 refdata.json 的内容。数值全部以十进制字符串原样传递。"""
     by_symbol = {s["symbol"]: s for s in info["symbols"]}
     out = []
@@ -265,7 +277,9 @@ def main(argv: list[str] | None = None) -> None:
         s.add_argument("--to", dest="last", required=True)
     sub.choices["convert"].add_argument("--refdata", type=Path, help="默认 <root>/refdata.json")
     r = sub.add_parser("refdata")
-    r.add_argument("--exchange-info", type=Path, required=True, help="/fapi/v1/exchangeInfo 的返回，存成文件")
+    r.add_argument(
+        "--exchange-info", type=Path, required=True, help="/fapi/v1/exchangeInfo 的返回，存成文件"
+    )
     r.add_argument("--instruments", type=Path, default=Path("config/instruments.json"))
     r.add_argument("--maker-fee", default="0.0002")
     r.add_argument("--taker-fee", default="0.0005")
@@ -276,7 +290,13 @@ def main(argv: list[str] | None = None) -> None:
         with httpx.Client(timeout=120, follow_redirects=True) as client:
             for month in months(a.first, a.last):
                 for kind in ("klines_1m", "funding"):
-                    to_lake(a.root, kind, a.symbol, month, download(client, a.root, kind, a.symbol, month))
+                    to_lake(
+                        a.root,
+                        kind,
+                        a.symbol,
+                        month,
+                        download(client, a.root, kind, a.symbol, month),
+                    )
                 print(month, "完成")
     elif a.cmd == "convert":
         refdata = json.loads((a.refdata or a.root / "refdata.json").read_text())
@@ -284,7 +304,9 @@ def main(argv: list[str] | None = None) -> None:
         print(convert(a.root, a.symbol, a.first, a.last, info["price_exp"]))
     elif a.cmd == "refdata":
         ids = json.loads(a.instruments.read_text())["binance_um"]
-        doc = refdata_from_exchange_info(json.loads(a.exchange_info.read_text()), ids, a.maker_fee, a.taker_fee, a.slippage)
+        doc = refdata_from_exchange_info(
+            json.loads(a.exchange_info.read_text()), ids, a.maker_fee, a.taker_fee, a.slippage
+        )
         a.root.mkdir(parents=True, exist_ok=True)
         (a.root / "refdata.json").write_text(json.dumps(doc, indent=2) + "\n")
         print(f"写了 {len(doc['instruments'])} 个品种")

@@ -40,7 +40,9 @@ def test_parses_files_with_and_without_a_header():
 
 
 def test_parses_funding():
-    df = bn.parse_funding(zipped("calc_time,funding_interval_hours,last_funding_rate\n1790812800001,8,0.00007981\n"))
+    df = bn.parse_funding(
+        zipped("calc_time,funding_interval_hours,last_funding_rate\n1790812800001,8,0.00007981\n")
+    )
     assert df.row(0) == (1790812800001, 8, "0.00007981")
 
 
@@ -50,7 +52,11 @@ def test_parses_funding():
 def test_to_fixed_is_exact_string_arithmetic():
     s = pl.Series("p", ["7189.43", "7177", "0.1", "83576.80", "12.3", "0", "100.00"])
     assert bn.to_fixed(s, 2).tolist() == [718943, 717700, 10, 8357680, 1230, 0, 10000]
-    assert bn.to_fixed(pl.Series("r", ["0.00007981", "-0.00010000", "0.0001"]), 8).tolist() == [7981, -10000, 10000]
+    assert bn.to_fixed(pl.Series("r", ["0.00007981", "-0.00010000", "0.0001"]), 8).tolist() == [
+        7981,
+        -10000,
+        10000,
+    ]
     # 浮点做不到的例子：这个数乘 100 在浮点里是 114.99999999999999
     assert bn.to_fixed(pl.Series("p", ["1.15"]), 2).tolist() == [115]
 
@@ -68,7 +74,10 @@ def test_to_fixed_matches_decimal_on_random_values():
 
     rng = np.random.default_rng(7)
     whole, frac = rng.integers(0, 10**9, 5000), rng.integers(0, 10**4, 5000)
-    texts = [f"{w}.{f:04d}".rstrip("0").rstrip(".") if i % 3 else f"{w}.{f:04d}" for i, (w, f) in enumerate(zip(whole, frac))]
+    texts = [
+        f"{w}.{f:04d}".rstrip("0").rstrip(".") if i % 3 else f"{w}.{f:04d}"
+        for i, (w, f) in enumerate(zip(whole, frac, strict=True))
+    ]
     got = bn.to_fixed(pl.Series("p", texts), 4)
     assert got.tolist() == [int(Decimal(t) * 10**4) for t in texts]
 
@@ -139,11 +148,22 @@ def test_download_verifies_then_keeps_the_file_and_skips_it_next_time(tmp_path):
     client = httpx.Client(transport=httpx.MockTransport(handler))
     path = bn.download(client, tmp_path, "klines_1m", "BTCUSDT", "2020-01")
     assert path.read_bytes() == payload
-    assert calls[0] == "https://data.binance.vision/data/futures/um/monthly/klines/BTCUSDT/1m/BTCUSDT-1m-2020-01.zip"
+    assert (
+        calls[0]
+        == "https://data.binance.vision/data/futures/um/monthly/klines/BTCUSDT/1m/BTCUSDT-1m-2020-01.zip"
+    )
     bn.download(client, tmp_path, "klines_1m", "BTCUSDT", "2020-01")
     assert len(calls) == 2  # 第二次没有再请求
 
-    bad = httpx.Client(transport=httpx.MockTransport(lambda r: httpx.Response(200, text="00  x\n") if r.url.path.endswith("CHECKSUM") else httpx.Response(200, content=payload)))
+    bad = httpx.Client(
+        transport=httpx.MockTransport(
+            lambda r: (
+                httpx.Response(200, text="00  x\n")
+                if r.url.path.endswith("CHECKSUM")
+                else httpx.Response(200, content=payload)
+            )
+        )
+    )
     with pytest.raises(bn.DataError):
         bn.download(bad, tmp_path, "funding", "BTCUSDT", "2020-01")
     assert not list((tmp_path / "raw/binance_um/funding").rglob("*"))  # 校验不过的文件不落盘
@@ -159,12 +179,17 @@ def test_months_spans_year_boundaries():
 
 def test_pipeline_from_zip_to_column_files(tmp_path):
     raw = tmp_path / "k.zip"
-    raw.write_bytes(zipped(kline(0) + kline(1, o="7182.43", h="7182.44", lo="7178.75", c="7179.01", v="70.909")))
+    raw.write_bytes(
+        zipped(kline(0) + kline(1, o="7182.43", h="7182.44", lo="7178.75", c="7179.01", v="70.909"))
+    )
     bn.to_lake(tmp_path, "klines_1m", "BTCUSDT", "2020-01", raw)
     raw.write_bytes(zipped("1577836800003,8,0.00010000\n1577865600000,8,-0.00002500\n"))
     bn.to_lake(tmp_path, "funding", "BTCUSDT", "2020-01", raw)
 
-    assert bn.convert(tmp_path, "BTCUSDT", "2020-01", "2020-01", price_exp=2) == {"bars": 2, "funding": 2}
+    assert bn.convert(tmp_path, "BTCUSDT", "2020-01", "2020-01", price_exp=2) == {
+        "bars": 2,
+        "funding": 2,
+    }
     bars = read_dataset(tmp_path / "col/binance_um/BTCUSDT/bars")
     assert list(bars) == ["open_time_ns", "open", "high", "low", "close", "volume"]
     assert bars["open_time_ns"].tolist() == [T0 * 1_000_000, (T0 + 60_000) * 1_000_000]
@@ -201,8 +226,18 @@ INFO = {
             "pricePrecision": 2,
             "quantityPrecision": 3,
             "filters": [
-                {"filterType": "PRICE_FILTER", "tickSize": "0.10", "minPrice": "261.10", "maxPrice": "809484"},
-                {"filterType": "LOT_SIZE", "stepSize": "0.001", "minQty": "0.001", "maxQty": "1000"},
+                {
+                    "filterType": "PRICE_FILTER",
+                    "tickSize": "0.10",
+                    "minPrice": "261.10",
+                    "maxPrice": "809484",
+                },
+                {
+                    "filterType": "LOT_SIZE",
+                    "stepSize": "0.001",
+                    "minQty": "0.001",
+                    "maxQty": "1000",
+                },
                 {"filterType": "MIN_NOTIONAL", "notional": "100"},
             ],
         }
