@@ -1,0 +1,7 @@
+#!/bin/sh
+# 工作区有没提交的改动或没加进来的文件时不让推：本机测过的和推上去的必须是同一份东西。
+if [ -n "$(git status --porcelain)" ]; then
+    echo "工作区不干净，先提交或清理再推：" >&2
+    git status --short >&2
+    exit 1
+fi

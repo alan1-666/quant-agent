@@ -1,0 +1,16 @@
+name: rust
+# Rust：策略 SDK 和策略模块。
+on:
+  push:
+    paths: ['sdk/**', 'strategies/**', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'scripts/build_strategy.sh', 'scripts/check_wasm.py', '.github/workflows/rust.yml']
+  pull_request:
+    paths: ['sdk/**', 'strategies/**', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'scripts/build_strategy.sh', 'scripts/check_wasm.py', '.github/workflows/rust.yml']
+jobs:
+  rust:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace -- -D warnings
+      - run: cargo test --workspace
+      - run: scripts/build_strategy.sh

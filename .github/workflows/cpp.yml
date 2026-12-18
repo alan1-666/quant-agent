@@ -1,0 +1,31 @@
+name: cpp
+# C++：交易和回测的库。测试要加载真实的策略模块，所以 Rust 那边改了也要跑。
+on:
+  push:
+    paths: ['libs/**', 'apps/**', 'CMakeLists.txt', 'CMakePresets.json', '.clang-format', 'sdk/**', 'strategies/**', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'scripts/build_strategy.sh', 'scripts/check_wasm.py', '.github/workflows/cpp.yml']
+  pull_request:
+    paths: ['libs/**', 'apps/**', 'CMakeLists.txt', 'CMakePresets.json', '.clang-format', 'sdk/**', 'strategies/**', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'scripts/build_strategy.sh', 'scripts/check_wasm.py', '.github/workflows/cpp.yml']
+jobs:
+  cpp:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        preset: [release, asan, tsan]
+    env:
+      CC: clang
+      CXX: clang++
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update -q && sudo apt-get install -y -q ninja-build clang
+      - run: cmake --preset ${{ matrix.preset }}
+      - run: cmake --build --preset ${{ matrix.preset }}
+      - run: ctest --preset ${{ matrix.preset }}
+
+  format:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - run: uv sync --locked
+      - run: git ls-files '*.cpp' '*.hpp' | xargs uv run clang-format --dry-run --Werror
