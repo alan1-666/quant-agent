@@ -21,14 +21,14 @@
 ## 2. 环境
 
 - **开发机（Mac）**：Apple 自带的 clang、CMake + Ninja、rustup（版本和 wasm 目标由 `rust-toolchain.toml` 锁定）。Homebrew 的 LLVM 等做 fuzz 时再装（Apple 的 clang 不带 libFuzzer），vcpkg 等 P2 再装、Python 用 uv 管理、Node ≥ 22.19（跑 harness）。
-- **CI**：GitHub 私有仓库，用 Actions 的 Linux x86-64 runner。
+- **CI**：GitHub Actions 的 Linux x86-64 runner。仓库是公开的，所以密码、IP、Key 一律不进仓库。
 - **研究机**：现有一台 2 核 8 GB 的 VPS，放 Postgres、数据和看板，记录见 `docs/notes/research-host.md`。跑 agent、编译和运行模型写的策略另用一台，A1 时准备。两台都只放 LLM 的 API Key，不放交易所 Key。
 - **交易机**：P2 开始需要，AWS 东京的 Linux x86-64，长期开着。链路延迟数字在这台上测。
 - **交易所**：子账户和 API Key 由你自己建。Key 只放交易机上权限 600 的文件里，不进仓库、不进对话。下单先在币安合约测试网跑通，再上小资金。
 
 ## 3. 仓库和提交
 
-- git 仓库已建（12-18），只有本地提交。
+- git 仓库已建（12-18），远程是 GitHub 上的 `alan1-666/quant-agent`（公开）。
 - main 一条主干，不开长期分支。一个模块拆成一串小提交，每次提交前本地单测要过。
 - 推送到 GitHub 由你决定。
 - 每个阶段验收通过后打 tag：`a1`、`p0`、`p1`……
@@ -52,7 +52,7 @@
 
 | 步骤 | 状态 |
 |---|---|
-| 仓库、`pyproject.toml`（uv）、ruff、pytest、CI 配置 | 完成。CI 没推送，还没真正跑过 |
+| 仓库、`pyproject.toml`（uv）、ruff、pytest、CI | 完成 |
 | 研究机初始化：用户 `quant`、Postgres、部署脚本 | 完成，见 `docs/notes/research-host.md` |
 | Polymarket 采集、订单簿重建、机会计算、同事件梯子 | 做完后停止，服务已停。结论见架构文档 §8.6 |
 | Polymarket 跨事件关系、`poly-arb` 技能 | 不做了 |
@@ -61,7 +61,7 @@
 
 | # | 步骤 | 谁 | 完成标准 |
 |---|---|---|---|
-| 0.1 | CMake、cargo workspace、CI 加上 C++ 和 Rust、clang-format | Claude | **完成（12-18）**：Mac 上 `./check.sh` 全过；CI 没推送，还没跑过。GoogleTest 先用 FetchContent，vcpkg 等 P2 用到 Boost 时再引入 |
+| 0.1 | CMake、cargo workspace、CI 加上 C++ 和 Rust、clang-format | Claude | **完成（12-18）**：Mac 上 `./check.sh` 全过；CI 在 Linux 上六个任务全过。GoogleTest 先用 FetchContent，vcpkg 等 P2 用到 Boost 时再引入 |
 | 0.2 | `libs/core`：定点数、refdata、消息结构体、时钟接口、列文件 mmap 读写 | Claude | 单测覆盖定点数运算和取整的边界；列文件写出再读回逐字节一致 |
 | 0.3 | `sdk` + `strategies/template` + 种子策略 | Claude | `cargo test` 通过；编出的 .wasm 导入表为空 |
 | 0.4 | `libs/wasm`：加载检查、fuel、内存上限、读 panic 信息 | Claude | 故意写越界、死循环、带导入的模块，各自按预期被拒绝或 trap |
