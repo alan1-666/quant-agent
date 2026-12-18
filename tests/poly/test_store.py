@@ -71,16 +71,11 @@ def test_tokens_to_poll_needs_two_live_markets_and_enough_volume(conn):
     assert store.tokens_to_poll(conn, 10) == ["1a", "2a", "3a", "4a"]
 
 
-def test_books_and_gap_check(conn):
+def test_gap_check(conn):
     now = datetime.now(UTC)
-    store.insert_books(conn, now, {"t": ([["0.3", "1"]], [["0.4", "2"]])})
-    assert conn.execute("select bids, asks from poly_book").fetchone() == (
-        [["0.3", "1"]],
-        [["0.4", "2"]],
-    )
-    assert store.max_gap_seconds(conn, "books", 24) == (0, None)
+    assert store.max_gap_seconds(conn, "feed", 24) == (0, None)
     for minutes_ago, error in ((30, None), (20, "boom"), (10, None)):
         t = now - timedelta(minutes=minutes_ago)
-        store.record_round(conn, "books", t, t, 1, 1, error)
-    n, gap = store.max_gap_seconds(conn, "books", 24)
+        store.record_round(conn, "feed", t, t, 1, 1, error)
+    n, gap = store.max_gap_seconds(conn, "feed", 24)
     assert n == 2 and 1190 <= gap <= 1210  # 失败的那轮不算，所以最大间隔是 20 分钟

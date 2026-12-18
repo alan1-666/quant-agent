@@ -36,14 +36,6 @@ def upsert_markets(conn: psycopg.Connection, rows: list[dict], seen: datetime) -
         cur.executemany(sql, values)
 
 
-def insert_books(conn: psycopg.Connection, ts: datetime, books: dict) -> None:
-    with conn.cursor() as cur:
-        cur.executemany(
-            "insert into poly_book (token_id, ts, bids, asks) values (%s, %s, %s, %s)",
-            [(t, ts, Jsonb(bids), Jsonb(asks)) for t, (bids, asks) in books.items()],
-        )
-
-
 def record_round(conn, kind: str, started: datetime, finished: datetime, n: int, n_changed: int,
                  error: str | None = None) -> None:  # fmt: skip
     conn.execute(
@@ -54,7 +46,7 @@ def record_round(conn, kind: str, started: datetime, finished: datetime, n: int,
 
 
 def tokens_to_poll(conn: psycopg.Connection, min_event_volume: float) -> list[str]:
-    """同一事件里有两个以上盘口、事件 24 小时成交额达到门槛的，轮询每个盘口的第一个代币。
+    """同一事件里有两个以上盘口、事件 24 小时成交额达到门槛的，订阅每个盘口的第一个代币。
 
     另一个代币的订单簿是它的镜像（卖价 = 1 − 买价，数量相同），不用再取。
     """

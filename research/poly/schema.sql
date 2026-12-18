@@ -23,22 +23,16 @@ create table if not exists poly_market (
 );
 create index if not exists poly_market_event on poly_market (event_id);
 
--- 订单簿前几档。内容和上一轮相同就不写，所以一行的有效期到同一代币的下一行为止。
-create table if not exists poly_book (
-    token_id text not null,              -- 盘口的第一个代币；另一个的订单簿是它的镜像
-    ts       timestamptz not null,       -- 这一轮开始的时间，同一轮的所有代币相同
-    bids     jsonb not null,             -- [[价, 量], ...] 价从高到低
-    asks     jsonb not null,             -- [[价, 量], ...] 价从低到高
-    primary key (token_id, ts)
-);
-
--- 每一轮采集留一行，用来查有没有中断。
+-- 每一轮留一行，用来查有没有中断，也是「重建是对的」的证据。
+-- markets：n = 盘口数。
+-- feed：每 30 秒一行，n = 已同步的代币数，n_changed = 这段时间应用的增量条数。
+-- recon：每分钟一行，n = 和 REST 快照比过的代币数，n_changed = 不一致的个数。
 create table if not exists poly_round (
     id        bigserial primary key,
-    kind      text not null,             -- markets | books
+    kind      text not null,             -- markets | feed | recon
     started   timestamptz not null,
     finished  timestamptz not null,
-    n         integer not null,          -- 本轮处理的盘口数或代币数
+    n         integer not null,
     n_changed integer not null,
     error     text
 );

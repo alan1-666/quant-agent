@@ -7,7 +7,6 @@ import pytest
 
 from research.poly import clob, gamma
 from research.poly import http as poly_http
-from research.poly.collect import changed_books
 
 MARKET = json.loads((Path(__file__).parent / "fixtures" / "market.json").read_text())
 
@@ -64,17 +63,6 @@ def test_pagination_follows_cursor_and_asks_for_both_versions():
     assert seen[1]["after_cursor"] == "c1"
 
 
-def test_top_levels_puts_best_price_first_whatever_the_input_order():
-    book = {
-        "bids": [{"price": "0.1", "size": "5"}, {"price": "0.3", "size": "7"}, {"price": "0.2", "size": "1"}],
-        "asks": [{"price": "0.9", "size": "2"}, {"price": "0.4", "size": "3"}, {"price": "0.5", "size": "4"}],
-    }  # fmt: skip
-    bids, asks = clob.top_levels(book, n=2)
-    assert bids == [["0.3", "7"], ["0.2", "1"]]
-    assert asks == [["0.4", "3"], ["0.5", "4"]]
-    assert clob.top_levels({}) == ([], [])
-
-
 def test_fetch_books_batches_by_500():
     sizes = []
 
@@ -117,12 +105,3 @@ def test_request_gives_up_and_does_not_retry_client_errors(monkeypatch):
         poly_http.request_json(
             client_for(lambda r: httpx.Response(503)), "GET", "https://x/", attempts=2
         )
-
-
-def test_changed_books_keeps_only_differences():
-    last: dict = {}
-    a = (["0.3", "1"], ["0.4", "1"])
-    assert changed_books({"t1": a, "t2": a}, last) == {"t1": a, "t2": a}
-    b = (["0.3", "2"], ["0.4", "1"])
-    assert changed_books({"t1": a, "t2": b}, last) == {"t2": b}
-    assert changed_books({"t1": a, "t2": b}, last) == {}
