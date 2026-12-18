@@ -9,10 +9,12 @@ import asyncio
 import os
 import random
 import sys
+import time
 from collections import Counter
 from datetime import UTC, datetime
 
 from . import clob, gamma, store
+from .engine import Engine, build_combos
 from .feed import Shard, make_shards
 from .http import new_client
 
@@ -20,6 +22,7 @@ HEARTBEAT = 30  # 秒
 RECON_INTERVAL = 60
 RECON_SAMPLE = 400
 TOKEN_REFRESH = 600
+TICK = 0.25  # 秒。订单簿变化后最多这么久重算一次
 SHARDS = int(os.environ.get("POLY_SHARDS", "4"))
 MIN_EVENT_VOLUME = float(os.environ.get("POLY_MIN_EVENT_VOLUME", "1000"))  # 美元，架构文档 §15
 
@@ -109,26 +112,42 @@ async def reconcile(conn, client, shards: list[Shard]) -> None:
         )
 
 
-async def refresh_tokens(conn, shards: list[Shard]) -> None:
-    """盘口列表每小时更新一次，新出现的代币加到最空的那条连接上。"""
+async def refresh_tokens(conn, shards: list[Shard], books: dict, engine: Engine) -> None:
+    """盘口列表每小时更新一次，新出现的代币加到最空的那条连接上，组合也跟着重建。"""
     while True:
         await asyncio.sleep(TOKEN_REFRESH)
-        known = {t for s in shards for t in s.books}
-        new = [t for t in store.tokens_to_poll(conn, MIN_EVENT_VOLUME) if t not in known]
+        new = [t for t in store.tokens_to_poll(conn, MIN_EVENT_VOLUME) if t not in books]
         for token in new:
-            min(shards, key=lambda s: len(s.tokens)).add_tokens([token])
+            shard = min(shards, key=lambda s: len(s.tokens))
+            shard.add_tokens([token])
+            books[token] = shard.books[token]
+        engine.set_combos(build_combos(store.combo_rows(conn, MIN_EVENT_VOLUME)))
+
+
+async def run_engine(engine: Engine) -> None:
+    while True:
+        await asyncio.sleep(TICK)
+        engine.tick(time.monotonic(), now())
 
 
 async def run_feed(conn, client) -> None:
     tokens = store.tokens_to_poll(conn, MIN_EVENT_VOLUME)
-    shards = make_shards(tokens, SHARDS)
-    print(f"订阅 {len(tokens)} 个代币，分 {SHARDS} 条连接", flush=True)
+    books: dict = {}
+    engine = Engine(books, store.OppSink(conn))
+    shards = make_shards(tokens, SHARDS, engine.on_change)
+    for shard in shards:
+        books.update(shard.books)
+    engine.set_combos(build_combos(store.combo_rows(conn, MIN_EVENT_VOLUME)))
+    print(
+        f"订阅 {len(tokens)} 个代币，分 {SHARDS} 条连接；组合 {len(engine.combos)} 个", flush=True
+    )
     async with asyncio.TaskGroup() as group:
         for shard in shards:
             group.create_task(shard.run_forever())
         group.create_task(heartbeat(conn, shards))
         group.create_task(reconcile(conn, client, shards))
-        group.create_task(refresh_tokens(conn, shards))
+        group.create_task(refresh_tokens(conn, shards, books, engine))
+        group.create_task(run_engine(engine))
 
 
 def main(argv: list[str]) -> int:

@@ -79,3 +79,41 @@ def test_gap_check(conn):
         store.record_round(conn, "feed", t, t, 1, 1, error)
     n, gap = store.max_gap_seconds(conn, "feed", 24)
     assert n == 2 and 1190 <= gap <= 1210  # 失败的那轮不算，所以最大间隔是 20 分钟
+
+
+def test_combo_rows_and_opportunity_lifecycle(conn):
+    from decimal import Decimal as D
+
+    from research.poly.book import Book
+    from research.poly.engine import Engine, build_combos
+
+    seen = datetime.now(UTC)
+
+    def neg(id, event, volume, **kw):
+        row = market(id, event, volume, **kw)
+        row["neg_risk"] = True
+        return row
+
+    store.upsert_markets(
+        conn, [neg(1, "e", 900), neg(2, "e", 900), neg(3, "quiet", 1), neg(4, "quiet", 1)], seen
+    )
+    store.upsert_markets(conn, [market(5, "e", 0)], seen)  # 同事件里不是互斥选项的盘口不算
+    rows = store.combo_rows(conn, 1000)
+    assert sorted(rows) == [("e", "1a", D(0), True, False), ("e", "2a", D(0), True, False)]
+
+    books = {"1a": Book(), "2a": Book()}
+    engine = Engine(books, store.OppSink(conn))
+    engine.set_combos([c for c in build_combos(rows) if c.kind == "yes_all"])
+    for token, price in (("1a", "0.40"), ("2a", "0.50")):
+        books[token].reset({"bids": [], "asks": [{"price": price, "size": "100"}]})
+    engine.tick(0.0, seen)
+    engine.tick(5.0, seen + timedelta(seconds=5))
+    books["2a"].reset({"bids": [], "asks": [{"price": "0.70", "size": "100"}]})
+    engine.on_change("2a", books["2a"])
+    engine.tick(6.0, seen + timedelta(seconds=6))
+    row = conn.execute(
+        "select key, kind, n_legs, units, cost, profit, legs->0->>'limit', close_reason, peak_profit, "
+        "sim_matched, sim_profit, sim_note, closed - opened from poly_opp"
+    ).fetchone()
+    assert row == ("yes:e", "yes_all", 2, 100, D("90.00"), D("10.00"), "0.40", "gone", D("10.00"),
+                   100, D("10.00"), "full", timedelta(seconds=6))  # fmt: skip

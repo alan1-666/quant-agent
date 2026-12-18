@@ -37,3 +37,26 @@ create table if not exists poly_round (
     error     text
 );
 create index if not exists poly_round_kind_started on poly_round (kind, started);
+
+-- 机会。一行是一次「从有利润到没利润」的过程。
+create table if not exists poly_opp (
+    id          bigserial primary key,
+    key         text not null,          -- 组合标识，如 no:<事件编号>；同一个组合反复出现算同一个
+    kind        text not null,          -- no_all | yes_all | pair
+    event_id    text,
+    n_legs      integer not null,
+    payout      numeric not null,       -- 每份篮子保底收回多少
+    opened      timestamptz not null,
+    units       numeric not null,       -- 发现时能买多少份
+    cost        numeric not null,       -- 含手续费
+    profit      numeric not null,
+    legs        jsonb not null,         -- 每条腿：代币、方向、限价、当时的前 5 档
+    closed      timestamptz,
+    close_reason text,                  -- gone（没利润了）| desync（订单簿失去同步）| removed
+    peak_profit numeric,
+    sim_at      timestamptz,            -- 模拟成交：发现后 5 秒按原计划的份数和限价去买
+    sim_matched numeric,                -- 各条腿都买到的份数
+    sim_profit  numeric,                -- 含多买的那部分再过 5 秒卖掉的盈亏
+    sim_note    text                    -- full | partial | missed | legged（各腿买到的不一样多）| desync
+);
+create index if not exists poly_opp_opened on poly_opp (opened);

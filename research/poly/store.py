@@ -83,3 +83,60 @@ def max_gap_seconds(conn: psycopg.Connection, kind: str, hours: int) -> tuple[in
         (kind, hours),
     ).fetchone()
     return row[0], float(row[1]) if row[1] is not None else None
+
+
+def combo_rows(conn: psycopg.Connection, min_event_volume: float) -> list[tuple]:
+    """engine.build_combos 的输入：成交额达标的事件里，每个互斥选项一行。"""
+    return conn.execute(
+        """
+        with open_m as (
+            select * from poly_market
+            where last_seen >= (select max(last_seen) from poly_market) - interval '3 hours'
+        ), busy as (
+            select event_id from open_m
+            where event_id is not null and accepting_orders and tokens is not null
+            group by event_id having count(*) >= 2 and sum(volume_24h) >= %s
+        )
+        select event_id, tokens->>0, fee_rate, accepting_orders and tokens is not null, neg_risk_augmented
+        from open_m where neg_risk and event_id in (select * from busy)
+        """,
+        (min_event_volume,),
+    ).fetchall()
+
+
+class OppSink:
+    """把引擎的结果写进 poly_opp。"""
+
+    def __init__(self, conn: psycopg.Connection):
+        self.conn = conn
+
+    def opened(self, ts, combo, plan, books) -> int:
+        from . import arb  # 避免循环导入
+
+        legs = [
+            {
+                "token": leg.token,
+                "side": leg.side,
+                "limit": str(limit),
+                "asks": [[str(p), str(s)] for p, s in arb.asks(books[leg.token], leg.side)[:5]],
+            }
+            for leg, limit in zip(combo.legs, plan.limits, strict=True)
+        ]
+        return self.conn.execute(
+            "insert into poly_opp (key, kind, event_id, n_legs, payout, opened, units, cost, profit, legs) "
+            "values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s) returning id",
+            (combo.key, combo.kind, combo.event_id, len(combo.legs), combo.payout, ts,
+             plan.units, plan.cost, plan.profit, Jsonb(legs)),
+        ).fetchone()[0]  # fmt: skip
+
+    def closed(self, opp_id, ts, reason, peak_profit) -> None:
+        self.conn.execute(
+            "update poly_opp set closed = %s, close_reason = %s, peak_profit = %s where id = %s",
+            (ts, reason, peak_profit, opp_id),
+        )
+
+    def simulated(self, opp_id, ts, matched, profit, note) -> None:
+        self.conn.execute(
+            "update poly_opp set sim_at = %s, sim_matched = %s, sim_profit = %s, sim_note = %s where id = %s",
+            (ts, matched, profit, note, opp_id),
+        )
