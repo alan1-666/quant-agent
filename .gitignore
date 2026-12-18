@@ -1,0 +1,23 @@
+# 密钥和本地配置，永远不进仓库
+.env
+.env.*
+*.key
+*.pem
+secrets/
+
+# Python
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+
+# 运行产物和数据
+runs/
+data/
+*.sqlite
+*.sqlite-*
+node_modules/
+build/
+target/
+.DS_Store
