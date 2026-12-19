@@ -2,9 +2,9 @@ name: python
 # Python：研究侧代码和脚本。
 on:
   push:
-    paths: ['research/**', 'libs/core/test/fixtures/**', 'config/**', 'tests/**', 'scripts/*.py', 'deploy/**', 'pyproject.toml', 'uv.lock', '.github/workflows/python.yml']
+    paths: ['research/**', 'libs/core/test/fixtures/**', 'config/**', 'tests/**', 'scripts/*.py', 'deploy/**', 'pyproject.toml', 'uv.lock', 'sdk/**', 'strategies/**', 'Cargo.lock', 'rust-toolchain.toml', '.github/workflows/python.yml']
   pull_request:
-    paths: ['research/**', 'libs/core/test/fixtures/**', 'config/**', 'tests/**', 'scripts/*.py', 'deploy/**', 'pyproject.toml', 'uv.lock', '.github/workflows/python.yml']
+    paths: ['research/**', 'libs/core/test/fixtures/**', 'config/**', 'tests/**', 'scripts/*.py', 'deploy/**', 'pyproject.toml', 'uv.lock', 'sdk/**', 'strategies/**', 'Cargo.lock', 'rust-toolchain.toml', '.github/workflows/python.yml']
 jobs:
   python:
     runs-on: ubuntu-latest
@@ -23,4 +23,6 @@ jobs:
       - run: uv sync --locked
       - run: uv run ruff check .
       - run: uv run ruff format --check .
+      # 候选编译是离线的（研究机上编译用户不能联网），所以先把依赖取下来。
+      - run: cargo fetch --locked --target wasm32-unknown-unknown
       - run: uv run pytest

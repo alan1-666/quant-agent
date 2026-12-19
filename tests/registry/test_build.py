@@ -1,0 +1,33 @@
+import shutil
+from pathlib import Path
+
+import pytest
+
+from research.registry import build
+
+pytestmark = pytest.mark.skipif(shutil.which("cargo") is None, reason="需要 Rust 工具链")
+
+SEED = (Path(__file__).parents[2] / "strategies/seed/src/lib.rs").read_text()
+
+
+def test_seed_builds_and_is_reproducible():
+    first = build.build(SEED)
+    assert first.reject_kind is None, first.detail
+    assert first.wasm[:4] == b"\0asm"
+    other = build.build(SEED.replace("LOOKBACK: usize = 168", "LOOKBACK: usize = 24"))
+    assert other.wasm != first.wasm  # 中间编过别的，再编回来字节不变
+    assert build.build(SEED).wasm == first.wasm
+
+
+def test_compile_error_is_a_rejection_with_the_compiler_message():
+    res = build.build(SEED.replace("let latest = closes[0];", "let latest: u8 = closes[0];"))
+    assert res.wasm is None and res.reject_kind == "compile"
+    assert "mismatched types" in res.detail
+    assert str(Path.home()) not in res.detail
+
+
+def test_build_does_not_pass_the_callers_environment(monkeypatch):
+    """源码检查之外再留一手：就算 env! 漏过去，也读不到数据库连接串。"""
+    monkeypatch.setenv("QUANT_DATABASE_URL", "postgresql://secret")
+    res = build.build(SEED + '\npub const LEAK: &str = env!("QUANT_DATABASE_URL");\n')
+    assert res.reject_kind == "compile" and "secret" not in res.detail
