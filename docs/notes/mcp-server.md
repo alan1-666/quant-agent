@@ -30,6 +30,16 @@ propose_review(1, 理由)  → 提案 1
 
 用真实的 stdio 客户端拉起服务跑过这一遍，协议版本协商到 2026-07-28。
 
+## 接进 Claude Code
+
+在仓库目录下执行一次（只对这个项目生效，配置存在本机的 `~/.claude.json`，不进仓库）：
+
+```
+claude mcp add quant-research -s local -e QUANT_DATABASE_URL=<连接串> -- uv run --directory <仓库路径> python -m research.mcp_server
+```
+
+`claude mcp list` 显示 `quant-research … ✔ Connected` 就是连上了。研究机上的服务把命令换成 `ssh 研究机 …`。
+
 ## 设计取舍
 
 1. **锁箱在服务端拒绝。** `date_to` 晚于 `config/research.json` 里的 `lockbox_start` 就报错，回测程序根本不会启动；`list_datasets` 给出的范围也截到这一天。不能靠提示词说「别看最近半年」：模型会忘，注入的文本会让它故意去看。锁箱起点是写死的日期，不是「最近 6 个月」这种会自己往前挪的算法，挪动会把原来锁着的数据放出来。
@@ -52,7 +62,7 @@ propose_review(1, 理由)  → 提案 1
 
 ## 还没做的
 
-- **在 Claude Code 里接上用一次。** 完成标准里有这一条。服务是标准的 stdio MCP 服务，用官方客户端验证过；但改 Claude Code 的配置要你同意，还没做。
+- **在 Claude Code 里实际调用一次。** 服务已经登记进 Claude Code，健康检查显示已连接（12-19）；但让 Claude Code 真的调工具跑一遍「提交、回测、看结果」还没做成：命令行的登录过期了，要重新登录。
 - 两个服务进程同时接手同一个任务会各跑一遍（结果相同，无害）。
 - 资金和杠杆固定为 1 万美元、1 倍，没有做成参数。
 
