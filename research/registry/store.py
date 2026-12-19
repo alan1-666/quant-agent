@@ -17,8 +17,10 @@ SUMMARY = "id, source_sha256, status, reject_kind, reject_detail, wasm_sha256, s
 BACKTEST = "id, candidate_id, params, status, result, error, created, finished"
 
 
-def connect() -> psycopg.Connection:
-    return psycopg.connect(os.environ["QUANT_DATABASE_URL"], autocommit=True, row_factory=dict_row)
+def connect(url: str | None = None) -> psycopg.Connection:
+    return psycopg.connect(
+        url or os.environ["QUANT_DATABASE_URL"], autocommit=True, row_factory=dict_row
+    )
 
 
 def init_schema(conn: psycopg.Connection) -> None:
@@ -89,3 +91,21 @@ def finish_backtest(conn, backtest_id: int, *, result: dict | None = None, error
 
 def get_backtest(conn, backtest_id: int) -> dict | None:
     return conn.execute(f"select {BACKTEST} from backtest where id = %s", (backtest_id,)).fetchone()
+
+
+def list_backtests(conn, candidate_id: int) -> list[dict]:
+    return conn.execute(
+        f"select {BACKTEST} from backtest where candidate_id = %s order by id", (candidate_id,)
+    ).fetchall()
+
+
+def propose(conn, candidate_id: int, rationale: str) -> dict:
+    """登记一条提案。一个候选只有一条，再提交返回原来那条（理由不覆盖）。"""
+    conn.execute(
+        "insert into proposal (candidate_id, rationale) values (%s, %s) on conflict (candidate_id) do nothing",
+        (candidate_id, rationale),
+    )
+    return conn.execute(
+        "select id, candidate_id, rationale, created from proposal where candidate_id = %s",
+        (candidate_id,),
+    ).fetchone()

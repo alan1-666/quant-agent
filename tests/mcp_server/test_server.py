@@ -1,0 +1,351 @@
+import asyncio
+import hashlib
+import json
+import os
+import shutil
+import uuid
+from datetime import date
+from pathlib import Path
+
+import numpy as np
+import pytest
+from mcp import Client
+
+from research.data import colfile
+from research.mcp_server.server import PAGE_MAX_BYTES, Config, create_server
+from research.registry import build, store
+
+pytestmark = pytest.mark.skipif(
+    "QUANT_DATABASE_URL" not in os.environ, reason="需要 Postgres：设置 QUANT_DATABASE_URL"
+)
+
+REPO = Path(__file__).parents[2]
+SEED = (REPO / "strategies/seed/src/lib.rs").read_text()
+DAY_NS = 86_400_000_000_000
+T0 = 1_735_689_600_000_000_000  # 2025-01-01 UTC
+RESULT = {"metrics": {"total_return": 0.1, "sharpe": 1.5, "max_drawdown": -0.2}}
+
+
+class FakeRunner:
+    """代替回测程序：写出和真程序同样格式的结果。"""
+
+    def __init__(self, code=0, stderr="", fail=None):
+        self.code, self.stderr, self.fail, self.calls = code, stderr, fail, 0
+
+    def __call__(self, cfg, wasm, params, out):
+        self.calls += 1
+        if self.fail:
+            raise self.fail
+        if self.code in (0, 3):
+            (out / "result.json").write_text(json.dumps({**RESULT, "params_seen": params}))
+            i64 = lambda *v: np.array(v, dtype="<i8")  # noqa: E731
+            colfile.write_dataset(out / "equity", {
+                "time_ns": i64(T0, T0 + 60_000_000_000, T0 + DAY_NS, T0 + 2 * DAY_NS),
+                "equity": i64(1_000_000_000_000, 1_000_100_000_000, 1_010_000_000_000, 990_000_000_000),
+            })  # fmt: skip
+            n = 300
+            colfile.write_dataset(out / "fills", {
+                "ts_ns": T0 + np.arange(n, dtype="<i8") * 60_000_000_000,
+                "instrument_id": np.ones(n, dtype="<i8"),
+                "side": np.where(np.arange(n) % 2 == 0, 1, -1).astype("<i8"),
+                "is_maker": np.ones(n, dtype="<i8"),
+                "price": np.full(n, 5_001_010, dtype="<i8"),
+                "qty": np.full(n, 100, dtype="<i8"),
+                "fee": np.full(n, 250_050_500, dtype="<i8"),
+            })  # fmt: skip
+        return self.code, self.stderr
+
+
+def fake_build(source):
+    return build.Result(wasm=b"\0asm" + hashlib.sha256(source.encode()).digest())
+
+
+@pytest.fixture
+def cfg(tmp_path):
+    schema = f"test_{uuid.uuid4().hex[:12]}"
+    base = os.environ["QUANT_DATABASE_URL"]
+    with store.connect(base) as c:
+        c.execute(f"create schema {schema}")
+    refdata = tmp_path / "refdata.json"
+    refdata.write_text(
+        json.dumps({"instruments": [{"id": 1, "symbol": "BTCUSDT", "price_exp": 2, "qty_exp": 3}]})
+    )
+    yield Config(
+        database_url=f"{base}{'&' if '?' in base else '?'}options=-csearch_path%3D{schema}",
+        lockbox_start=date(2026, 6, 1), data_dir=tmp_path / "data", refdata=refdata, runs_dir=tmp_path / "runs",
+        build=fake_build, run_backtest=FakeRunner(), instruments={"BTCUSDT": 1, "ETHUSDT": 2},
+    )  # fmt: skip
+    with store.connect(base) as c:
+        c.execute(f"drop schema {schema} cascade")
+
+
+class Session:
+    def __init__(self, cfg):
+        self.cfg, self.server = cfg, create_server(cfg)
+
+    def call(self, name, **args):
+        async def go():
+            async with Client(self.server) as client:
+                return await client.call_tool(name, args)
+
+        res = asyncio.run(go())
+        text = "".join(getattr(c, "text", "") for c in res.content)
+        return (None, text) if res.is_error else (res.structured_content, None)
+
+    def ok(self, name, **args):
+        value, error = self.call(name, **args)
+        assert error is None, error
+        return value
+
+    def error(self, name, **args):
+        value, error = self.call(name, **args)
+        assert error is not None, value
+        return error
+
+    def sql(self, query, *params):
+        with store.connect(self.cfg.database_url) as c:
+            return c.execute(query, params).fetchall()
+
+
+@pytest.fixture
+def s(cfg):
+    return Session(cfg)
+
+
+RANGE = {"date_from": "2025-01-01", "date_to": "2026-01-01"}
+
+
+def test_tools_are_query_compute_propose_only(s):
+    async def go():
+        async with Client(s.server) as client:
+            return (await client.list_tools()).tools
+
+    tools = asyncio.run(go())
+    assert sorted(t.name for t in tools) == [
+        "get_candidate", "get_job", "list_candidates", "list_datasets",
+        "propose_review", "read_artifact", "start_backtest", "submit_candidate",
+    ]  # fmt: skip
+    assert all(t.output_schema for t in tools)
+
+
+def test_same_source_twice_is_one_candidate(s):
+    a, b = (
+        s.ok("submit_candidate", source="fn a() {}"),
+        s.ok("submit_candidate", source="fn a() {}"),
+    )
+    assert a == b and a["status"] == "built" and a["stage"] == "CANDIDATE"
+    assert s.sql("select count(*) as n from candidate")[0]["n"] == 1
+
+
+def test_rejected_source_comes_back_with_the_reason(s):
+    row = s.ok("submit_candidate", source='const K: &str = include_str!("/etc/passwd");')
+    assert row["status"] == "rejected" and row["reject_kind"] == "source_check"
+    assert "include_str" in row["reject_detail"]
+    assert "没有编译通过" in s.error("start_backtest", candidate_id=row["id"], **RANGE)
+
+
+def test_backtest_into_the_lockbox_is_refused_before_anything_runs(s):
+    cid = s.ok("submit_candidate", source="fn a() {}")["id"]
+    for bad in ("2026-06-02", "2026-12-01", "2099-01-01"):
+        assert "2026-06-01" in s.error(
+            "start_backtest", candidate_id=cid, date_from="2025-01-01", date_to=bad
+        )
+    assert (
+        s.cfg.run_backtest.calls == 0 and s.sql("select count(*) as n from backtest")[0]["n"] == 0
+    )
+    job = s.ok("start_backtest", candidate_id=cid, date_from="2025-01-01", date_to="2026-06-01")
+    assert job["status"] == "done" and job["result"]["params_seen"]["to"] == "2026-06-01"
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"date_from": "2025-13-01", "date_to": "2026-01-01"},
+        {"date_from": "2026-01-01", "date_to": "2026-01-01"},
+        {**RANGE, "fee_mult": 0.5},
+        {**RANGE, "slip_mult": 11},
+        {**RANGE, "algo": "market"},
+    ],
+)
+def test_bad_backtest_params_are_refused(s, bad):
+    cid = s.ok("submit_candidate", source="fn a() {}")["id"]
+    s.error("start_backtest", candidate_id=cid, **bad)
+    assert s.cfg.run_backtest.calls == 0
+
+
+def test_same_backtest_twice_runs_once(s):
+    cid = s.ok("submit_candidate", source="fn a() {}")["id"]
+    a = s.ok("start_backtest", candidate_id=cid, **RANGE)
+    b = s.ok("start_backtest", candidate_id=cid, **RANGE, fee_mult=1, algo="passive")
+    c = s.ok("start_backtest", candidate_id=cid, **RANGE, fee_mult=2)
+    assert a == b and a["job_id"] != c["job_id"] and s.cfg.run_backtest.calls == 2
+    assert (
+        a["status"] == "done"
+        and a["result"]["metrics"]["sharpe"] == 1.5
+        and a["result"]["risk_blocked"] is False
+    )
+    assert a["artifacts"] == [f"job:{a['job_id']}:fills", f"job:{a['job_id']}:equity"]
+    assert s.ok("get_job", job_id=a["job_id"]) == a
+
+
+def test_job_left_queued_by_a_dead_server_is_picked_up_by_the_next_one(s):
+    cid = s.ok("submit_candidate", source="fn a() {}")["id"]
+    with store.connect(s.cfg.database_url) as c:  # 上一个服务进程登记完任务就没了
+        job_id = store.enqueue_backtest(c, cid, {"from": "2025-01-01", "to": "2026-01-01", "fee_mult": 1.0, "slip_mult": 1.0, "algo": "passive"})["id"]  # fmt: skip
+    fresh = Session(s.cfg)
+    assert fresh.ok("get_job", job_id=job_id)["status"] == "done"
+    assert fresh.ok("start_backtest", candidate_id=cid, **RANGE)["job_id"] == job_id
+    assert s.cfg.run_backtest.calls == 1
+
+
+def test_strategy_failure_is_recorded_and_not_rerun(s):
+    s.cfg.run_backtest = FakeRunner(code=1, stderr="策略出错：fuel 用完")
+    s2 = Session(s.cfg)
+    cid = s2.ok("submit_candidate", source="fn a() {}")["id"]
+    a = s2.ok("start_backtest", candidate_id=cid, **RANGE)
+    assert a["status"] == "failed" and "fuel" in a["error"] and a["artifacts"] == []
+    assert s2.ok("start_backtest", candidate_id=cid, **RANGE) == a and s.cfg.run_backtest.calls == 1
+
+
+def test_risk_blocked_run_is_done_but_flagged(s):
+    s.cfg.run_backtest = FakeRunner(code=3)
+    s2 = Session(s.cfg)
+    cid = s2.ok("submit_candidate", source="fn a() {}")["id"]
+    assert s2.ok("start_backtest", candidate_id=cid, **RANGE)["result"]["risk_blocked"] is True
+
+
+def test_environment_failure_leaves_the_job_queued_for_a_retry(s):
+    s.cfg.run_backtest = FakeRunner(fail=FileNotFoundError("回测程序不见了"))
+    s.cfg.wait_s = 2
+    broken = Session(s.cfg)
+    cid = broken.ok("submit_candidate", source="fn a() {}")["id"]
+    job = broken.ok("start_backtest", candidate_id=cid, **RANGE)
+    assert job["status"] == "queued"
+    s.cfg.run_backtest = FakeRunner()
+    assert Session(s.cfg).ok("get_job", job_id=job["job_id"])["status"] == "done"
+
+
+def test_artifacts_are_paged(s):
+    cid = s.ok("submit_candidate", source="fn a() {}\n// 第二行")["id"]
+    job = s.ok("start_backtest", candidate_id=cid, **RANGE)["job_id"]
+    assert (
+        s.ok("read_artifact", artifact=f"candidate:{cid}:source")["text"] == "fn a() {}\n// 第二行"
+    )
+    assert s.ok("read_artifact", artifact=f"job:{job}:equity")["text"] == (
+        "date,equity\n2025-01-01,10000.00000000\n2025-01-02,10100.00000000\n2025-01-03,9900.00000000"
+    )
+    first = s.ok("read_artifact", artifact=f"job:{job}:fills", limit=3)
+    assert first["total_lines"] == 301 and first["next_offset"] == 3
+    assert first["text"].splitlines() == [
+        "time_utc,symbol,side,maker,price,qty,fee",
+        "2025-01-01T00:00:00,BTCUSDT,buy,1,50010.10,0.100,2.50050500",
+        "2025-01-01T00:01:00,BTCUSDT,sell,1,50010.10,0.100,2.50050500",
+    ]
+    seen, offset = [], 0
+    while offset is not None:  # 一页一页读完，拼起来不多不少
+        page = s.ok("read_artifact", artifact=f"job:{job}:fills", offset=offset, limit=500)
+        assert len(page["text"].encode()) <= PAGE_MAX_BYTES
+        seen += page["text"].splitlines()
+        offset = page["next_offset"]
+    assert len(seen) == 301 and seen[-1].startswith("2025-01-01T04:59:00")
+    for bad in (
+        "job:999:fills",
+        "candidate:999:source",
+        f"job:{job}:result",
+        "../etc/passwd",
+        "job:1/../../x:fills",
+    ):
+        s.error("read_artifact", artifact=bad)
+
+
+def test_proposal_needs_a_finished_backtest_and_is_one_per_candidate(s):
+    cid = s.ok("submit_candidate", source="fn a() {}")["id"]
+    assert "回测" in s.error("propose_review", candidate_id=cid, rationale="动量")
+    s.ok("start_backtest", candidate_id=cid, **RANGE)
+    s.error("propose_review", candidate_id=cid, rationale="  ")
+    a = s.ok("propose_review", candidate_id=cid, rationale="动量：趋势会延续")
+    b = s.ok("propose_review", candidate_id=cid, rationale="换个说法")
+    assert a == b and b["rationale"] == "动量：趋势会延续"
+    assert s.sql("select count(*) as n from proposal")[0]["n"] == 1
+
+
+def test_stages_past_gate_two_are_shown_as_in_review(s):
+    cid = s.ok("submit_candidate", source="fn a() {}")["id"]
+    for stage, shown in [
+        ("ROBUST", "ROBUST"),
+        ("LOCKBOX", "IN_REVIEW"),
+        ("PAPER", "IN_REVIEW"),
+        ("LIVE", "IN_REVIEW"),
+    ]:
+        s.sql("update candidate set stage = %s where id = %s returning id", stage, cid)
+        assert s.ok("get_candidate", candidate_id=cid)["stage"] == shown
+        assert s.ok("list_candidates")["result"][0]["stage"] == shown
+
+
+def test_get_candidate_lists_its_backtests(s):
+    cid = s.ok("submit_candidate", source="fn a() {}")["id"]
+    job = s.ok("start_backtest", candidate_id=cid, **RANGE)
+    detail = s.ok("get_candidate", candidate_id=cid)
+    assert detail["source_artifact"] == f"candidate:{cid}:source"
+    assert detail["backtests"] == [
+        {
+            "job_id": job["job_id"],
+            "status": "done",
+            "params": job["params"],
+            "total_return": 0.1,
+            "sharpe": 1.5,
+            "max_drawdown": -0.2,
+        }
+    ]
+    s.error("get_candidate", candidate_id=999)
+
+
+def test_datasets_stop_at_the_lockbox(s):
+    def bars(symbol, first, last):
+        d = s.cfg.data_dir / symbol / "bars"
+        d.mkdir(parents=True)
+        np.array([first, last], dtype="<i8").tofile(d / "open_time_ns.bin")
+
+    nov30 = 1_796_083_200_000_000_000 - 60_000_000_000  # 2026-11-30 23:59
+    bars("BTCUSDT", T0, nov30)  # 数据到 11 月底，但 6 月起是锁箱
+    bars("ETHUSDT", 1_780_272_000_000_000_000, nov30)  # 2026-06-01 才开始：整段都在锁箱里
+    (s.cfg.data_dir / "BTCUSDT/funding").mkdir()
+    (s.cfg.data_dir / "BTCUSDT/funding/meta.json").write_text("{}")
+    assert s.ok("list_datasets")["result"] == [
+        {
+            "symbol": "BTCUSDT",
+            "instrument_id": 1,
+            "bar_minutes": 1,
+            "date_from": "2025-01-01",
+            "date_to": "2026-06-01",
+            "has_funding": True,
+        }
+    ]
+
+
+REAL = Config.from_env() if "QUANT_DATABASE_URL" in os.environ else None
+
+
+@pytest.mark.skipif(
+    REAL is None
+    or shutil.which("cargo") is None
+    or not REAL.backtest_bin.exists()
+    or not (REAL.data_dir / "BTCUSDT").exists(),
+    reason="需要 Rust 工具链、编好的回测程序和本机的行情数据",
+)
+def test_real_submit_backtest_and_read_results(cfg):
+    cfg.build, cfg.run_backtest = REAL.build, REAL.run_backtest
+    cfg.data_dir, cfg.refdata, cfg.wait_s = REAL.data_dir, REAL.refdata, 60
+    s = Session(cfg)
+    assert s.ok("list_datasets")["result"][0]["date_to"] == "2026-06-01"
+    cid = s.ok("submit_candidate", source=SEED)
+    assert cid["status"] == "built", cid["reject_detail"]
+    job = s.ok(
+        "start_backtest", candidate_id=cid["id"], date_from="2026-03-01", date_to="2026-06-01"
+    )
+    assert job["status"] == "done" and job["result"]["range"]["days"] == 92
+    assert isinstance(job["result"]["metrics"]["sharpe"], float)
+    assert len(json.dumps(job).encode()) < 20_000
+    fills = s.ok("read_artifact", artifact=job["artifacts"][0], limit=2)
+    assert fills["total_lines"] > 10 and fills["text"].splitlines()[1].startswith("2026-03-")
+    assert s.ok("read_artifact", artifact=job["artifacts"][1])["total_lines"] == 93

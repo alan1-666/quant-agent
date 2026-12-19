@@ -32,3 +32,11 @@ create table if not exists backtest (
     check ((status = 'done') = (result is not null)),
     check ((status = 'failed') = (error is not null))
 );
+
+-- 提案：agent 请人看一个候选。一个候选只有一条，重复提交返回原来那条。批准不在这张表里（D15）。
+create table if not exists proposal (
+    id bigint generated always as identity primary key,
+    candidate_id bigint not null unique references candidate,
+    rationale text not null,
+    created timestamptz not null default now()
+);
