@@ -1,0 +1,30 @@
+name: agent
+# Agent：harness（TypeScript）。测试会拉起 Python 写的 MCP 服务，所以也要 uv。
+on:
+  push:
+    paths: ['agent/**', 'research/mcp_server/**', 'research/registry/**', 'pyproject.toml', 'uv.lock', '.github/workflows/agent.yml']
+  pull_request:
+    paths: ['agent/**', 'research/mcp_server/**', 'research/registry/**', 'pyproject.toml', 'uv.lock', '.github/workflows/agent.yml']
+jobs:
+  agent:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: ci
+        ports: ['5432:5432']
+        options: --health-cmd pg_isready --health-interval 5s --health-retries 10
+    env:
+      QUANT_DATABASE_URL: postgresql://postgres:ci@127.0.0.1:5432/postgres
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: astral-sh/setup-uv@v5
+      - run: uv sync --locked
+      - run: npm ci
+        working-directory: agent
+      - run: npm test
+        working-directory: agent

@@ -528,11 +528,11 @@ web3-quant/
     package.json   锁定 pi 系列包的版本
     src/           harness（TypeScript）：命令行、MCP 接入、白名单、预算门、技能、导出
     vendor/        改过内核的 pi-durable 包（有魔改时才有，§8.1）
-    mcp_server/    MCP 服务（Python，§8.2）
     skills/        strategy-research/，含 SKILL.md
     evals/         标注集、任务集、评测脚本
   research/        Python
     poly/          Polymarket 订单簿重建和机会计算（已停止，§8.6）
+    mcp_server/    MCP 服务（§8.2）
     strategy/      数据下载、格式转换、OpenEvolve 评估器、晋级流水线
     registry/      表结构和读写；approve 命令（在开发机上签名）
   deploy/          systemd unit、Prometheus 配置、Grafana 看板、qctl.sh、build_strategy.sh
