@@ -70,7 +70,7 @@
 | 0.7 | Python 数据下载：币安永续 1m K 线、资金费率 → Parquet，再转成 backtest 用的列文件 | Claude | 和 REST 抽查一致，没有洞、没有重复；Parquet 和列文件逐行对得上。**完成（12-18）**：BTCUSDT 三个月实测 131,040 根 K 线、273 条资金费，和 REST 抽查全部一致；Python 写、C++ 读的互通测试；同时生成 refdata.json；讲解 `docs/notes/data.md` |
 | 0.8 | `apps/backtest` | Claude | 跑通种子策略，输出 result.json 和权益曲线。**完成（12-18）**：BTCUSDT 近三年 153 万根 K 线跑通，输出 result.json、权益曲线、成交明细；账本能用成交明细重算、两次运行逐字节相同；C++ 共 114 条测试；讲解 `docs/notes/backtest.md`。重放模式放到 P2 |
 | 0.9 | 确定性验收 | 一起 | 两次运行逐字节一致；Mac 和 Linux 逐字节一致；手算的小样例对得上。**完成（12-19）**：三条都通过。跨平台基准值在 Mac（arm64）和 Linux（x86-64）各三种构建下完全一致；讲解 `docs/notes/determinism.md` |
-| 0.10 | 回测吞吐基线 | Claude | 第一页 `docs/perf` 记录：每秒处理的 K 线条数、火焰图 |
+| 0.10 | 回测吞吐基线 | Claude | 第一页 `docs/perf` 记录：每秒处理的 K 线条数、火焰图。**完成（12-19）**：每秒约 145 万根（三年 BTC 约 1 秒）；92% 的时间在调用策略，其中策略代码只占约 2%；沙箱里每次调用约 635 纳秒，本机 22 纳秒；记录在 `docs/perf/0001-backtest-baseline.md` |
 
 ### A1 Agent
 

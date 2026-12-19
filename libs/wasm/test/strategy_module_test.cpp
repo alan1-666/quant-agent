@@ -1,5 +1,6 @@
 #include "quant/wasm/strategy_module.hpp"
 
+#include <chrono>
 #include <cstring>
 #include <fstream>
 #include <iterator>
@@ -147,6 +148,33 @@ TEST(Seed, PanicMessageFromTheStrategyReachesTheHost) {
         EXPECT_CONTAINS(e.what(), "品种 99 不在");
     }
     EXPECT_THROW(m.on_bar(0, {}), StrategyError);
+}
+
+// 量沙箱里每次调用的耗时，和本机直接跑的对比（docs/perf）。平时不跑：
+// build/release/libs/wasm/wasm_test --gtest_also_run_disabled_tests --gtest_filter='*Bench*'
+TEST(Seed, DISABLED_BenchCallsPerSecond) {
+    constexpr int kCalls = 1'533'600; // 和三年回测一样多
+    StrategyModule m(seed());
+    std::vector<layout::BarInput> bars;
+    double price = 50'000.0;
+    for (int i = 0; i < kCalls; ++i) {
+        price *= 1.0 + (i % 2 == 0 ? 0.0003 : -0.00029);
+        bars.push_back(bar(1, i * kMinute, price));
+    }
+    std::uint64_t fuel = 0, max_fuel = 0;
+    std::size_t targets = 0;
+    auto start = std::chrono::steady_clock::now();
+    for (int i = 0; i < kCalls; ++i) {
+        targets += m.on_bar(bars[i].open_time_ns + kMinute, {&bars[i], 1}).size();
+        fuel += m.last_fuel_used();
+        max_fuel = std::max(max_fuel, m.last_fuel_used());
+    }
+    double seconds =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    std::printf("沙箱：%d 次调用 %.3f 秒，每次 %.0f 纳秒；平均每次 %.0f 条指令，最多 %llu "
+                "条；给出目标 %zu 次\n",
+                kCalls, seconds, seconds / kCalls * 1e9, static_cast<double>(fuel) / kCalls,
+                static_cast<unsigned long long>(max_fuel), targets);
 }
 
 TEST(Seed, TooLittleFuelStopsTheCall) {

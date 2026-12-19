@@ -121,6 +121,46 @@ mod tests {
         assert_eq!(wild, 0.2035903592612257);
     }
 
+    /// 量本机直接跑的速度，和沙箱里的对比（docs/perf）。平时不跑：
+    /// cargo test --release -p strategy -- --ignored --nocapture bench
+    #[test]
+    #[ignore]
+    fn bench_native_calls_per_second() {
+        const MINUTES: usize = 1_533_600; // 和三年回测一样多
+        let mut host = Host::<Momentum>::new();
+        let mut price = 50_000.0;
+        let mut inputs = Vec::with_capacity(MINUTES);
+        for i in 0..MINUTES {
+            price *= 1.0 + if i % 2 == 0 { 0.0003 } else { -0.00029 };
+            let open_time_ns = i as i64 * 60_000_000_000;
+            let bar = BarInput {
+                instrument_id: BTCUSDT,
+                reserved: 0,
+                open_time_ns,
+                open: price,
+                high: price,
+                low: price,
+                close: price,
+                volume: 1.0,
+                funding_rate: 0.0,
+                position_weight: 0.0,
+            };
+            inputs.push(encode_input(open_time_ns + 60_000_000_000, 0, &[bar]));
+        }
+        let start = std::time::Instant::now();
+        let mut targets = 0usize;
+        for bytes in &inputs {
+            host.input_buffer(bytes.len())[..bytes.len()].copy_from_slice(bytes);
+            targets += decode_output(host.on_bar(bytes.len())).len();
+        }
+        let elapsed = start.elapsed();
+        println!(
+            "本机：{MINUTES} 次调用 {:.3} 秒，每次 {:.0} 纳秒，给出目标 {targets} 次",
+            elapsed.as_secs_f64(),
+            elapsed.as_nanos() as f64 / MINUTES as f64
+        );
+    }
+
     #[test]
     fn flat_prices_mean_no_position() {
         assert_eq!(run(&vec![100.0; 200]), Some(0.0));

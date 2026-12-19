@@ -88,8 +88,16 @@ int main(int argc, char** argv) {
         usage("不认识的参数 --" + args.begin()->first);
 
     try {
+        auto t0 = std::chrono::steady_clock::now();
         auto result = backtest::run(p);
+        auto t1 = std::chrono::steady_clock::now();
         backtest::write(result, p, out);
+        auto t2 = std::chrono::steady_clock::now();
+        // 耗时只打印，不写进 result.json：它每次都不一样，写进去结果就不能逐字节复现了。
+        double run_s = std::chrono::duration<double>(t1 - t0).count();
+        std::fprintf(stderr, "回测 %.3f 秒（每秒 %.0f 万根 K 线），写结果 %.3f 秒\n", run_s,
+                     static_cast<double>(result.bars) / run_s / 1e4,
+                     std::chrono::duration<double>(t2 - t1).count());
         const auto& m = result.metrics;
         std::printf("%zu 根 K 线，%d 天；总收益 %.2f%%，夏普 %.2f，最大回撤 %.2f%%；成交 %zu 笔\n",
                     result.bars, m.days, m.total_return * 100, m.sharpe, m.max_drawdown * 100,
