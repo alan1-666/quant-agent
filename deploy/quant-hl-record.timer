@@ -1,0 +1,9 @@
+[Unit]
+Description=每 12 小时录一次 Hyperliquid（接口只留 3.5 天，一轮失败还有六次机会）
+
+[Timer]
+OnCalendar=*-*-* 00,12:20:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target

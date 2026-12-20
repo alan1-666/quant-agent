@@ -15,8 +15,7 @@ ssh "$host" '
   rm -rf /opt/quant/app.old; [ -d /opt/quant/app ] && mv /opt/quant/app /opt/quant/app.old; mv /opt/quant/app.new /opt/quant/app
   cp /opt/quant/app/deploy/quant-*.service /opt/quant/app/deploy/quant-*.timer /etc/systemd/system/
   systemctl daemon-reload
-  systemctl enable -q quant-poly-markets.timer quant-poly-feed.service
-  systemctl restart quant-poly-markets.timer
-  systemctl is-active -q quant-poly-feed && systemctl restart quant-poly-feed || true
+  install -d -o quant -g quant /opt/quant/data
+  systemctl enable -q --now quant-hl-record.timer   # poly 的单元 12-18 起停用，只拷不启
 '
 echo "已部署 $(git rev-parse --short HEAD)"

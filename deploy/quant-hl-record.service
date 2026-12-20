@@ -1,0 +1,15 @@
+[Unit]
+Description=Hyperliquid 录制全部永续的 1 分钟线和资金费，录完自检（有洞或失败则退出码 3）
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=quant
+WorkingDirectory=/opt/quant/app
+ExecStart=/opt/quant/venv/bin/python -m research.data.hyperliquid record --root /opt/quant/data
+TimeoutStartSec=3h
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/opt/quant/data
