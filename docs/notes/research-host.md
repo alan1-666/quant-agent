@@ -74,3 +74,16 @@ ssh <别名> 'cd /opt/quant/app && sudo -u quant env QUANT_DATABASE_URL=postgres
 ## 2026-12-18 停掉 Polymarket 采集
 
 项目收窄到只做币安永续。`quant-poly-feed.service` 和 `quant-poly-markets.timer` 已停止并取消开机自启，入流量从每秒 2.7 MB 降到约 31 KB。数据库里的数据（约 835 MB）和 `/opt/quant/app` 里的代码都留着。这台机器现在只有 Postgres 在跑，等 P0 的数据下载和 A1 的 registry 来用。
+
+## 2026-12-20 开始录 Hyperliquid 行情
+
+| 单元 | 作用 |
+|---|---|
+| `quant-hl-record.timer` | 每 12 小时（UTC 00:20、12:20）触发一次 `quant-hl-record.service` |
+| `quant-hl-record.service` | 录全部未下架永续的 1 分钟线和资金费到 `/opt/quant/data`，录完自检；有洞、有品种失败时退出码 3 |
+
+只读公开接口，不执行模型生成的代码，以 `quant` 身份运行，只能写 `/opt/quant/data`。`deploy/deploy.sh` 现在只启用这个定时器，poly 的两个单元只拷贝、不启用。
+
+```bash
+ssh <别名> 'systemctl status quant-hl-record --no-pager | head -5; journalctl -u quant-hl-record -n 20 -o cat'
+```

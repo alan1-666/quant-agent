@@ -130,6 +130,6 @@ def test_check_reports_every_kind_of_problem(tmp_path):
 
 
 def test_check_flags_a_coin_whose_candles_stopped(tmp_path):
-    now = T0 + 7 * 3_600_000
+    now = T0 + 25 * 3_600_000
     hl.record(tmp_path, fake_post({"BTC": [candle(0), candle(1)]}), now)
-    assert hl.check(tmp_path, now) == ["BTC：最后一根比录制时间早 6 小时"]
+    assert hl.check(tmp_path, now) == ["BTC：最后一根比录制时间早 24 小时"]
