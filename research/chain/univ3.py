@@ -237,7 +237,38 @@ def classify(p: int, liquidity: int, tick: int, row: dict) -> str:
     word = 256 * TICK_SPACING
     if liquidity == after and tick // word != row["tick"] // word:
         return "crossed_word"
+    if (
+        liquidity == after
+        and liquidity > 0
+        and _split_at_a_tick(p, q, liquidity, tick, row["tick"], amount_in, amount_out)
+    ):
+        return "crossed_net_zero"
     return "unexplained"
+
+
+def _split_at_a_tick(
+    p: int, q: int, liquidity: int, tick: int, tick_after: int, amount_in: int, amount_out: int
+) -> bool:
+    """越过一个「有人结束、有人开始，正好抵消」的价位：流动性不变，但合约在那里拆成两步算，
+    取整多一次。在途经的每个价位上试着拆开重算，要逐位相等才算。"""
+    lo, hi = sorted((tick, tick_after))
+    for t in range((lo // TICK_SPACING + 1) * TICK_SPACING, hi + 1, TICK_SPACING):
+        mid = v3math.price_at_tick(t)
+        if not min(p, q) < mid < max(p, q):
+            continue
+        rest_in = amount_in - v3math.amount_in_for_move(p, mid, liquidity, FEE)
+        rest_out = amount_out - v3math.amount_out_for_move(p, mid, liquidity)
+        if rest_in < 0 or rest_out < 0:
+            continue
+        down = q < p
+        if v3math.swap_exact_in(mid, liquidity, rest_in, down, FEE) == (q, rest_out):
+            return True
+        try:
+            if v3math.swap_exact_out(mid, liquidity, rest_out, down, FEE) == (q, rest_in):
+                return True
+        except ValueError:
+            pass
+    return False
 
 
 State = tuple[int, int, int]  # 价格（sqrtPriceX96）、区间内流动性、tick

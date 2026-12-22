@@ -5,10 +5,47 @@
 
 Q96 = 1 << 96
 FEE_ONE = 1_000_000  # 费率的单位是百万分之一
+MAX_TICK = 887_272
+# 第 i 个是 √(1.0001^-(2^i)) × 2^128，照抄自 v3-core 的 TickMath.sol
+_TICK_RATIOS = [
+    0xFFFCB933BD6FAD37AA2D162D1A594001,
+    0xFFF97272373D413259A46990580E213A,
+    0xFFF2E50F5F656932EF12357CF3C7FDCC,
+    0xFFE5CACA7E10E4E61C3624EAA0941CD0,
+    0xFFCB9843D60F6159C9DB58835C926644,
+    0xFF973B41FA98C081472E6896DFB254C0,
+    0xFF2EA16466C96A3843EC78B326B52861,
+    0xFE5DEE046A99A2A811C461F1969C3053,
+    0xFCBE86C7900A88AEDCFFC83B479AA3A4,
+    0xF987A7253AC413176F2B074CF7815E54,
+    0xF3392B0822B70005940C7A398E4B70F3,
+    0xE7159475A2C29B7443B29C7FA6E889D9,
+    0xD097F3BDFD2022B8845AD8F792AA5825,
+    0xA9F746462D870FDF8A65DC1F90E061E5,
+    0x70D869A156D2A1B890BB3DF62BAF32F7,
+    0x31BE135F97D08FD981231505542FCFA6,
+    0x9AA508B5B7A84E1C677DE54F3E99BC9,
+    0x5D6AF8DEDB81196699C329225EE604,
+    0x2216E584F5FA1EA926041BEDFE98,
+    0x48A170391F7DC42444E8FA2,
+]
 
 
 def _ceil_div(a: int, b: int) -> int:
     return -(-a // b)
+
+
+def price_at_tick(tick: int) -> int:
+    """tick 对应的 sqrtPriceX96，和合约的 getSqrtRatioAtTick 逐位一致。"""
+    if abs(tick) > MAX_TICK:
+        raise ValueError(f"tick 超出范围：{tick}")
+    ratio = 1 << 128
+    for i, factor in enumerate(_TICK_RATIOS):
+        if abs(tick) >> i & 1:
+            ratio = ratio * factor >> 128
+    if tick > 0:
+        ratio = ((1 << 256) - 1) // ratio
+    return _ceil_div(ratio, 1 << 32)
 
 
 def next_price_from_amount0(p: int, liquidity: int, amount: int, add: bool) -> int:

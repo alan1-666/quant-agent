@@ -228,3 +228,28 @@ def test_check_reports_missing_chunks(tmp_path):
     for first in (0, 100_000):
         pl.DataFrame([], schema=u.SCHEMA).write_parquet(tmp_path / f"{first}.parquet")
     assert u.check(tmp_path).problems == ["缺块 50000 到 99999"]
+
+
+def test_price_at_tick_matches_the_contract():
+    # 两个端点的值是 v3-core 的 TickMath.sol 里写死的
+    assert m.price_at_tick(-m.MAX_TICK) == 4295128739
+    assert m.price_at_tick(m.MAX_TICK) == 1461446703485210103287273052203988822378723970342
+    assert m.price_at_tick(0) == m.Q96
+    getcontext().prec = 80
+    for tick in [s * (1 << i) for i in range(20) for s in (1, -1)] + [-203_500]:
+        exact = Decimal("1.0001") ** (Decimal(tick) / 2) * m.Q96
+        assert abs(m.price_at_tick(tick) / exact - 1) < Decimal("1e-9"), tick
+    with pytest.raises(ValueError):
+        m.price_at_tick(m.MAX_TICK + 1)
+
+
+def test_crossing_a_tick_whose_net_liquidity_is_zero():
+    """12-22 自检报出来的 9 笔真实交易：都越过 tick -203500，流动性没变，合约拆成两步，差在最后一位。"""
+    rows = json.loads((Path(__file__).parent / "net_zero_swaps.json").read_text())
+    assert len(rows) == 9
+    for row in rows:
+        p, liquidity, tick = int(row["before"][0]), int(row["before"][1]), row["before"][2]
+        assert u.classify(p, liquidity, tick, row) == "crossed_net_zero"
+        for name in ("amount0", "amount1", "sqrt_price_x96"):  # 改动最小的一位就必须报出来
+            changed = {**row, name: str(int(row[name]) + 1)}
+            assert u.classify(p, liquidity, tick, changed) == "unexplained", (row["block"], name)
