@@ -1,0 +1,9 @@
+[Unit]
+Description=每 12 小时把 Uniswap 池子的事件追到链头附近
+
+[Timer]
+OnCalendar=*-*-* 06,18:20:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target

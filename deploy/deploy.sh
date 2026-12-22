@@ -16,6 +16,6 @@ ssh "$host" '
   cp /opt/quant/app/deploy/quant-*.service /opt/quant/app/deploy/quant-*.timer /etc/systemd/system/
   systemctl daemon-reload
   install -d -o quant -g quant /opt/quant/data
-  systemctl enable -q --now quant-hl-record.timer   # poly 的单元 12-18 起停用，只拷不启
+  systemctl enable -q --now quant-hl-record.timer quant-chain-index.timer   # poly 的单元 12-18 起停用，只拷不启
 '
 echo "已部署 $(git rev-parse --short HEAD)"

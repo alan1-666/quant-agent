@@ -1,0 +1,295 @@
+"""Arbitrum 上 Uniswap v3 池子的事件索引器：公共节点 eth_getLogs → Parquet，断点续拉，自检。
+
+    python -m research.chain.univ3 index --from-block 280000000   # 拉到链头附近为止，中断了重跑就接着拉
+    python -m research.chain.univ3 check                          # 离线自检。有问题退出码 3
+
+目录（在 data/ 下，不进仓库）：
+    data/lake/uniswap_v3_arb/WETHUSDC_500/<起始块>.parquet        每个文件正好 5 万个块
+
+一个文件就是一段拉完的块：文件在，这一段就完整。所以不需要另外记进度。
+金额、价格、流动性都存成十进制字符串（最长 256 位，没有合适的整数列类型）。
+"""
+
+import argparse
+import sys
+import time
+from collections import Counter
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import httpx
+import polars as pl
+
+from research.chain import v3math
+
+# 官方公共节点（arb1.arbitrum.io）的日志里 blockTimestamp 恒为 0，不能用；这个网关给的是真实时间。
+# 事件内容和官方节点抽查过 4 段、1.5 万条，逐条相同。
+URL = "https://arbitrum.gateway.tenderly.co"
+POOL = "0xC6962004f452bE9203591991D15f6b388e09E8D0"  # token0 WETH，token1 USDC
+FEE = 500  # 0.05%
+TICK_SPACING = 10
+NAME = "WETHUSDC_500"
+CHUNK = 50_000  # 不带密钥时一次最多 68,000 块
+HEAD_LAG = 1_200  # 只处理落后链头约 5 分钟的块，不追最新，避开回滚
+PAUSE_S = 0.5  # 单线程、每次之间歇一下，实测连续拉不会被限流
+
+TOPICS = {
+    "0xc42079f94a6350d7e6235f29174924f928cc2ac818eb64fed8004e115fbcca67": "swap",
+    "0x7a53080ba414158be7ec69b987b5fb7d07dee101fe85488f0853ae16239d0bde": "mint",
+    "0x0c396cd989a39f4459b5fa1aed6a9a8dcdbc45908acfd67e028cd568da98982c": "burn",
+}
+SCHEMA = {
+    "block": pl.Int64, "log_index": pl.Int32, "time_s": pl.Int64, "kind": pl.String,
+    # swap：池子收进为正、付出为负；liquidity 是成交后的区间内流动性
+    # mint / burn：liquidity 是增减的量，tick_lower / tick_upper 是区间
+    "amount0": pl.String, "amount1": pl.String, "liquidity": pl.String,
+    "sqrt_price_x96": pl.String, "tick": pl.Int32, "tick_lower": pl.Int32, "tick_upper": pl.Int32,
+}  # fmt: skip
+
+Rpc = Callable[[str, list], object]
+
+
+class TooManyLogs(Exception):
+    """这一段的事件超过节点一次能给的数量，要拆小。"""
+
+
+def http_rpc(client: httpx.Client, pause_s: float = PAUSE_S) -> Rpc:
+    def rpc(method: str, params: list) -> object:
+        why = ""
+        for attempt in range(8):
+            if attempt:
+                time.sleep(min(5 * 2**attempt, 300))
+            try:
+                r = client.post(
+                    URL, json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params}
+                )
+            except httpx.TransportError as e:
+                why = repr(e)
+                continue
+            if r.status_code == 429 or r.status_code >= 500:
+                why = f"HTTP {r.status_code}"
+                continue
+            body = r.raise_for_status().json()
+            if "error" in body:
+                if "exceeds limit" in body["error"].get("message", ""):
+                    raise TooManyLogs(body["error"]["message"])
+                why = str(body["error"])
+                continue
+            time.sleep(pause_s)
+            return body["result"]
+        raise RuntimeError(f"{method} 重试 8 次仍然失败：{why}")
+
+    return rpc
+
+
+# ---- 解码 ----
+
+
+def _words(data: str) -> list[int]:
+    body = data[2:]
+    return [int(body[i : i + 64], 16) for i in range(0, len(body), 64)]
+
+
+def _signed(x: int) -> int:
+    return x - (1 << 256) if x >> 255 else x
+
+
+def decode(log: dict) -> dict:
+    """一条原始日志 → 一行。字段顺序见 v3-core 的 IUniswapV3PoolEvents。"""
+    if log.get("removed"):
+        raise ValueError(f"节点返回了被回滚的日志：{log['blockNumber']}")
+    time_s = int(log["blockTimestamp"], 16)
+    if time_s == 0:
+        raise ValueError(f"节点没有给出区块时间：{log['blockNumber']}")
+    kind = TOPICS[log["topics"][0]]
+    w = _words(log["data"])
+    row = dict.fromkeys(SCHEMA)
+    row |= {
+        "block": int(log["blockNumber"], 16),
+        "log_index": int(log["logIndex"], 16),
+        "time_s": time_s,
+        "kind": kind,
+    }
+    if kind == "swap":
+        amount0, amount1, sqrt_price, liquidity, tick = w
+        row |= {
+            "amount0": str(_signed(amount0)),
+            "amount1": str(_signed(amount1)),
+            "sqrt_price_x96": str(sqrt_price),
+            "liquidity": str(liquidity),
+            "tick": _signed(tick),
+        }
+        return row
+    # mint 的 data 比 burn 多一个 sender 在最前面
+    liquidity, amount0, amount1 = w[1:] if kind == "mint" else w
+    lower, upper = (_signed(int(t, 16)) for t in log["topics"][2:4])
+    row |= {
+        "amount0": str(amount0),
+        "amount1": str(amount1),
+        "liquidity": str(liquidity),
+        "tick_lower": lower,
+        "tick_upper": upper,
+    }
+    return row
+
+
+# ---- 拉取 ----
+
+
+def fetch(rpc: Rpc, first: int, last: int) -> list[dict]:
+    """[first, last] 内的全部事件。超过节点上限就对半拆。"""
+    query = {
+        "address": POOL,
+        "topics": [list(TOPICS)],
+        "fromBlock": hex(first),
+        "toBlock": hex(last),
+    }
+    try:
+        return [decode(log) for log in rpc("eth_getLogs", [query])]
+    except TooManyLogs:
+        if first == last:
+            raise
+        mid = (first + last) // 2
+        return fetch(rpc, first, mid) + fetch(rpc, mid + 1, last)
+
+
+def index(lake: Path, rpc: Rpc, from_block: int, log: Callable[[str], None] = print) -> int:
+    """从 from_block 所在的那一段拉到链头附近，已有的段跳过。返回新拉的段数。"""
+    lake.mkdir(parents=True, exist_ok=True)
+    safe_head = int(rpc("eth_blockNumber", []), 16) - HEAD_LAG
+    done = 0
+    for first in range(from_block // CHUNK * CHUNK, safe_head - CHUNK + 2, CHUNK):
+        path = lake / f"{first}.parquet"
+        if path.exists():
+            continue
+        rows = sorted(
+            fetch(rpc, first, first + CHUNK - 1), key=lambda r: (r["block"], r["log_index"])
+        )
+        tmp = path.with_suffix(".part")
+        pl.DataFrame(rows, schema=SCHEMA).write_parquet(tmp)
+        tmp.rename(path)  # 写完再改名：文件在，就一定是完整的一段
+        done += 1
+        if done % 50 == 0:
+            log(
+                f"已拉 {done} 段，到块 {first + CHUNK - 1}，离安全链头还有 {safe_head - first - CHUNK + 1} 块"
+            )
+    return done
+
+
+# ---- 自检 ----
+
+
+@dataclass
+class Report:
+    counts: Counter = field(default_factory=Counter)
+    problems: list[str] = field(default_factory=list)
+
+
+def classify(p: int, liquidity: int, tick: int, row: dict) -> str:
+    """用上一笔结束时的状态重算这一笔，看它属于哪一种。对不上又没有解释的返回 unexplained。"""
+    a0, a1 = int(row["amount0"]), int(row["amount1"])
+    q, after = int(row["sqrt_price_x96"]), int(row["liquidity"])
+    zero_for_one = q < p if q != p else a0 > 0
+    amount_in, amount_out = (a0, -a1) if zero_for_one else (a1, -a0)
+    if liquidity == after and liquidity > 0 and amount_in >= 0 and amount_out >= 0:
+        if v3math.swap_exact_in(p, liquidity, amount_in, zero_for_one, FEE) == (q, amount_out):
+            return "exact_in"
+        try:
+            if v3math.swap_exact_out(p, liquidity, amount_out, zero_for_one, FEE) == (q, amount_in):
+                return "exact_out"
+        except ValueError:
+            pass
+        if (
+            v3math.amount_in_for_move(p, q, liquidity, FEE) == amount_in
+            and v3math.amount_out_for_move(p, q, liquidity) == amount_out
+        ):
+            return "price_limit"  # 走到调用方给的限价就停了
+    # 流动性只在 tick 间隔的整数倍上变。没越过边界流动性却变了，就是漏了 mint 或 burn
+    if liquidity != after and tick // TICK_SPACING != row["tick"] // TICK_SPACING:
+        return "crossed_tick"
+    # 合约每次最多在 256 个 tick 间隔里找下一个点，跨过这个边界会拆成两步，取整多一次
+    word = 256 * TICK_SPACING
+    if liquidity == after and tick // word != row["tick"] // word:
+        return "crossed_word"
+    return "unexplained"
+
+
+def check_events(rows: Iterable[dict], report: Report) -> None:
+    """按链上顺序走一遍事件：池内价格只会被 swap 改变，区间内流动性只会被 swap、mint、burn 改变。"""
+    state: tuple[int, int, int] | None = None  # 价格、区间内流动性、tick
+    last = (-1, -1)
+    last_time = 0
+    for row in rows:
+        here = (row["block"], row["log_index"])
+        if here <= last:
+            report.problems.append(f"块 {here[0]} 日志 {here[1]}：重复或乱序")
+        if row["time_s"] < last_time:
+            report.problems.append(f"块 {here[0]}：时间倒退")
+        last, last_time = here, row["time_s"]
+        if row["kind"] != "swap":
+            report.counts[row["kind"]] += 1
+            if state and row["tick_lower"] <= state[2] < row["tick_upper"]:
+                sign = 1 if row["kind"] == "mint" else -1
+                state = (state[0], state[1] + sign * int(row["liquidity"]), state[2])
+            continue
+        if state is None:
+            report.counts["first"] += 1
+        else:
+            kind = classify(*state, row)
+            report.counts[kind] += 1
+            if kind == "unexplained":
+                report.problems.append(f"块 {here[0]} 日志 {here[1]}：和上一笔的状态对不上")
+        state = (int(row["sqrt_price_x96"]), int(row["liquidity"]), row["tick"])
+
+
+def check(lake: Path) -> Report:
+    report = Report()
+    starts = sorted(int(p.stem) for p in lake.glob("*.parquet"))
+    if not starts:
+        report.problems.append("还没有数据")
+        return report
+    for a, b in zip(starts, starts[1:], strict=False):
+        if b != a + CHUNK:
+            report.problems.append(f"缺块 {a + CHUNK} 到 {b - 1}")
+    check_events(
+        (
+            row
+            for s in starts
+            for row in pl.read_parquet(lake / f"{s}.parquet").iter_rows(named=True)
+        ),
+        report,
+    )
+    return report
+
+
+def main(argv: list[str] | None = None) -> None:
+    p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    p.add_argument("command", choices=["index", "check"])
+    p.add_argument("--root", type=Path, default=Path("data"))
+    p.add_argument("--from-block", type=int)
+    args = p.parse_args(argv)
+    lake = args.root / "lake" / "uniswap_v3_arb" / NAME
+    if args.command == "index":
+        if args.from_block is None:
+            p.error("index 要给 --from-block")
+        with httpx.Client(timeout=120) as client:
+            n = index(lake, http_rpc(client), args.from_block, lambda s: print(s, flush=True))
+        print(f"新拉 {n} 段")
+        return
+    report = check(lake)
+    swaps = sum(n for k, n in report.counts.items() if k not in ("mint", "burn"))
+    for kind, n in report.counts.most_common():
+        print(
+            f"{kind:12s} {n:>10,}" + (f"  {n / swaps:.3%}" if kind not in ("mint", "burn") else "")
+        )
+    for line in report.problems[:50]:
+        print(line)
+    if report.problems:
+        print(f"共 {len(report.problems)} 个问题")
+        sys.exit(3)
+    print("自检通过")
+
+
+if __name__ == "__main__":
+    main()

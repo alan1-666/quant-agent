@@ -1,0 +1,18 @@
+[Unit]
+Description=Arbitrum 上 Uniswap v3 WETH/USDC 池子的事件索引，断点续拉
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=quant
+WorkingDirectory=/opt/quant/app
+# 280000000 是 2024-12-01 之前一点的块
+ExecStart=/opt/quant/venv/bin/python -m research.chain.univ3 index --root /opt/quant/data --from-block 280000000
+TimeoutStartSec=infinity
+Restart=on-failure
+RestartSec=10min
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/opt/quant/data
