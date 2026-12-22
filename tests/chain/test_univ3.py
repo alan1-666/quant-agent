@@ -210,6 +210,19 @@ def test_batch_resends_only_what_failed_and_keeps_the_order():
     assert sent == [[0, 1, 2, 3, 4], [1, 3]]
 
 
+def test_waits_for_the_daily_quota_instead_of_giving_up(monkeypatch):
+    slept = []
+    monkeypatch.setattr(u.time, "time", lambda: 1_000_000.0)
+    monkeypatch.setattr(u.time, "sleep", slept.append)
+    replies = 20 * [  # 比普通重试的上限多：等额度不算失败
+        httpx.Response(429, headers={"x-tdly-egress-remaining": "0",
+                                     "x-tdly-egress-reset-timestamp": "1007200000"})
+    ] + [httpx.Response(200, json={"id": 0, "result": "0x1"})]  # fmt: skip
+    with httpx.Client(transport=httpx.MockTransport(lambda _: replies.pop(0))) as client:
+        assert u.http_rpc(client, 0)("eth_blockNumber", []) == "0x1"
+    assert slept == 20 * [7200] + [0]
+
+
 def test_check_reports_missing_chunks(tmp_path):
     assert u.check(tmp_path).problems == ["还没有数据"]
     for first in (0, 100_000):

@@ -54,6 +54,14 @@ Rpc = Callable[[str, list], object]
 TOO_MANY = ("exceeds limit", "returned more than")
 
 
+def quota_wait_s(headers: httpx.Headers) -> float:
+    """网关每天只给 1 GB 流量。用完时它在响应头里说几点恢复；返回还要等多少秒，没用完返回 0。"""
+    if headers.get("x-tdly-egress-remaining") != "0":
+        return 0
+    wait = int(headers["x-tdly-egress-reset-timestamp"]) / 1000 - time.time()
+    return min(max(wait, 60), 25 * 3600)
+
+
 class TooManyLogs(Exception):
     """这一段的事件超过节点一次能给的数量，要拆小。"""
 
@@ -70,6 +78,10 @@ def post(client: httpx.Client, url: str, calls: list[tuple[str, list]], pause_s:
     while pending:
         try:
             r = client.post(url, json=pending if len(calls) > 1 else pending[0])
+            if r.status_code == 429 and (wait := quota_wait_s(r.headers)):
+                print(f"今天的流量用完了，等 {wait / 3600:.1f} 小时后继续", flush=True)
+                time.sleep(wait)
+                continue
             if r.status_code == 429 or r.status_code >= 500:
                 why = f"HTTP {r.status_code}"
             else:
