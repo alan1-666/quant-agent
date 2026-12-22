@@ -59,38 +59,37 @@ class TooManyLogs(Exception):
 
 
 def post(client: httpx.Client, url: str, calls: list[tuple[str, list]], pause_s: float) -> list:
-    """发一个或一批请求，按顺序返回各自的结果。限流、断网、节点报错都退避重试。"""
-    payload = [
+    """发一个或一批请求，按顺序返回各自的结果。限流、断网、节点报错都退避重试，只重发没成功的。"""
+    pending = [
         {"jsonrpc": "2.0", "id": i, "method": m, "params": params}
         for i, (m, params) in enumerate(calls)
     ]
+    results: dict[int, object] = {}
     why = ""
-    for attempt in range(8):
-        if attempt:
-            time.sleep(min(5 * 2**attempt, 300))
+    failures = 0  # 连续几次毫无进展
+    while pending:
         try:
-            r = client.post(url, json=payload if len(payload) > 1 else payload[0])
+            r = client.post(url, json=pending if len(calls) > 1 else pending[0])
+            if r.status_code == 429 or r.status_code >= 500:
+                why = f"HTTP {r.status_code}"
+            else:
+                body = r.raise_for_status().json()
+                for x in body if isinstance(body, list) else [body]:
+                    if "error" not in x:
+                        results[x["id"]] = x["result"]
+                        continue
+                    why = str(x["error"])
+                    if any(text in why for text in TOO_MANY):
+                        raise TooManyLogs(why)
         except httpx.TransportError as e:
             why = repr(e)
-            continue
-        if r.status_code == 429 or r.status_code >= 500:
-            why = f"HTTP {r.status_code}"
-            continue
-        body = r.raise_for_status().json()
-        items = body if isinstance(body, list) else [body]
-        errors = [x["error"] for x in items if "error" in x]
-        if errors:
-            why = str(errors[0])
-            if any(text in why for text in TOO_MANY):
-                raise TooManyLogs(why)
-            continue
-        by_id = {x["id"]: x["result"] for x in items}
-        if by_id.keys() != set(range(len(calls))):
-            why = f"请求 {len(calls)} 个，返回 {len(by_id)} 个"
-            continue
-        time.sleep(pause_s)
-        return [by_id[i] for i in range(len(calls))]
-    raise RuntimeError(f"{calls[0][0]} 重试 8 次仍然失败：{why}")
+        left = [q for q in pending if q["id"] not in results]
+        failures = 0 if len(left) < len(pending) else failures + 1
+        if failures == 8:
+            raise RuntimeError(f"{calls[0][0]} 重试 8 次仍然失败：{why}")
+        time.sleep(min(5 * 2**failures, 300) if failures else pause_s)
+        pending = left
+    return [results[i] for i in range(len(calls))]
 
 
 def http_rpc(client: httpx.Client, pause_s: float = PAUSE_S) -> Rpc:

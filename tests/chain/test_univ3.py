@@ -188,6 +188,28 @@ def test_over_limit_errors_are_recognised_without_retrying(error):
     assert len(calls) == 1
 
 
+def test_batch_resends_only_what_failed_and_keeps_the_order():
+    sent = []
+
+    def handler(request):
+        batch = json.loads(request.content)
+        sent.append([q["id"] for q in batch])
+        bad = {"code": 429, "message": "compute units per second"}
+        return httpx.Response(
+            200,
+            json=[
+                {"id": q["id"], "error": bad}
+                if len(sent) == 1 and q["id"] % 2
+                else {"id": q["id"], "result": q["params"][0] * 10}
+                for q in reversed(batch)
+            ],
+        )
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        assert u.post(client, "http://x", [("m", [i]) for i in range(5)], 0) == [0, 10, 20, 30, 40]
+    assert sent == [[0, 1, 2, 3, 4], [1, 3]]
+
+
 def test_check_reports_missing_chunks(tmp_path):
     assert u.check(tmp_path).problems == ["还没有数据"]
     for first in (0, 100_000):

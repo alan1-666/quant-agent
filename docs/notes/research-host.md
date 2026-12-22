@@ -93,6 +93,6 @@ ssh <别名> 'systemctl status quant-hl-record --no-pager | head -5; journalctl 
 | 单元 | 作用 |
 |---|---|
 | `quant-chain-index.timer` | 每 12 小时（UTC 06:20、18:20）触发一次 `quant-chain-index.service` |
-| `quant-chain-index.service` | 把 WETH/USDC 0.05% 池的事件追到链头附近；第一次从 2024-12-01 拉起，要几个小时；失败 10 分钟后自动重试 |
+| `quant-chain-index.service` | 依次做三件事：把 WETH/USDC 0.05% 池的事件追到链头附近、取每分钟的 gas 价、转成 1 分钟 K 线；第一次从 2024-12-01 拉起，要几个小时；失败 10 分钟后自动重试 |
 
 同样只读公开接口，以 `quant` 身份运行，只能写 `/opt/quant/data`。

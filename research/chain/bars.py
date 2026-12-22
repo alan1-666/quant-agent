@@ -19,7 +19,8 @@ from research.chain import univ3
 from research.data.binance import DataError, check_minutes
 from research.data.colfile import write_dataset
 
-HEADER_URL = "https://arbitrum-one.public.blastapi.io"  # 能一批取几百个旧块的区块头
+HEADER_URL = "https://arbitrum-one.public.blastapi.io"  # 能一批取很多旧块的区块头
+HEADER_BATCH, HEADER_PAUSE_S = 100, 1.5  # 实测持续只给每秒约 60 个
 PRICE_EXP = 4  # 1 WETH 值多少 USDC，保留 4 位小数；数量也是 4 位，加起来不超过 8
 WEI = 10**18
 _SCALE = 10 ** (18 - 6 + PRICE_EXP)  # WETH 18 位小数，USDC 6 位
@@ -38,9 +39,10 @@ def price_fixed(sqrt_price_x96: int) -> int:
 def http_headers(client: httpx.Client) -> GetHeaders:
     def get(blocks: list[int]) -> list[dict]:
         out = []
-        for i in range(0, len(blocks), 250):
-            calls = [("eth_getBlockByNumber", [hex(b), False]) for b in blocks[i : i + 250]]
-            out += univ3.post(client, HEADER_URL, calls, univ3.PAUSE_S)
+        for i in range(0, len(blocks), HEADER_BATCH):
+            part = blocks[i : i + HEADER_BATCH]
+            calls = [("eth_getBlockByNumber", [hex(b), False]) for b in part]
+            out += univ3.post(client, HEADER_URL, calls, HEADER_PAUSE_S)
         return out
 
     return get
