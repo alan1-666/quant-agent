@@ -21,3 +21,11 @@ def test_momentum_uses_the_past_to_trade_the_future():
     assert side.tolist() == [1, 1, -1, -1]
     # 第 2 根收盘做多，赚 101→102；再做多，亏 102→101；做空，赚 101→100
     assert pnl == pytest.approx(np.log(102 / 101) + np.log(101 / 102) - np.log(100 / 101))
+
+
+def test_thresholds():
+    good = {"corr": 0.9995, "held_std": 4.6}
+    stats = {"1m": {"corr": 0.98, "held_std": 9}, "1h": good, "4h": good, "1d": good}
+    assert hl_proxy.problems(stats) == []  # 1 分钟线不参与判断
+    assert len(hl_proxy.problems({**stats, "1h": {"corr": 0.998, "held_std": 7}})) == 2
+    assert len(hl_proxy.problems({**stats, "1d": {**good, "held_std": float("nan")}})) == 1

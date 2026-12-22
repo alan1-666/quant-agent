@@ -3,10 +3,12 @@
     python -m research.data.hl_proxy --coin BTC          # 联网，约 10 秒；录过 1 分钟线的话一起比
 
 两边同一时间的 K 线逐根比：收益率相关、价差、价差的变化，以及同一个动量规则在两边各算一遍的结果。
+不达标退出码 3。阈值 2026-12-22 定，理由见 docs/notes/hyperliquid-backtest.md。
 公开接口每个周期最多给 5,000 根，所以周期越长能核对得越早：1 小时约 7 个月，4 小时约 2 年，日线全部。
 """
 
 import argparse
+import sys
 import time
 from datetime import UTC, datetime
 from pathlib import Path
@@ -19,6 +21,8 @@ from research.data.hyperliquid import URL
 
 MS = {"1m": 60_000, "1h": 3_600_000, "4h": 14_400_000, "1d": 86_400_000}
 START = 1_704_067_200_000  # 2024-01-01，回测数据的起点
+MIN_CORR_1H = 0.999
+MAX_HELD_STD = 6.5  # 基点。吃一次单的成本：手续费 4.5 加滑点 2
 
 
 def compare(a: np.ndarray, b: np.ndarray, day: int) -> dict[str, float]:
@@ -36,6 +40,20 @@ def compare(a: np.ndarray, b: np.ndarray, day: int) -> dict[str, float]:
         "held_std": float((basis[day:] - basis[:-day]).std()),
         "held_p99": float(np.quantile(held, 0.99)),
     }
+
+
+def problems(stats: dict[str, dict[str, float]]) -> list[str]:
+    """周期 → compare 的结果。返回不达标的地方。1 分钟线只作参考，不判。"""
+    out = []
+    if not stats["1h"]["corr"] >= MIN_CORR_1H:
+        out.append(f"1 小时收益率相关 {stats['1h']['corr']:.4f}，低于 {MIN_CORR_1H}")
+    for interval in ("1h", "4h", "1d"):
+        if not stats[interval]["held_std"] <= MAX_HELD_STD:
+            out.append(
+                f"{interval}：持仓一天的误差标准差 {stats[interval]['held_std']:.1f} 个基点，"
+                f"超过 {MAX_HELD_STD}"
+            )
+    return out
 
 
 def momentum(signal: np.ndarray, price: np.ndarray, lookback: int) -> tuple[np.ndarray, float]:
@@ -78,6 +96,7 @@ def main(argv: list[str] | None = None) -> None:
         "| 周期 | 起点 | 根数 | 收益率相关 | 价差中位 | 1%～99% | 最大 | 持仓一天的误差（标准差 / 99%） |"
     )
     print("|---|---|---|---|---|---|---|---|")
+    stats = {}
     with httpx.Client(timeout=30) as client:
         for interval in ("1m", "1h", "4h", "1d"):
             if interval != "1m":
@@ -92,7 +111,7 @@ def main(argv: list[str] | None = None) -> None:
                 "t"
             )
             a, b = both["hl"].to_numpy(), both["bn"].to_numpy()
-            s = compare(a, b, 86_400_000 // MS[interval])
+            s = stats[interval] = compare(a, b, 86_400_000 // MS[interval])
             since = datetime.fromtimestamp(both["t"][0] / 1000, UTC).date()
             print(
                 f"| {interval} | {since} | {len(both)} | {s['corr']:.4f} | {s['median']:.1f} "
@@ -110,6 +129,11 @@ def main(argv: list[str] | None = None) -> None:
                     ),
                     flush=True,
                 )
+    bad = problems(stats)
+    if bad:
+        print("不达标，这个品种不能用替代价格：", *bad, sep="\n")
+        sys.exit(3)
+    print("达标：持仓 1 小时以上的策略可以用替代价格")
 
 
 if __name__ == "__main__":
