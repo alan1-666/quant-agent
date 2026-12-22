@@ -35,6 +35,12 @@ std::vector<Instrument> load_refdata(const std::string& path) {
         Instrument i;
         i.id = j.at("id").get<std::uint32_t>();
         i.symbol = j.at("symbol").get<std::string>();
+        // 场所和类型必须写明，不给默认值：现货被当成永续，回测就会让它做空。
+        i.venue = j.at("venue").get<std::string>();
+        auto kind = j.at("kind").get<std::string>();
+        if (kind != "perp" && kind != "spot")
+            throw std::invalid_argument(i.symbol + "：kind 只能是 perp 或 spot，不是 " + kind);
+        i.kind = kind == "spot" ? Kind::Spot : Kind::Perp;
         i.price_exp = j.at("price_exp").get<int>();
         i.qty_exp = j.at("qty_exp").get<int>();
         auto fixed = [&](const char* key, int exp) {

@@ -394,7 +394,8 @@ TEST(Ledger, RoundTripAtAFlatPriceLosesExactlyFeesAndSlippage) {
 
 TEST(Refdata, LoadsFromJsonWithoutGoingThroughFloats) {
     auto path = (std::filesystem::temp_directory_path() / "quant_refdata_test.json").string();
-    std::ofstream(path) << R"({"instruments":[{"id":1,"symbol":"BTCUSDT","price_exp":1,"qty_exp":3,
+    std::ofstream(path)
+        << R"({"instruments":[{"id":1,"venue":"binance_um","kind":"perp","symbol":"BTCUSDT","price_exp":1,"qty_exp":3,
         "tick":"0.1","lot":"0.001","min_notional":"100","maker_fee":"0.0002","taker_fee":"0.0005",
         "slippage":"0.0002"}]})";
     auto list = load_refdata(path);
@@ -406,10 +407,27 @@ TEST(Refdata, LoadsFromJsonWithoutGoingThroughFloats) {
     EXPECT_EQ(list[0].taker_fee, 50'000);
     EXPECT_EQ(list[0].half_spread_ticks, 1);
 
-    std::ofstream(path) << R"({"instruments":[{"id":1,"symbol":"X","price_exp":1,"qty_exp":3,
+    std::ofstream(path)
+        << R"({"instruments":[{"id":1,"venue":"binance_um","kind":"perp","symbol":"X","price_exp":1,"qty_exp":3,
         "tick":"0.15","lot":"0.001","min_notional":"100","maker_fee":"0.0002","taker_fee":"0.0005","slippage":"0"}]})";
     EXPECT_THROW(load_refdata(path), std::invalid_argument); // 0.15 用 1 位小数表示不了
+
+    // 场所和类型缺一个，或者类型不认识，都不能放过去
+    for (const char* head : {R"("kind":"perp",)", R"("venue":"binance_um",)",
+                             R"("venue":"binance_um","kind":"future",)"}) {
+        std::ofstream(path) << R"({"instruments":[{"id":1,)" << head
+                            << R"("symbol":"X","price_exp":1,"qty_exp":3,"tick":"0.1","lot":"0.001",
+            "min_notional":"100","maker_fee":"0.0002","taker_fee":"0.0005","slippage":"0"}]})";
+        EXPECT_ANY_THROW(load_refdata(path)) << head;
+    }
     std::remove(path.c_str());
+}
+
+// 现货没有自己的成交模型之前必须拒绝，不能悄悄按永续撮合。
+TEST(Refdata, SpotIsRefusedUntilItHasAFillModel) {
+    Instrument i = btc();
+    i.kind = Kind::Spot;
+    EXPECT_THROW(Sim(std::span(&i, 1), {}), std::invalid_argument);
 }
 
 TEST(Refdata, ValidateRejectsInconsistentInstruments) {

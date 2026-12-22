@@ -20,7 +20,7 @@ using core::Money;
 
 struct Params {
     std::filesystem::path strategy; // .wasm
-    std::filesystem::path data;     // 列文件的根目录，下面是 <品种>/bars 和 <品种>/funding
+    std::filesystem::path data;     // 列文件的根目录，下面是 <场所>/<品种>/bars，永续还有 funding
     std::filesystem::path refdata;  // refdata.json
     std::int64_t from_ns = 0;       // 含
     std::int64_t to_ns = INT64_MAX; // 不含

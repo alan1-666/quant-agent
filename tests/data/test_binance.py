@@ -250,7 +250,7 @@ def test_refdata_takes_precision_from_the_exchange_and_keeps_numbers_as_strings(
     assert doc == {
         "instruments": [
             {
-                "id": 1, "symbol": "BTCUSDT", "price_exp": 2, "qty_exp": 3,
+                "id": 1, "venue": "binance_um", "kind": "perp", "symbol": "BTCUSDT", "price_exp": 2, "qty_exp": 3,
                 "tick": "0.10", "lot": "0.001", "min_notional": "100",
                 "maker_fee": "0.0002", "taker_fee": "0.0005", "slippage": "0.0002",
             }

@@ -49,7 +49,7 @@ struct World {
             }
         }
         close = c;
-        DatasetWriter bars(root / "col/BTCUSDT/bars");
+        DatasetWriter bars(root / "col/binance_um/BTCUSDT/bars");
         bars.add("open_time_ns", std::span<const std::int64_t>(t));
         bars.add("open", std::span<const std::int64_t>(o));
         bars.add("high", std::span<const std::int64_t>(h));
@@ -57,12 +57,12 @@ struct World {
         bars.add("close", std::span<const std::int64_t>(c));
         bars.add("volume", std::span<const double>(v));
         bars.finish();
-        DatasetWriter funding(root / "col/BTCUSDT/funding");
+        DatasetWriter funding(root / "col/binance_um/BTCUSDT/funding");
         funding.add("funding_time_ns", std::span<const std::int64_t>(ft));
         funding.add("rate", std::span<const std::int64_t>(fr));
         funding.finish();
         std::ofstream(root / "refdata.json")
-            << R"({"instruments":[{"id":1,"symbol":"BTCUSDT","price_exp":2,"qty_exp":3,
+            << R"({"instruments":[{"id":1,"venue":"binance_um","kind":"perp","symbol":"BTCUSDT","price_exp":2,"qty_exp":3,
             "tick":"0.10","lot":"0.001","min_notional":"50","maker_fee":"0.0002","taker_fee":"0.0005","slippage":"0.0002"}]})";
     }
     ~World() { fs::remove_all(root); }

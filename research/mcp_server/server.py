@@ -45,22 +45,23 @@ def run_backtest(cfg: "Config", wasm: Path, params: dict, out: Path) -> tuple[in
 class Config:
     database_url: str
     lockbox_start: date
-    data_dir: Path = REPO / "data/col/binance_um"
+    data_dir: Path = REPO / "data/col"  # 下面是 <场所>/<品种>
     refdata: Path = REPO / "data/refdata.json"
     runs_dir: Path = REPO / "runs/jobs"
     backtest_bin: Path = REPO / "build/release/apps/backtest/backtest"
     wait_s: float = 5.0  # 回测通常一两秒，工具等这么久再返回，省一次轮询
     build: Callable[[str], builder.Result] = builder.build
     run_backtest: Callable[["Config", Path, dict, Path], tuple[int, str]] = run_backtest
-    instruments: dict[str, int] = field(default_factory=dict)
+    instruments: dict[str, dict[str, int]] = field(default_factory=dict)  # 场所 → 品种 → 编号
 
     @classmethod
     def from_env(cls) -> "Config":
+        ids = json.loads((REPO / "config/instruments.json").read_text())
         research = json.loads((REPO / "config/research.json").read_text())
         cfg = cls(
             database_url=os.environ["QUANT_DATABASE_URL"],
             lockbox_start=date.fromisoformat(research["lockbox_start"]),
-            instruments=json.loads((REPO / "config/instruments.json").read_text())["binance_um"],
+            instruments={venue: v for venue, v in ids.items() if venue != "comment"},
         )
         for name in ("data_dir", "refdata", "runs_dir", "backtest_bin"):
             if value := os.environ.get(f"QUANT_{name.upper()}"):
@@ -69,6 +70,7 @@ class Config:
 
 
 class Dataset(BaseModel):
+    venue: str
     symbol: str
     instrument_id: int
     bar_minutes: int
@@ -224,16 +226,18 @@ def create_server(cfg: Config) -> MCPServer:
     def list_datasets() -> list[Dataset]:
         """有哪些品种、哪段时间的 1 分钟 K 线和资金费率可以回测。日期是 UTC，date_from 含、date_to 不含。"""
         out = []
-        for symbol, instrument_id in sorted(cfg.instruments.items()):
-            bars = cfg.data_dir / symbol / "bars/open_time_ns.bin"
+        listed = [(v, s, i) for v, ids in cfg.instruments.items() for s, i in ids.items()]
+        for venue, symbol, instrument_id in sorted(listed):
+            folder = cfg.data_dir / venue / symbol
+            bars = folder / "bars/open_time_ns.bin"
             if not bars.exists():
                 continue
             first, last = _edge_ns(bars)
             end = min(_ns_date(last) + timedelta(days=1), cfg.lockbox_start)
             if _ns_date(first) < end:
                 out.append(Dataset(
-                    symbol=symbol, instrument_id=instrument_id, bar_minutes=1, date_from=_ns_date(first).isoformat(),
-                    date_to=end.isoformat(), has_funding=(cfg.data_dir / symbol / "funding/meta.json").exists(),
+                    venue=venue, symbol=symbol, instrument_id=instrument_id, bar_minutes=1, date_from=_ns_date(first).isoformat(),
+                    date_to=end.isoformat(), has_funding=(folder / "funding/meta.json").exists(),
                 ))  # fmt: skip
         return out
 

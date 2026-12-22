@@ -10,9 +10,16 @@
 
 namespace quant::core {
 
+enum class Kind : std::uint8_t {
+    Perp, // 永续：可以做空、可以加杠杆，按数据里的记录结算资金费
+    Spot, // 现货：仓位不能为负，没有资金费
+};
+
 struct Instrument {
     std::uint32_t id{};
+    std::string venue; // 场所，也是数据目录的名字：binance_um、hyperliquid、uniswap_v3_arb
     std::string symbol;
+    Kind kind{};
     int price_exp{};          // 价格的小数位
     int qty_exp{};            // 数量的小数位
     std::int64_t tick{};      // 最小价格变动（价格 raw）

@@ -1,4 +1,4 @@
-// backtest --strategy x.wasm --data data/col/binance_um --refdata data/refdata.json --out runs/x
+// backtest --strategy x.wasm --data data/col --refdata data/refdata.json --out runs/x
 //          [--from 2026-09-01] [--to 2026-12-01] [--capital 10000] [--leverage 1]
 //          [--fee-mult 1] [--slip-mult 1] [--algo passive|immediate]
 // 日期是 UTC，--from 含、--to 不含。倍数最多四位小数。

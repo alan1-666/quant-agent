@@ -24,7 +24,8 @@ constexpr std::int64_t kMinuteNs = 60'000'000'000;
 
 struct Feed {
     Instrument info;
-    Dataset bars, funding;
+    Dataset bars;
+    std::optional<Dataset> funding; // 只有永续有
     std::span<const std::int64_t> t, o, h, l, c, ft, fr;
     std::span<const double> v;
     std::size_t begin = 0, end = 0; // 这次回测用到的行
@@ -32,10 +33,14 @@ struct Feed {
     std::int64_t last_rate = 0;
 
     Feed(Instrument i, const std::filesystem::path& dir)
-        : info(std::move(i)), bars(dir / "bars"), funding(dir / "funding"),
-          t(bars.i64("open_time_ns")), o(bars.i64("open")), h(bars.i64("high")), l(bars.i64("low")),
-          c(bars.i64("close")), ft(funding.i64("funding_time_ns")), fr(funding.i64("rate")),
-          v(bars.f64("volume")) {}
+        : info(std::move(i)), bars(dir / "bars"), t(bars.i64("open_time_ns")), o(bars.i64("open")),
+          h(bars.i64("high")), l(bars.i64("low")), c(bars.i64("close")), v(bars.f64("volume")) {
+        if (info.kind == Kind::Perp) {
+            funding.emplace(dir / "funding");
+            ft = funding->i64("funding_time_ns");
+            fr = funding->i64("rate");
+        }
+    }
 };
 
 double usd(Money m) {
@@ -60,7 +65,7 @@ Result run(const Params& p) {
                                [&](const Instrument& i) { return i.id == id; });
         if (it == refdata.end())
             throw std::runtime_error("refdata 里没有策略要的品种 " + std::to_string(id));
-        feeds.emplace_back(*it, p.data / it->symbol);
+        feeds.emplace_back(*it, p.data / it->venue / it->symbol);
         instruments.push_back(*it);
     }
     for (auto& f : feeds) {

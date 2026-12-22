@@ -73,7 +73,7 @@ def cfg(tmp_path):
     yield Config(
         database_url=f"{base}{'&' if '?' in base else '?'}options=-csearch_path%3D{schema}",
         lockbox_start=date(2026, 6, 1), data_dir=tmp_path / "data", refdata=refdata, runs_dir=tmp_path / "runs",
-        build=fake_build, run_backtest=FakeRunner(), instruments={"BTCUSDT": 1, "ETHUSDT": 2},
+        build=fake_build, run_backtest=FakeRunner(), instruments={"binance_um": {"BTCUSDT": 1, "ETHUSDT": 2}},
     )  # fmt: skip
     with store.connect(base) as c:
         c.execute(f"drop schema {schema} cascade")
@@ -302,17 +302,18 @@ def test_get_candidate_lists_its_backtests(s):
 
 def test_datasets_stop_at_the_lockbox(s):
     def bars(symbol, first, last):
-        d = s.cfg.data_dir / symbol / "bars"
+        d = s.cfg.data_dir / "binance_um" / symbol / "bars"
         d.mkdir(parents=True)
         np.array([first, last], dtype="<i8").tofile(d / "open_time_ns.bin")
 
     nov30 = 1_796_083_200_000_000_000 - 60_000_000_000  # 2026-11-30 23:59
     bars("BTCUSDT", T0, nov30)  # 数据到 11 月底，但 6 月起是锁箱
     bars("ETHUSDT", 1_780_272_000_000_000_000, nov30)  # 2026-06-01 才开始：整段都在锁箱里
-    (s.cfg.data_dir / "BTCUSDT/funding").mkdir()
-    (s.cfg.data_dir / "BTCUSDT/funding/meta.json").write_text("{}")
+    (s.cfg.data_dir / "binance_um/BTCUSDT/funding").mkdir()
+    (s.cfg.data_dir / "binance_um/BTCUSDT/funding/meta.json").write_text("{}")
     assert s.ok("list_datasets")["result"] == [
         {
+            "venue": "binance_um",
             "symbol": "BTCUSDT",
             "instrument_id": 1,
             "bar_minutes": 1,
@@ -330,7 +331,7 @@ REAL = Config.from_env() if "QUANT_DATABASE_URL" in os.environ else None
     REAL is None
     or shutil.which("cargo") is None
     or not REAL.backtest_bin.exists()
-    or not (REAL.data_dir / "BTCUSDT").exists(),
+    or not (REAL.data_dir / "binance_um/BTCUSDT").exists(),
     reason="需要 Rust 工具链、编好的回测程序和本机的行情数据",
 )
 def test_real_submit_backtest_and_read_results(cfg):

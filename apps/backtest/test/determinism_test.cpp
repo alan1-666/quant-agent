@@ -23,7 +23,8 @@ namespace {
 constexpr std::int64_t kMin = 60'000'000'000;
 constexpr std::int64_t kStart = 1'767'225'600'000'000'000; // 2026-01-01 00:00 UTC
 
-const char* kRefdata = R"({"instruments":[{"id":1,"symbol":"BTCUSDT","price_exp":2,"qty_exp":3,
+const char* kRefdata =
+    R"({"instruments":[{"id":1,"venue":"binance_um","kind":"perp","symbol":"BTCUSDT","price_exp":2,"qty_exp":3,
     "tick":"0.10","lot":"0.001","min_notional":"50","maker_fee":"0.0002","taker_fee":"0.0005","slippage":"0.0002"}]})";
 
 struct Dir {
@@ -40,7 +41,7 @@ struct Dir {
               const std::vector<std::int64_t>& h, const std::vector<std::int64_t>& l,
               const std::vector<std::int64_t>& c) {
         std::vector<double> v(t.size(), 1.0);
-        DatasetWriter w(root / "col/BTCUSDT/bars");
+        DatasetWriter w(root / "col/binance_um/BTCUSDT/bars");
         w.add("open_time_ns", std::span<const std::int64_t>(t));
         w.add("open", std::span<const std::int64_t>(o));
         w.add("high", std::span<const std::int64_t>(h));
@@ -50,7 +51,7 @@ struct Dir {
         w.finish();
     }
     void funding(const std::vector<std::int64_t>& t, const std::vector<std::int64_t>& rate) {
-        DatasetWriter w(root / "col/BTCUSDT/funding");
+        DatasetWriter w(root / "col/binance_um/BTCUSDT/funding");
         w.add("funding_time_ns", std::span<const std::int64_t>(t));
         w.add("rate", std::span<const std::int64_t>(rate));
         w.finish();

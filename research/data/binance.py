@@ -256,7 +256,7 @@ def refdata_from_exchange_info(
         if price_exp + qty_exp > 8:
             raise DataError(f"{symbol}：价格和数量的小数位加起来超过 8，名义价值没法精确表示")
         out.append({
-            "id": instrument_id, "symbol": symbol, "price_exp": price_exp, "qty_exp": qty_exp,
+            "id": instrument_id, "venue": "binance_um", "kind": "perp", "symbol": symbol, "price_exp": price_exp, "qty_exp": qty_exp,
             "tick": tick, "lot": lot, "min_notional": filters["MIN_NOTIONAL"]["notional"],
             "maker_fee": maker_fee, "taker_fee": taker_fee, "slippage": slippage,
         })  # fmt: skip

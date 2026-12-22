@@ -18,7 +18,7 @@
 ## 用法
 
 ```
-backtest --strategy x.wasm --data data/col/binance_um --refdata data/refdata.json --out runs/x \
+backtest --strategy x.wasm --data data/col --refdata data/refdata.json --out runs/x \
          [--from 2026-09-01] [--to 2026-12-01] [--capital 10000] [--leverage 1] \
          [--fee-mult 1] [--slip-mult 1] [--algo passive|immediate]
 ```
@@ -111,7 +111,8 @@ backtest --strategy x.wasm --data data/col/binance_um --refdata data/refdata.jso
 3. **回测自带一套风控限额**：以「资金 × 杠杆」为基准留出余量，只防明显的错单。实盘的限额在配置里单独定。
 4. **多品种要求数据完全对齐。** 各品种在回测区间里每一分钟都要有数据。做上市时间不同的多品种组合时，要改成按时间归并。代码里标了这个上限。
 5. **资金费的标记价格用结算那一分钟的收盘价近似。** 0.7 的讲解里解释过误差的量级。
-6. **重放模式没做。** 架构文档里的 `--replay`（把实盘记下的策略输入原样喂回去）是给模拟盘之后的对齐测试用的，放到 P2，那时才有输入日志。
+6. **数据按 `<根>/<场所>/<品种>` 找，一次回测可以混用几个场所的品种**（L1.3）。不同场所会有同名的品种，所以目录里必须带场所。资金费只有永续才读，永续缺资金费文件会直接报错。
+7. **重放模式没做。** 架构文档里的 `--replay`（把实盘记下的策略输入原样喂回去）是给模拟盘之后的对齐测试用的，放到 P2，那时才有输入日志。
 
 ## 验证
 

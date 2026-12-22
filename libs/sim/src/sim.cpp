@@ -1,6 +1,7 @@
 #include "quant/sim/sim.hpp"
 
 #include <algorithm>
+#include <stdexcept>
 
 namespace quant::sim {
 
@@ -27,6 +28,8 @@ Sim::Sim(std::span<const Instrument> instruments, Config config)
     : config_(config), cash_(config.initial_cash) {
     for (const auto& i : instruments) {
         validate(i);
+        if (i.kind != Kind::Perp)
+            throw std::invalid_argument(i.symbol + "：现货的成交模型还没有（L1.6）");
         books_.push_back({i, 0, 0});
     }
 }
