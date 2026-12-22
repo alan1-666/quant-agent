@@ -5,6 +5,7 @@ import random
 from decimal import Decimal, getcontext
 from pathlib import Path
 
+import httpx
 import polars as pl
 import pytest
 
@@ -161,6 +162,30 @@ def test_index_splits_big_ranges_resumes_and_stays_behind_the_head(tmp_path):
     node = FakeNode(head=550_000 + u.HEAD_LAG - 2)
     assert u.index(tmp_path, node, 320_000) == 1
     assert all(350_000 <= a and b < 400_000 for a, b in node.queries)
+
+
+@pytest.mark.parametrize(
+    "error",  # 两个节点真实返回过的
+    [
+        {"code": -32000, "message": "logs matched by query exceeds limit of 10000"},
+        {
+            "code": -32602,
+            "message": "invalid params",
+            "data": "Query returned more than 20000 results. Try with this block range [0x1, 0x2].",
+        },
+    ],
+)
+def test_over_limit_errors_are_recognised_without_retrying(error):
+    calls = []
+
+    def handler(request):
+        calls.append(request)
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": 1, "error": error})
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        with pytest.raises(u.TooManyLogs):
+            u.http_rpc(client, 0)("eth_getLogs", [])
+    assert len(calls) == 1
 
 
 def test_check_reports_missing_chunks(tmp_path):

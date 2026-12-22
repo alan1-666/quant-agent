@@ -50,6 +50,10 @@ SCHEMA = {
 Rpc = Callable[[str, list], object]
 
 
+# 各节点的说法不一样：前一个是 arb1.arbitrum.io，后一个是现在用的网关
+TOO_MANY = ("exceeds limit", "returned more than")
+
+
 class TooManyLogs(Exception):
     """这一段的事件超过节点一次能给的数量，要拆小。"""
 
@@ -72,9 +76,9 @@ def http_rpc(client: httpx.Client, pause_s: float = PAUSE_S) -> Rpc:
                 continue
             body = r.raise_for_status().json()
             if "error" in body:
-                if "exceeds limit" in body["error"].get("message", ""):
-                    raise TooManyLogs(body["error"]["message"])
                 why = str(body["error"])
+                if any(text in why for text in TOO_MANY):
+                    raise TooManyLogs(why)
                 continue
             time.sleep(pause_s)
             return body["result"]
