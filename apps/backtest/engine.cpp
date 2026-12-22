@@ -225,6 +225,9 @@ Result run(const Params& p) {
     r.risk_rejects = oms.counters().risk_rejects;
     r.venue_rejects = oms.counters().venue_rejects;
     r.pool = pool;
+    for (const auto& i : instruments)
+        if (!i.price_from.empty())
+            r.price_proxy[i.symbol] = i.price_from;
     r.gas = sim.gas_paid();
     r.reverts = sim.reverts();
     r.impact_rejects = sim.impact_rejects();
@@ -320,6 +323,8 @@ void write(const Result& r, const Params& p, const std::filesystem::path& out) {
         {"years", periods(m.years)},
         {"months", periods(m.months)},
     };
+    for (const auto& [symbol, source] : r.price_proxy)
+        doc["price_proxy"][symbol] = source;
     if (r.pool)
         doc["pool"] = {
             {"gas", money(r.gas)}, {"reverts", r.reverts}, {"impact_rejects", r.impact_rejects}};

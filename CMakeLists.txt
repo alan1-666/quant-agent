@@ -83,7 +83,9 @@ function(quant_test name)
     cmake_parse_arguments(ARG "" "ENV" "LIBS" ${ARGN})
     add_executable(${name} ${ARG_UNPARSED_ARGUMENTS})
     target_link_libraries(${name} PRIVATE quant_options GTest::gtest_main ${ARG_LIBS})
-    gtest_discover_tests(${name} PROPERTIES ENVIRONMENT "${ARG_ENV}")
+    # 编译时要启动一次测试程序来列清单，默认 5 秒没列完就算失败。机器很忙时偶发过两次构建失败，
+    # 推测是这个原因（没能重现），所以放宽到 60 秒
+    gtest_discover_tests(${name} DISCOVERY_TIMEOUT 60 PROPERTIES ENVIRONMENT "${ARG_ENV}")
 endfunction()
 
 add_subdirectory(libs/core)

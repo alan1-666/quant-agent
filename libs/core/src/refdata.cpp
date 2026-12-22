@@ -70,6 +70,7 @@ std::vector<Instrument> load_refdata(const std::string& path) {
         i.taker_fee = fixed("taker_fee", kMoneyExp);
         i.slippage = fixed("slippage", kMoneyExp);
         i.half_spread_ticks = j.value("half_spread_ticks", std::int64_t{1});
+        i.price_from = j.value("price_from", "");
         if (i.kind == Kind::Spot) {
             const auto& pool = j.at("pool");
             i.pool.base_decimals = pool.at("base_decimals").get<int>();

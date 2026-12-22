@@ -41,6 +41,7 @@ struct Instrument {
     std::int64_t half_spread_ticks{
         1};    // 只有 K 线时估计盘口：买一 = close − 这么多个 tick，卖一 = close + 这么多个
     Pool pool; // 只有现货用
+    std::string price_from; // 价格不是这个场所自己的时，写真正的来源，回测结果里会标出来。平时为空
 };
 
 // 检查一个品种的各项是否自洽，不自洽抛 std::invalid_argument，信息里带 symbol。

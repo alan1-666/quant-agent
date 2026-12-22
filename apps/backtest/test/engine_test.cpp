@@ -138,6 +138,21 @@ TEST(Engine, SameInputsGiveByteIdenticalOutputs) {
     EXPECT_NE(slurp(w.root / "out_a/result.json").find("\"sharpe\""), std::string::npos);
 }
 
+// 价格是从别的场所借来的，结果里必须写明；自己的价格不多写这一项。
+TEST(Engine, BorrowedPricesAreLabelledInTheResult) {
+    World w;
+    write(run(w.params()), w.params(), w.root / "own");
+    EXPECT_EQ(slurp(w.root / "own/result.json").find("price_proxy"), std::string::npos);
+
+    auto text = slurp(w.root / "refdata.json");
+    text.replace(text.find("\"tick\""), 0, R"("price_from":"elsewhere/BTC",)");
+    std::ofstream(w.root / "refdata.json", std::ios::trunc) << text;
+    write(run(w.params()), w.params(), w.root / "borrowed");
+    auto result = slurp(w.root / "borrowed/result.json");
+    EXPECT_NE(result.find("price_proxy"), std::string::npos);
+    EXPECT_NE(result.find("elsewhere/BTC"), std::string::npos);
+}
+
 TEST(Engine, CostsOnlyEverHurt) {
     World w;
     auto base = run(w.params());

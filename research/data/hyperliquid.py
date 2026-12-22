@@ -1,12 +1,20 @@
-"""Hyperliquid 永续的行情录制：公开接口只留最近 5,000 根 1 分钟线（约 3.5 天），过期补不回来。
+"""Hyperliquid 永续：行情录制，以及回测用的数据（价格用币安替代，资金费用真实的）。
+
+公开接口只留最近 5,000 根 1 分钟线（约 3.5 天），过期补不回来，所以要自己录。
 
     python -m research.data.hyperliquid record   # 拉全部未下架永续的 1 分钟线和资金费，并进数据湖
     python -m research.data.hyperliquid check    # 离线检查：录制有没有按时跑、有没有洞。有问题退出码 3
+    python -m research.data.hyperliquid backfill --from 2024-01        # 补资金费的全部历史，存品种精度
+    python -m research.data.hyperliquid convert  --from 2024-01 --to 2026-11   # 生成回测数据和品种信息
+
+backfill 和 convert 只处理 config/instruments.json 里登记过的品种。
 
 目录（都在 data/ 下，不进仓库）：
     data/lake/hyperliquid/klines_1m/<COIN>/<UTC 日期>.parquet
     data/lake/hyperliquid/funding/<COIN>.parquet
     data/lake/hyperliquid/state.json                             上一次录制的时间和品种
+    data/lake/hyperliquid/meta.json                              品种的数量精度（szDecimals）
+    data/col/hyperliquid/<COIN>/<bars|funding>/                  列文件，价格来自币安
 
 价格、数量、费率原样保留成十进制字符串，和币安的数据湖一致；转整数在生成列文件时做。
 """
@@ -17,10 +25,16 @@ import sys
 import time
 from collections.abc import Callable
 from datetime import UTC, datetime
+from decimal import Decimal
 from pathlib import Path
 
 import httpx
+import numpy as np
 import polars as pl
+
+from research.data import binance
+from research.data.binance import DataError, to_fixed
+from research.data.colfile import write_dataset
 
 URL = "https://api.hyperliquid.xyz/info"
 MINUTE_MS = 60_000
@@ -164,14 +178,14 @@ def record(lake: Path, post: Post, now_ms: int, coins: list[str] | None = None) 
     return state
 
 
-def _record_funding(lake: Path, coin: str, post: Post, now_ms: int) -> None:
-    """资金费从上次录到的地方接着拉；第一次只拉最近 3.5 天。
-
-    ponytail: 更早的历史接口一直留着（BTC 从 2023-05 起），要回测某个品种时再单独补，不在每天的录制里拉
-    """
+def _record_funding(
+    lake: Path, coin: str, post: Post, now_ms: int, start: int | None = None
+) -> None:
+    """资金费从上次录到的地方接着拉；第一次只拉最近 3.5 天。更早的由 backfill 给 start 来补。"""
     path = lake / "funding" / f"{coin}.parquet"
     old = pl.read_parquet(path) if path.exists() else None
-    start = now_ms - WINDOW_MS if old is None else int(old["time_ms"].max()) + 1
+    if start is None:
+        start = now_ms - WINDOW_MS if old is None else int(old["time_ms"].max()) + 1
     while True:
         rows = post({"type": "fundingHistory", "coin": coin, "startTime": start})
         if rows:
@@ -214,14 +228,111 @@ def check(lake: Path, now_ms: int) -> list[str]:
     return problems
 
 
+# ---- 回测数据：币安的价格 + Hyperliquid 的资金费 ----
+
+
+def tick_size(price: Decimal, sz_decimals: int) -> Decimal:
+    """官方规则：最多 5 位有效数字，且不超过 6 − szDecimals 位小数；整数价格总是允许。"""
+    by_figures = Decimal(1).scaleb(price.adjusted() - 4)
+    return max(min(by_figures, Decimal(1)), Decimal(1).scaleb(sz_decimals - 6))
+
+
+def proxy_bars(frames: list[pl.DataFrame], sz_decimals: int, label: str) -> tuple[dict, Decimal]:
+    """币安的 1 分钟线，价格四舍五入到 Hyperliquid 的最小变动。返回列和用到的最小变动。
+
+    ponytail: 最小变动随价格变，这里整段用最高价对应的那个（最粗，偏保守）。BTC 在 1 万以上、
+    ETH 在 1 千到 1 万之间都是同一个值，2024 年以来没跨过；换品种时如果跨了，低价那段会偏粗。
+    """
+    bars = binance.build_bars(frames, 8, label)  # 先按 8 位小数精确读进来
+    tick = tick_size(Decimal(int(bars["high"].max())).scaleb(-8), sz_decimals)
+    step, unit = int(tick.scaleb(8)), 10 ** (8 - (6 - sz_decimals))
+    for k in ("open", "high", "low", "close"):
+        bars[k] = (bars[k] + step // 2) // step * step // unit
+    return bars, tick
+
+
+def funding_columns(df: pl.DataFrame, first_ns: int, last_ns: int, label: str) -> dict:
+    """资金费记录 → 列。只取 K 线覆盖的范围。
+
+    结算时间一般在整点后几毫秒，个别会晚到十几分钟（2025-07-19 有一次）：都往前对齐到整分钟，不改到整点。
+    费率最多 10 位小数，这里存 8 位，四舍五入；实测 BTC、ETH 三年累计差不到百万分之二。
+    """
+    minute = df["time_ms"].to_numpy() // MINUTE_MS * MINUTE_MS
+    if (np.diff(minute) <= 0).any():
+        raise DataError(f"{label}：结算时间有重复或乱序")
+    # 官方偶尔漏一次（2024-08-15 13:00 没有记录），连着漏就是数据不全
+    if (np.diff(minute) > 2 * 3_600_000).any():
+        raise DataError(f"{label}：有超过两小时没有记录，先跑 backfill")
+    time_ns = minute * 1_000_000
+    keep = (time_ns >= first_ns) & (time_ns <= last_ns)
+    if not keep.any() or time_ns[keep][0] - first_ns > 2 * 3_600_000_000_000:
+        raise DataError(f"{label}：开头缺资金费，先跑 backfill")
+    if last_ns - time_ns[keep][-1] > 2 * 3_600_000_000_000:
+        raise DataError(f"{label}：末尾缺资金费，先跑 backfill")
+    rate = (to_fixed(df["rate"], 10) + 50) // 100
+    return {"funding_time_ns": time_ns[keep], "rate": rate[keep]}
+
+
+def convert(root: Path, coins: dict[str, int], first: str, last: str) -> dict[str, dict]:
+    """给每个品种生成列文件，并把品种信息写进 refdata.json。"""
+    lake = root / "lake" / "hyperliquid"
+    sizes = json.loads((lake / "meta.json").read_text())
+    entries, rows = [], {}
+    for coin, instrument_id in coins.items():
+        # ponytail: 名字直接加 USDT；kPEPE 这类 1000 倍合约要换算单位，用到时再说
+        source = f"{coin}USDT"
+        frames = [
+            pl.read_parquet(binance.lake_path(root, "klines_1m", source, m))
+            for m in binance.months(first, last)
+        ]
+        bars, tick = proxy_bars(frames, sizes[coin], f"{coin}（币安 {source}）")
+        t = bars["open_time_ns"]
+        funding = funding_columns(
+            pl.read_parquet(lake / "funding" / f"{coin}.parquet"),
+            int(t[0]), int(t[-1]) + MINUTE_MS * 1_000_000, f"{coin} 资金费",
+        )  # fmt: skip
+        out = root / "col" / "hyperliquid" / coin
+        write_dataset(out / "bars", bars)
+        write_dataset(out / "funding", funding)
+        rows[coin] = {"bars": len(t), "funding": len(funding["rate"])}
+        entries.append({
+            "id": instrument_id, "venue": "hyperliquid", "kind": "perp", "symbol": coin,
+            "price_exp": 6 - sizes[coin], "qty_exp": sizes[coin],
+            "tick": f"{tick:f}", "lot": f"{Decimal(1).scaleb(-sizes[coin]):f}", "min_notional": "10",
+            "maker_fee": "0.00015", "taker_fee": "0.00045", "slippage": "0.0002",
+            "price_from": f"binance_um/{source}",
+        })  # fmt: skip
+    binance.save_refdata(root, entries)
+    return rows
+
+
 def main(argv: list[str] | None = None) -> None:
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    p.add_argument("command", choices=["record", "check"])
+    p.add_argument("command", choices=["record", "check", "backfill", "convert"])
     p.add_argument("--root", type=Path, default=Path("data"))
     p.add_argument("--coins", help="逗号分隔；不给就录全部未下架的永续")
+    p.add_argument("--from", dest="first", default="2024-01", help="起始月份")
+    p.add_argument("--to", dest="last", help="结束月份，convert 要给")
     args = p.parse_args(argv)
     lake = args.root / "lake" / "hyperliquid"
     now_ms = int(time.time() * 1000)
+    if args.command in ("backfill", "convert"):
+        coins = json.loads(Path("config/instruments.json").read_text())["hyperliquid"]
+        if args.command == "convert":
+            if not args.last:
+                p.error("convert 要给 --to")
+            print(convert(args.root, coins, args.first, args.last))
+            return
+        start = int(datetime.strptime(args.first, "%Y-%m").replace(tzinfo=UTC).timestamp() * 1000)
+        with httpx.Client(timeout=60) as client:
+            post = http_post(client, pause_s=2.5)
+            sizes = {u["name"]: u["szDecimals"] for u in post({"type": "meta"})["universe"]}
+            lake.mkdir(parents=True, exist_ok=True)
+            (lake / "meta.json").write_text(json.dumps(sizes))
+            for coin in coins:
+                _record_funding(lake, coin, post, now_ms, start)
+                print(coin, "资金费补完", flush=True)
+        return
     if args.command == "record":
         with httpx.Client(timeout=60) as client:
             state = record(

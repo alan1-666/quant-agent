@@ -1,8 +1,12 @@
 import json
+from decimal import Decimal
 
 import polars as pl
+import pytest
 
+from research.data import binance as bn
 from research.data import hyperliquid as hl
+from research.data.colfile import read_dataset
 
 T0 = 1_797_724_800_000  # 2026-12-20 00:00 UTC，整天的起点
 M = hl.MINUTE_MS
@@ -133,3 +137,82 @@ def test_check_flags_a_coin_whose_candles_stopped(tmp_path):
     now = T0 + 25 * 3_600_000
     hl.record(tmp_path, fake_post({"BTC": [candle(0), candle(1)]}), now)
     assert hl.check(tmp_path, now) == ["BTC：最后一根比录制时间早 24 小时"]
+
+
+# ---- 回测数据 ----
+
+H = 3_600_000
+
+
+@pytest.mark.parametrize(
+    ("price", "sz", "tick"),
+    [
+        ("1234.5", 1, "0.1"),  # 官方例子：1234.5 可以，1234.56 不行
+        ("0.001234", 0, "0.000001"),  # 官方例子：最多 6 位小数
+        ("0.01234", 1, "0.00001"),  # 官方例子：szDecimals = 1 时最多 5 位
+        ("123456", 5, "1"),  # 官方例子：整数总是可以，12345.6 不行
+        ("12345", 5, "1"),
+        ("45298", 5, "1"),  # 12-22 实际盘口：BTC 的价差是 1
+        ("1472.1", 4, "0.1"),  # ETH 的价差是 0.1
+        ("999.99", 4, "0.01"),
+    ],
+)
+def test_tick_size_follows_the_official_rule(price, sz, tick):
+    assert hl.tick_size(Decimal(price), sz) == Decimal(tick)
+
+
+def funding(rows):
+    return pl.DataFrame(
+        {"time_ms": [r[0] for r in rows], "rate": [r[1] for r in rows], "premium": "0"},
+        schema=hl.FUNDING_SCHEMA,
+    )
+
+
+def test_funding_keeps_late_settlements_late_and_rounds_the_rate():
+    ns = 1_000_000
+    df = funding([
+        (T0 - H, "0.1"),  # K 线之前的，不要
+        (T0 + 13, "0.0000197950"),  # 整点后几毫秒 → 整点；第 9 位是 5，进位
+        (T0 + H + 887_645, "-0.0006133368"),  # 晚了 14 分 47 秒 → 01:14，不能提前到整点
+        (T0 + 3 * H, "0.0000125"),  # 漏了一次，允许
+    ])  # fmt: skip
+    out = hl.funding_columns(df, T0 * ns, (T0 + 3 * H) * ns, "x")
+    assert out["funding_time_ns"].tolist() == [T0 * ns, (T0 + H + 14 * M) * ns, (T0 + 3 * H) * ns]
+    assert out["rate"].tolist() == [1980, -61334, 1250]
+
+
+@pytest.mark.parametrize("hours", [[0, 1, 4], [3, 4], [0, 1]])  # 中间断、开头缺、末尾缺
+def test_missing_funding_is_an_error(hours):
+    df = funding([(T0 + h * H, "0.0000125") for h in hours])
+    with pytest.raises(bn.DataError):
+        hl.funding_columns(df, T0 * 10**6, (T0 + 4 * H) * 10**6, "x")
+
+
+def test_convert_uses_binance_prices_and_says_so(tmp_path):
+    n = 120
+    bars = pl.DataFrame({
+        "open_time_ms": [T0 + i * M for i in range(n)], "open": ["45000.49"] * n, "high": ["45010.5"] * n,
+        "low": ["44999.40"] * n, "close": ["45000.51"] * n, "volume": ["1.5"] * n,
+    })  # fmt: skip
+    path = bn.lake_path(tmp_path, "klines_1m", "BTCUSDT", "2026-12")
+    path.parent.mkdir(parents=True)
+    bars.write_parquet(path)
+    lake = tmp_path / "lake/hyperliquid"
+    (lake / "funding").mkdir(parents=True)
+    (lake / "meta.json").write_text(json.dumps({"BTC": 5}))
+    funding([(T0 + h * H + 7, "0.0000125") for h in range(3)]).write_parquet(
+        lake / "funding/BTC.parquet"
+    )
+    assert hl.convert(tmp_path, {"BTC": 4}, "2026-12", "2026-12") == {
+        "BTC": {"bars": n, "funding": 3}
+    }
+    got = read_dataset(tmp_path / "col/hyperliquid/BTC/bars")
+    # 1 位小数的整数，四舍五入到 1 美元的最小变动
+    assert [int(got[k][0]) for k in ("open", "high", "low", "close")] == [
+        450_000, 450_110, 449_990, 450_010,
+    ]  # fmt: skip
+    (entry,) = json.loads((tmp_path / "refdata.json").read_text())["instruments"]
+    assert (entry["tick"], entry["lot"], entry["price_exp"], entry["qty_exp"]) == (
+        "1", "0.00001", 1, 5,
+    )  # fmt: skip
+    assert entry["price_from"] == "binance_um/BTCUSDT"
