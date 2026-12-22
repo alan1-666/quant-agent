@@ -180,7 +180,7 @@ def test_over_limit_errors_are_recognised_without_retrying(error):
 
     def handler(request):
         calls.append(request)
-        return httpx.Response(200, json={"jsonrpc": "2.0", "id": 1, "error": error})
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": 0, "error": error})
 
     with httpx.Client(transport=httpx.MockTransport(handler)) as client:
         with pytest.raises(u.TooManyLogs):

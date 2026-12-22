@@ -1,5 +1,5 @@
 [Unit]
-Description=Arbitrum 上 Uniswap v3 WETH/USDC 池子的事件索引，断点续拉
+Description=Arbitrum 上 Uniswap v3 WETH/USDC 池子：拉事件、取 gas 价、转 1 分钟 K 线
 After=network-online.target
 
 [Service]
@@ -8,6 +8,8 @@ User=quant
 WorkingDirectory=/opt/quant/app
 # 280000000 是 2024-12-01 之前一点的块
 ExecStart=/opt/quant/venv/bin/python -m research.chain.univ3 index --root /opt/quant/data --from-block 280000000
+ExecStart=/opt/quant/venv/bin/python -m research.chain.bars gas --root /opt/quant/data
+ExecStart=/opt/quant/venv/bin/python -m research.chain.bars convert --root /opt/quant/data
 TimeoutStartSec=infinity
 Restart=on-failure
 RestartSec=10min

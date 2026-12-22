@@ -58,33 +58,43 @@ class TooManyLogs(Exception):
     """这一段的事件超过节点一次能给的数量，要拆小。"""
 
 
-def http_rpc(client: httpx.Client, pause_s: float = PAUSE_S) -> Rpc:
-    def rpc(method: str, params: list) -> object:
-        why = ""
-        for attempt in range(8):
-            if attempt:
-                time.sleep(min(5 * 2**attempt, 300))
-            try:
-                r = client.post(
-                    URL, json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params}
-                )
-            except httpx.TransportError as e:
-                why = repr(e)
-                continue
-            if r.status_code == 429 or r.status_code >= 500:
-                why = f"HTTP {r.status_code}"
-                continue
-            body = r.raise_for_status().json()
-            if "error" in body:
-                why = str(body["error"])
-                if any(text in why for text in TOO_MANY):
-                    raise TooManyLogs(why)
-                continue
-            time.sleep(pause_s)
-            return body["result"]
-        raise RuntimeError(f"{method} 重试 8 次仍然失败：{why}")
+def post(client: httpx.Client, url: str, calls: list[tuple[str, list]], pause_s: float) -> list:
+    """发一个或一批请求，按顺序返回各自的结果。限流、断网、节点报错都退避重试。"""
+    payload = [
+        {"jsonrpc": "2.0", "id": i, "method": m, "params": params}
+        for i, (m, params) in enumerate(calls)
+    ]
+    why = ""
+    for attempt in range(8):
+        if attempt:
+            time.sleep(min(5 * 2**attempt, 300))
+        try:
+            r = client.post(url, json=payload if len(payload) > 1 else payload[0])
+        except httpx.TransportError as e:
+            why = repr(e)
+            continue
+        if r.status_code == 429 or r.status_code >= 500:
+            why = f"HTTP {r.status_code}"
+            continue
+        body = r.raise_for_status().json()
+        items = body if isinstance(body, list) else [body]
+        errors = [x["error"] for x in items if "error" in x]
+        if errors:
+            why = str(errors[0])
+            if any(text in why for text in TOO_MANY):
+                raise TooManyLogs(why)
+            continue
+        by_id = {x["id"]: x["result"] for x in items}
+        if by_id.keys() != set(range(len(calls))):
+            why = f"请求 {len(calls)} 个，返回 {len(by_id)} 个"
+            continue
+        time.sleep(pause_s)
+        return [by_id[i] for i in range(len(calls))]
+    raise RuntimeError(f"{calls[0][0]} 重试 8 次仍然失败：{why}")
 
-    return rpc
+
+def http_rpc(client: httpx.Client, pause_s: float = PAUSE_S) -> Rpc:
+    return lambda method, params: post(client, URL, [(method, params)], pause_s)[0]
 
 
 # ---- 解码 ----
@@ -219,9 +229,22 @@ def classify(p: int, liquidity: int, tick: int, row: dict) -> str:
     return "unexplained"
 
 
+State = tuple[int, int, int]  # 价格（sqrtPriceX96）、区间内流动性、tick
+
+
+def next_state(state: State | None, row: dict) -> State | None:
+    """一条事件之后池子的状态。第一笔 swap 之前状态未知，是 None。"""
+    if row["kind"] == "swap":
+        return int(row["sqrt_price_x96"]), int(row["liquidity"]), row["tick"]
+    if state is None or not row["tick_lower"] <= state[2] < row["tick_upper"]:
+        return state
+    sign = 1 if row["kind"] == "mint" else -1
+    return state[0], state[1] + sign * int(row["liquidity"]), state[2]
+
+
 def check_events(rows: Iterable[dict], report: Report) -> None:
     """按链上顺序走一遍事件：池内价格只会被 swap 改变，区间内流动性只会被 swap、mint、burn 改变。"""
-    state: tuple[int, int, int] | None = None  # 价格、区间内流动性、tick
+    state: State | None = None
     last = (-1, -1)
     last_time = 0
     for row in rows:
@@ -233,23 +256,23 @@ def check_events(rows: Iterable[dict], report: Report) -> None:
         last, last_time = here, row["time_s"]
         if row["kind"] != "swap":
             report.counts[row["kind"]] += 1
-            if state and row["tick_lower"] <= state[2] < row["tick_upper"]:
-                sign = 1 if row["kind"] == "mint" else -1
-                state = (state[0], state[1] + sign * int(row["liquidity"]), state[2])
-            continue
-        if state is None:
+        elif state is None:
             report.counts["first"] += 1
         else:
             kind = classify(*state, row)
             report.counts[kind] += 1
             if kind == "unexplained":
                 report.problems.append(f"块 {here[0]} 日志 {here[1]}：和上一笔的状态对不上")
-        state = (int(row["sqrt_price_x96"]), int(row["liquidity"]), row["tick"])
+        state = next_state(state, row)
+
+
+def chunks(lake: Path) -> list[int]:
+    return sorted(int(p.stem) for p in lake.glob("*.parquet"))
 
 
 def check(lake: Path) -> Report:
     report = Report()
-    starts = sorted(int(p.stem) for p in lake.glob("*.parquet"))
+    starts = chunks(lake)
     if not starts:
         report.problems.append("还没有数据")
         return report
