@@ -6,6 +6,8 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <tuple>
+#include <type_traits>
 #include <utility>
 
 #include <wasmtime.hh>
@@ -16,6 +18,9 @@ namespace quant::wasm {
 namespace {
 
 constexpr std::size_t kPanicTextMax = 1024;
+
+// 带类型的调用：签名只在加载时核对一次，参数和返回值走栈上的数组，不分配内存。
+using Fn1 = wasmtime::TypedFunc<std::uint32_t, std::uint32_t>;
 
 wasmtime::Engine make_engine() {
     wasmtime::Config config;
@@ -38,8 +43,11 @@ struct StrategyModule::Impl {
     wasmtime::Engine engine;
     wasmtime::Store store;
     std::optional<wasmtime::Memory> memory;
-    std::optional<wasmtime::Func> fn_input;
-    std::optional<wasmtime::Func> fn_on_bar;
+    std::optional<Fn1> fn_input;
+    std::optional<Fn1> fn_on_bar;
+    // qs_input 上一次给的缓冲区。够大就接着用，不再每根线问一遍地址。
+    std::uint32_t in_addr = 0;
+    std::uint32_t in_capacity = 0;
     std::uint32_t panic_addr = 0;
     Spec spec;
     std::vector<std::uint8_t> input;
@@ -84,14 +92,11 @@ struct StrategyModule::Impl {
         return {reinterpret_cast<const char*>(m.data()) + panic_addr + 4, len};
     }
 
-    // 调一个「u32 参数若干 → u32」的导出函数。每次调用前把指令数额度加满。
-    template <class Error>
-    std::uint32_t call(const wasmtime::Func& fn, std::initializer_list<std::uint32_t> args,
+    // 调一个返回 u32 的导出函数。每次调用前把指令数额度加满。
+    template <class Error, class Params>
+    std::uint32_t call(const wasmtime::TypedFunc<Params, std::uint32_t>& fn, const Params& params,
                        const char* name) {
         store.context().set_fuel(limits.fuel_per_call).unwrap();
-        std::vector<wasmtime::Val> params;
-        for (auto a : args)
-            params.emplace_back(static_cast<std::int32_t>(a));
         auto result = fn.call(store, params);
         fuel_used = limits.fuel_per_call - store.context().get_fuel().unwrap();
         if (!result) {
@@ -100,8 +105,7 @@ struct StrategyModule::Impl {
                 why = text + "\n" + why;
             throw Error(std::string(name) + " 出错：" + why);
         }
-        auto values = result.ok();
-        return static_cast<std::uint32_t>(values.at(0).i32());
+        return result.ok();
     }
 };
 
@@ -125,26 +129,22 @@ StrategyModule::StrategyModule(std::span<const std::uint8_t> wasm, Limits limits
     auto instance = created.ok();
 
     // 导出的函数必须存在，而且签名是「n 个 i32 → 一个 i32」。
-    auto func = [&](std::string_view name, std::size_t n_params) {
+    auto func = [&]<class Params>(std::type_identity<Params>, std::string_view name) {
         auto ext = instance.get(s.store, name);
         auto* fn = ext ? std::get_if<wasmtime::Func>(&*ext) : nullptr;
         if (!fn)
             throw LoadError("模块缺少导出函数 " + std::string(name));
-        auto type = fn->type(s.store);
-        auto want = wasmtime::ValType::i32();
-        auto i32 = [&](auto list, std::size_t n) {
-            return list.size() == n && std::all_of(list.begin(), list.end(), [&](auto t) {
-                       return t == wasmtime::ValType::Ref(want);
-                   });
-        };
-        if (!i32(type->params(), n_params) || !i32(type->results(), 1))
+        auto typed = fn->typed<Params, std::uint32_t>(s.store);
+        if (!typed)
             throw LoadError("导出函数 " + std::string(name) + " 的签名不对");
-        return *fn;
+        return typed.ok();
     };
-    auto fn_spec = func("qs_spec", 0);
-    auto fn_panic = func("qs_panic_buf", 0);
-    s.fn_input = func("qs_input", 1);
-    s.fn_on_bar = func("qs_on_bar", 1);
+    constexpr std::type_identity<std::tuple<>> no_params;
+    constexpr std::type_identity<std::uint32_t> one_param;
+    auto fn_spec = func(no_params, "qs_spec");
+    auto fn_panic = func(no_params, "qs_panic_buf");
+    s.fn_input = func(one_param, "qs_input");
+    s.fn_on_bar = func(one_param, "qs_on_bar");
 
     auto mem = instance.get(s.store, "memory");
     auto* memory = mem ? std::get_if<wasmtime::Memory>(&*mem) : nullptr;
@@ -203,11 +203,15 @@ StrategyModule::on_bar(std::int64_t now_ns, std::span<const layout::BarInput> ba
         std::memcpy(s.input.data() + sizeof(header), bars.data(), bars.size_bytes());
 
     auto len = static_cast<std::uint32_t>(s.input.size());
-    auto in_addr = s.call<StrategyError>(*s.fn_input, {len}, "qs_input");
-    auto in = s.region<StrategyError>(in_addr, len, "输入缓冲区");
+    if (len > s.in_capacity) {
+        s.in_addr = s.call<StrategyError>(*s.fn_input, len, "qs_input");
+        s.in_capacity = len;
+    }
+    // 地址来自模块，每次写之前仍然核对。
+    auto in = s.region<StrategyError>(s.in_addr, len, "输入缓冲区");
     std::memcpy(in.data(), s.input.data(), len);
 
-    auto out_addr = s.call<StrategyError>(*s.fn_on_bar, {len}, "qs_on_bar");
+    auto out_addr = s.call<StrategyError>(*s.fn_on_bar, len, "qs_on_bar");
     auto out = s.read<layout::OutputHeader, StrategyError>(out_addr, "输出");
     if (out.n_targets > s.spec.instruments.size())
         throw StrategyError("输出的目标数 " + std::to_string(out.n_targets) +

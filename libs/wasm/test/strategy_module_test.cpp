@@ -192,6 +192,31 @@ TEST(Toy, WellFormedModuleLoadsAndRuns) {
     EXPECT_EQ(out[0], (Target{7, 0.5}));
 }
 
+TEST(Toy, InputBufferIsRequestedOnceAndAgainOnlyWhenItMustGrow) {
+    // 每次 qs_input 都给一块新地址（1024、2048），第三次直接 trap。
+    // qs_on_bar 把当前缓冲区里第一根线的开盘价原样当成目标仓位返回。
+    Toy toy;
+    toy.input_fn = "(global $at (mut i32) (i32.const 0))"
+                   "(func (export \"qs_input\") (param i32) (result i32)"
+                   " (global.set $at (i32.add (global.get $at) (i32.const 1024)))"
+                   " (if (i32.gt_u (global.get $at) (i32.const 2048)) (then unreachable))"
+                   " global.get $at)";
+    toy.on_bar_body = "(f64.store (i32.const 528) (f64.load offset=32 (global.get $at)))"
+                      " i32.const 512";
+    StrategyModule m(toy.build());
+    auto weight = [&](std::initializer_list<double> prices) {
+        std::vector<layout::BarInput> bars;
+        for (double p : prices)
+            bars.push_back(bar(7, 0, p));
+        return m.on_bar(kMinute, bars)[0].weight;
+    };
+    EXPECT_EQ(weight({0.1}), 0.1);      // 第一次要地址
+    EXPECT_EQ(weight({0.2}), 0.2);      // 接着用
+    EXPECT_EQ(weight({0.3, 0.9}), 0.3); // 装不下了，再要一次
+    EXPECT_EQ(weight({0.4}), 0.4);      // 变小不用再要
+    EXPECT_EQ(weight({0.5, 0.9}), 0.5);
+}
+
 TEST(Load, RejectsGarbage) {
     EXPECT_CONTAINS(load_error({1, 2, 3}), "不是合法的 wasm");
 }

@@ -5,7 +5,7 @@
 //! | 函数 | 返回 | 含义 |
 //! |---|---|---|
 //! | `qs_spec()` | 地址 | [`SpecHeader`]，后面跟 `n_instruments` 个 u32 品种编号 |
-//! | `qs_input(bytes)` | 地址 | 一块至少 `bytes` 字节的缓冲区，宿主把输入写进去 |
+//! | `qs_input(bytes)` | 地址 | 一块至少 `bytes` 字节的缓冲区，宿主把输入写进去。地址一直有效，直到宿主再调一次 `qs_input`；宿主只在需要更大的缓冲区时才再调 |
 //! | `qs_on_bar(len)` | 地址 | 处理缓冲区里的 `len` 字节输入，返回 [`OutputHeader`]，后面跟 `n_targets` 个 [`Target`] |
 //! | `qs_panic_buf()` | 地址 | u32 长度，后面跟 panic 信息的 UTF-8 字节。模块 trap 之后宿主来读 |
 //!
