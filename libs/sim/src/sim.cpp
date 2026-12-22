@@ -1,5 +1,7 @@
 #include "quant/sim/sim.hpp"
 
+#include "quant/sim/univ3.hpp"
+
 #include <algorithm>
 #include <stdexcept>
 
@@ -28,9 +30,11 @@ Sim::Sim(std::span<const Instrument> instruments, Config config)
     : config_(config), cash_(config.initial_cash) {
     for (const auto& i : instruments) {
         validate(i);
-        if (i.kind != Kind::Perp)
-            throw std::invalid_argument(i.symbol + "：现货的成交模型还没有（L1.6）");
-        books_.push_back({i, 0, 0});
+        // ponytail: 只有一个现金账户。永续的现金记账可以是负数，现货的现金是真要付出去的，
+        // 两种放一起，现金就说不清了。要做期现组合时，改成每个场所一个账户。
+        if (i.kind != instruments.front().kind)
+            throw std::invalid_argument("现货和永续不能放在同一个回测里：" + i.symbol);
+        books_.push_back({.info = i});
     }
 }
 
@@ -79,6 +83,21 @@ void Sim::submit(const OrderRequest& o, std::int64_t now_ns, std::vector<ExecRep
         return reject(RejectReason::BadQty);
     if (notional(o.price, b->info.price_exp, o.qty, b->info.qty_exp) < b->info.min_notional)
         return reject(RejectReason::BelowMinNotional);
+    if (b->info.kind == Kind::Spot) {
+        if (o.kind != OrderKind::Ioc)
+            return reject(RejectReason::PoolHasNoBook);
+        // 买入按保护价算也要付得起，等于链上授权的最多付出
+        if (o.side == Side::Buy
+                ? notional(o.price, b->info.price_exp, o.qty, b->info.qty_exp) > cash_
+                : o.qty > b->position)
+            return reject(RejectReason::InsufficientFunds);
+        // 池子的状态没人交易就不变，所以现在算出的冲击就是成交时的冲击
+        auto q = quote(*b, o);
+        if (!q || q->too_far) {
+            ++impact_rejects_;
+            return reject(RejectReason::ImpactTooLarge);
+        }
+    }
     if (o.kind == OrderKind::PostOnly && b->last_close != 0) {
         Bbo q = bbo(o.instrument_id);
         if (o.side == Side::Buy ? o.price >= q.ask : o.price <= q.bid)
@@ -120,6 +139,83 @@ void Sim::fill(Book& b, const OrderRequest& o, std::int64_t price, bool maker, s
     out.push_back(r);
 }
 
+std::optional<Sim::PoolSwap> Sim::quote(const Book& b, const OrderRequest& o) const {
+    using univ3::Int;
+    const Instrument& i = b.info;
+    auto ten = [](int e) { return Int(pow10(e)); };
+    // 流动性除以滑点倍数：同样的数量，价格被推得相应更远
+    Int liquidity = Int(b.last_liquidity) * kMultOne / config_.slip_mult_bp;
+    if (b.last_close <= 0 || liquidity == 0)
+        return std::nullopt;
+    // 人看的价格 → 合约的 √价格：√(价格 × 10^(计价币小数位 − 基础币小数位)) × 2^96
+    Int price = sqrt(Int((Int(b.last_close) << 192) /
+                         ten(i.price_exp + i.pool.base_decimals - i.pool.quote_decimals)));
+    Int amount = Int(o.qty) * ten(i.pool.base_decimals - i.qty_exp);
+    auto fee = static_cast<std::uint32_t>(i.taker_fee / 100);
+    bool buy = o.side == Side::Buy;
+    univ3::Swap s;
+    try {
+        s = buy ? univ3::exact_out(price, liquidity, amount, false, fee)
+                : univ3::exact_in(price, liquidity, amount, true, fee);
+    } catch (const std::domain_error&) {
+        return std::nullopt;
+    }
+    Int before = price * price, after = s.price_after * s.price_after;
+    Int moved = before < after ? Int(after - before) : Int(before - after);
+
+    PoolSwap r;
+    r.too_far = moved * kMoneyOne > before * i.pool.max_impact;
+    // 现金精确到链上的最小单位。均价只用来展示和记成交，除不尽时往不利的方向取整；
+    // 均价不含手续费：买入除掉手续费，卖出按扣掉手续费之后真正换出去的数量算。
+    Int usd = (buy ? s.in : s.out) * ten(kMoneyExp - i.pool.quote_decimals);
+    Int unit = Int(o.qty) * ten(kMoneyExp - i.price_exp - i.qty_exp);
+    constexpr std::uint32_t kPpm = 1'000'000;
+    Int num = buy ? Int(usd * (kPpm - fee)) : Int(usd * kPpm);
+    Int den = buy ? Int(unit * kPpm) : Int(unit * (kPpm - fee));
+    r.price = static_cast<std::int64_t>(Int(buy ? Int((num + den - 1) / den) : Int(num / den)));
+    r.cash = static_cast<std::int64_t>(usd) * (buy ? -1 : 1);
+    return r;
+}
+
+void Sim::swap(Book& b, const OrderRequest& o, const Bar& bar, std::vector<ExecReport>& out) {
+    using univ3::Int;
+    const Instrument& i = b.info;
+    bool buy = o.side == Side::Buy;
+    // gas 用基础币（ETH）付，按这一分钟的开盘价折成美元，向上取整
+    Int scale = pow10(i.pool.base_decimals);
+    Int wei = Int(i.pool.gas_units) * bar.gas_price_wei;
+    Money gas = static_cast<std::int64_t>(
+        Int((wei * bar.open * pow10(kMoneyExp - i.price_exp) + scale - 1) / scale));
+    gas = mul_div_round(gas, config_.fee_mult_bp, kMultOne);
+    cash_ -= gas;
+    fees_ += gas;
+    gas_ += gas;
+
+    Money limit = notional(o.price, i.price_exp, o.qty, i.qty_exp);
+    auto q = quote(b, o);
+    if (!q ||
+        (buy ? bar.high > o.price || -q->cash > limit : bar.low < o.price || q->cash < limit)) {
+        ++reverts_;
+        ExecReport r = report(o, bar.open_time_ns, OrderStatus::Canceled);
+        r.fee = gas;
+        out.push_back(r);
+        return;
+    }
+    // 均价乘数量和现金的差就是手续费（含均价取整的零头），所以现金一定和链上算的一致
+    Money value = notional(q->price, i.price_exp, o.qty, i.qty_exp);
+    Money pool_fee = buy ? -q->cash - value : value - q->cash;
+    Money extra = mul_div_round(pool_fee, config_.fee_mult_bp - kMultOne, kMultOne);
+    cash_ += q->cash - extra;
+    fees_ += pool_fee + extra;
+    b.position += buy ? o.qty : -o.qty;
+
+    ExecReport r = report(o, bar.open_time_ns, OrderStatus::Filled);
+    r.fill_price = q->price;
+    r.fill_qty = o.qty;
+    r.fee = pool_fee + extra + gas;
+    out.push_back(r);
+}
+
 void Sim::on_bar(std::uint32_t id, const Bar& bar, std::vector<ExecReport>& out) {
     Book* b = book(id);
     if (!b)
@@ -134,7 +230,10 @@ void Sim::on_bar(std::uint32_t id, const Bar& bar, std::vector<ExecReport>& out)
             continue;
         }
         bool buy = o.side == Side::Buy;
-        if (o.kind == OrderKind::Ioc) {
+        if (b->info.kind == Kind::Spot) {
+            swap(*b, o, bar, out);
+            it = orders_.erase(it);
+        } else if (o.kind == OrderKind::Ioc) {
             // 开盘价往不利方向加滑点：先精确算出 开盘价 × (1 ± 滑点)，再往不利方向取整到 tick。
             // 买价只会往上取、卖价只会往下取，不会因为舍入少算滑点。
             __int128 exact =
@@ -156,6 +255,7 @@ void Sim::on_bar(std::uint32_t id, const Bar& bar, std::vector<ExecReport>& out)
         }
     }
     b->last_close = bar.close;
+    b->last_liquidity = bar.liquidity;
 }
 
 Money Sim::on_funding(std::uint32_t id, std::int64_t rate, std::int64_t mark_price) {

@@ -1,4 +1,5 @@
 {
   "comment": "品种编号。编号一旦分配就不改、不复用：策略模块和历史记录里存的都是编号。",
-  "binance_um": {"BTCUSDT": 1, "ETHUSDT": 2}
+  "binance_um": {"BTCUSDT": 1, "ETHUSDT": 2},
+  "uniswap_v3_arb": {"WETHUSDC_500": 3}
 }

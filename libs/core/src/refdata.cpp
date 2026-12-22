@@ -23,6 +23,18 @@ void validate(const Instrument& i) {
         fail("slippage 必须在 [0, 1) 内");
     if (i.half_spread_ticks < 1)
         fail("half_spread_ticks 至少是 1");
+    if (i.kind == Kind::Spot) {
+        const Pool& p = i.pool;
+        if (p.base_decimals < i.qty_exp || p.base_decimals > 18 || p.quote_decimals < 0 ||
+            p.quote_decimals > kMoneyExp || i.price_exp + p.base_decimals < p.quote_decimals)
+            fail("池子的小数位不对");
+        if (p.gas_units <= 0)
+            fail("gas_units 必须大于 0");
+        if (p.max_impact <= 0 || p.max_impact >= kMoneyOne)
+            fail("max_impact 必须在 (0, 1) 内");
+        if (i.taker_fee % 100 != 0)
+            fail("池子的费率要能用百万分之一表示");
+    }
 }
 
 std::vector<Instrument> load_refdata(const std::string& path) {
@@ -58,6 +70,16 @@ std::vector<Instrument> load_refdata(const std::string& path) {
         i.taker_fee = fixed("taker_fee", kMoneyExp);
         i.slippage = fixed("slippage", kMoneyExp);
         i.half_spread_ticks = j.value("half_spread_ticks", std::int64_t{1});
+        if (i.kind == Kind::Spot) {
+            const auto& pool = j.at("pool");
+            i.pool.base_decimals = pool.at("base_decimals").get<int>();
+            i.pool.quote_decimals = pool.at("quote_decimals").get<int>();
+            i.pool.gas_units = pool.at("gas_units").get<std::int64_t>();
+            auto impact = parse_fixed(pool.at("max_impact").get<std::string>(), kMoneyExp);
+            if (!impact)
+                throw std::invalid_argument(i.symbol + "：max_impact 解析不了");
+            i.pool.max_impact = *impact;
+        }
         validate(i);
         for (const auto& other : out)
             if (other.id == i.id)

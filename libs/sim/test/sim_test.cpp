@@ -423,11 +423,20 @@ TEST(Refdata, LoadsFromJsonWithoutGoingThroughFloats) {
     std::remove(path.c_str());
 }
 
-// 现货没有自己的成交模型之前必须拒绝，不能悄悄按永续撮合。
-TEST(Refdata, SpotIsRefusedUntilItHasAFillModel) {
-    Instrument i = btc();
-    i.kind = Kind::Spot;
-    EXPECT_THROW(Sim(std::span(&i, 1), {}), std::invalid_argument);
+TEST(Refdata, PoolNeedsItsOwnFields) {
+    auto path = (std::filesystem::temp_directory_path() / "quant_refdata_pool_test.json").string();
+    std::string head = R"({"instruments":[{"id":3,"venue":"uniswap_v3_arb","kind":"spot",
+        "symbol":"WETHUSDC_500","price_exp":4,"qty_exp":4,"tick":"0.0001","lot":"0.0001",
+        "min_notional":"1","maker_fee":"0","taker_fee":"0.0005","slippage":"0")";
+    std::ofstream(path) << head << R"(,"pool":{"base_decimals":18,"quote_decimals":6,
+        "gas_units":300000,"max_impact":"0.001"}}]})";
+    auto i = load_refdata(path).at(0);
+    EXPECT_EQ(i.kind, Kind::Spot);
+    EXPECT_EQ(i.pool.gas_units, 300'000);
+    EXPECT_EQ(i.pool.max_impact, 100'000);
+    std::ofstream(path) << head << "}]}";
+    EXPECT_ANY_THROW(load_refdata(path)); // 池子的参数一个都不能少
+    std::remove(path.c_str());
 }
 
 TEST(Refdata, ValidateRejectsInconsistentInstruments) {
@@ -442,4 +451,143 @@ TEST(Refdata, ValidateRejectsInconsistentInstruments) {
     bad([](auto& i) { i.lot = -1; });
     bad([](auto& i) { i.taker_fee = -1; });
     bad([](auto& i) { i.half_spread_ticks = 0; });
+    bad([](auto& i) { i.kind = Kind::Spot; }); // 现货没给池子的参数
+}
+
+// ---- 池子 ----
+// 期望的数量由 Python 的独立实现（research/chain/v3math.py）算出，不是从这里抄回去的。
+
+namespace {
+
+Instrument weth() {
+    Instrument i;
+    i.id = 3;
+    i.symbol = "WETHUSDC_500";
+    i.kind = Kind::Spot;
+    i.price_exp = i.qty_exp = 4;
+    i.tick = i.lot = 1;
+    i.min_notional = kUsd;
+    i.taker_fee = 50'000; // 0.05%
+    i.pool = {
+        .base_decimals = 18, .quote_decimals = 6, .gas_units = 300'000, .max_impact = 100'000};
+    return i;
+}
+
+// 价格恒为 3000，区间内流动性 4e17，gas 价 0.1 gwei：一笔 gas = 30 万 × 0.1 gwei × 3000 = 0.09 美元
+struct PoolFixture {
+    Instrument info = weth();
+    Sim sim;
+    std::vector<ExecReport> out;
+    std::uint64_t next_id = 1;
+
+    explicit PoolFixture(Config c = {.initial_cash = 1'000'000 * kUsd}) : sim({&info, 1}, c) {
+        sim.on_bar(3, flat(0), out);
+    }
+    static Bar flat(std::int64_t minute) {
+        return {minute * kMin, 30'000'000, 30'000'000, 30'000'000, 30'000'000, 4e17, 100'000'000};
+    }
+    // 在第 minute 分钟开始时下单，由这一分钟的 K 线成交
+    ExecReport trade(Side side, std::int64_t limit, std::int64_t q, Bar b) {
+        out.clear();
+        sim.submit({next_id++, 3, side, OrderKind::Ioc, limit, q}, b.open_time_ns, out);
+        sim.on_bar(3, b, out);
+        return out.back();
+    }
+};
+
+} // namespace
+
+TEST(Pool, CashMatchesTheContractToTheLastUnit) {
+    PoolFixture f;
+    auto buy = f.trade(Side::Buy, 30'150'000, 10'000, f.flat(1)); // 买 1 WETH
+    EXPECT_EQ(buy.status, OrderStatus::Filled);
+    EXPECT_EQ(buy.fill_qty, 10'000);
+    EXPECT_EQ(f.sim.cash(), usd("1000000") - usd("3001.911805") - usd("0.09"));
+    EXPECT_EQ(buy.fill_price, 30'004'109); // 3001.911805 × 0.9995，往不利的方向取整
+    EXPECT_EQ(buy.fee, usd("3001.911805") - usd("3000.4109") + usd("0.09"));
+    EXPECT_EQ(f.sim.position(3), 10'000);
+
+    Money before = f.sim.cash();
+    auto sell = f.trade(Side::Sell, 29'850'000, 10'000, f.flat(2));
+    EXPECT_EQ(f.sim.cash() - before, usd("2998.089674") - usd("0.09"));
+    EXPECT_EQ(sell.fill_price, 29'995'894); // 2998.089674 ÷ 0.9995
+    EXPECT_EQ(f.sim.position(3), 0);
+    EXPECT_EQ(f.sim.gas_paid(), usd("0.18"));
+    EXPECT_EQ(f.sim.equity(), usd("1000000") + buy.fill_qty * (sell.fill_price - buy.fill_price) -
+                                  f.sim.fees_paid());
+}
+
+TEST(Pool, StressMultipliersMakeItWorse) {
+    PoolFixture slip({.initial_cash = 1'000'000 * kUsd, .slip_mult_bp = 20'000});
+    slip.trade(Side::Buy, 30'150'000, 10'000, slip.flat(1));
+    EXPECT_EQ(slip.sim.cash(), usd("1000000") - usd("3002.322971") - usd("0.09")); // 流动性减半
+
+    PoolFixture one, two({.initial_cash = 1'000'000 * kUsd, .fee_mult_bp = 20'000});
+    one.trade(Side::Buy, 30'150'000, 10'000, one.flat(1));
+    two.trade(Side::Buy, 30'150'000, 10'000, two.flat(1));
+    EXPECT_EQ(two.sim.fees_paid(), 2 * one.sim.fees_paid()); // 池子手续费和 gas 都翻倍
+}
+
+// 成交用的是上一分钟收盘时的流动性。这一分钟收盘的流动性是未来，不能用。
+TEST(Pool, UsesTheStateBeforeTheOrderNotAfter) {
+    PoolFixture f;
+    Bar b = f.flat(1);
+    b.liquidity = 1;
+    f.trade(Side::Buy, 30'150'000, 10'000, b);
+    EXPECT_EQ(f.sim.cash(), usd("1000000") - usd("3001.911805") - usd("0.09"));
+}
+
+TEST(Pool, RefusesOrdersThatMoveThePriceTooFar) {
+    PoolFixture f;
+    // 上限 10 个基点：3.6 WETH 推动 9.87，3.7 WETH 推动 10.14
+    EXPECT_EQ(f.trade(Side::Buy, 30'150'000, 36'000, f.flat(1)).status, OrderStatus::Filled);
+    auto r = f.trade(Side::Buy, 30'150'000, 37'000, f.flat(2));
+    EXPECT_EQ(r.reason, RejectReason::ImpactTooLarge);
+    EXPECT_EQ(f.sim.impact_rejects(), 1u);
+    EXPECT_EQ(f.sim.position(3), 36'000);
+    // 大到区间里的流动性都不够，也是拒绝，不是崩溃
+    EXPECT_EQ(f.trade(Side::Buy, 30'150'000, 3'000'000, f.flat(3)).reason,
+              RejectReason::ImpactTooLarge);
+}
+
+TEST(Pool, RevertCostsGasAndTradesNothing) {
+    PoolFixture f;
+    Bar spike = f.flat(1);
+    spike.high = 30'150'001; // 这一分钟里最高价越过保护价一个最小变动
+    auto r = f.trade(Side::Buy, 30'150'000, 10'000, spike);
+    EXPECT_EQ(r.status, OrderStatus::Canceled);
+    EXPECT_EQ(r.fee, usd("0.09"));
+    EXPECT_EQ(f.sim.position(3), 0);
+    EXPECT_EQ(f.sim.cash(), usd("1000000") - usd("0.09"));
+
+    spike.high = 30'150'000; // 刚好等于保护价，不算越过
+    spike.open_time_ns = 2 * kMin;
+    EXPECT_EQ(f.trade(Side::Buy, 30'150'000, 10'000, spike).status, OrderStatus::Filled);
+
+    // 价格没动，但保护价没给手续费和冲击留出余量：总共要付 3001.91，最多肯付 3001.90
+    EXPECT_EQ(f.trade(Side::Buy, 30'019'000, 10'000, f.flat(3)).status, OrderStatus::Canceled);
+    EXPECT_EQ(f.trade(Side::Buy, 30'019'200, 10'000, f.flat(4)).status, OrderStatus::Filled);
+    EXPECT_EQ(f.trade(Side::Sell, 29'981'000, 10'000, f.flat(5)).status, OrderStatus::Canceled);
+    EXPECT_EQ(f.trade(Side::Sell, 29'980'800, 10'000, f.flat(6)).status, OrderStatus::Filled);
+    EXPECT_EQ(f.sim.reverts(), 3u);
+}
+
+TEST(Pool, NoShortingNoBorrowingNoRestingOrders) {
+    PoolFixture f({.initial_cash = 3'000 * kUsd});
+    EXPECT_EQ(f.trade(Side::Sell, 29'850'000, 1, f.flat(1)).reason, RejectReason::BelowMinNotional);
+    EXPECT_EQ(f.trade(Side::Sell, 29'850'000, 10, f.flat(1)).reason,
+              RejectReason::InsufficientFunds);
+    // 3000 美元按保护价 3015 买不起 1 个
+    EXPECT_EQ(f.trade(Side::Buy, 30'150'000, 10'000, f.flat(2)).reason,
+              RejectReason::InsufficientFunds);
+    EXPECT_EQ(f.trade(Side::Buy, 30'150'000, 9'950, f.flat(3)).status, OrderStatus::Filled);
+    EXPECT_GT(f.sim.cash(), 0);
+    f.out.clear();
+    f.sim.submit({99, 3, Side::Sell, OrderKind::PostOnly, 30'150'000, 100}, 4 * kMin, f.out);
+    EXPECT_EQ(f.out.back().reason, RejectReason::PoolHasNoBook);
+}
+
+TEST(Pool, CannotShareOneCashAccountWithPerps) {
+    Instrument both[] = {btc(), weth()};
+    EXPECT_THROW(Sim(both, {}), std::invalid_argument);
 }

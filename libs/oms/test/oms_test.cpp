@@ -104,6 +104,32 @@ TEST(Sizing, WeightTimesCapitalTimesLeverageOverPrice) {
     EXPECT_EQ(c.order.qty, 200);
 }
 
+// 现货：没有挂单，直接兑换；亏过钱以后目标跟着权益缩小，按保护价成交也付得起。
+TEST(Sizing, SpotNeverRestsAndNeverSpendsMoreThanItHas) {
+    Instrument info = btc();
+    info.kind = Kind::Spot;
+    info.pool = {
+        .base_decimals = 18, .quote_decimals = 6, .gas_units = 1, .max_impact = kMoneyOne / 1000};
+    for (Money equity : {20'000 * kUsd, 10'000 * kUsd, 8'000 * kUsd, 0 * kUsd}) {
+        Oms oms({&info, 1}, config());
+        std::vector<Command> out;
+        oms.on_market(1, 499'999, 500'001, 500'000, 0);
+        oms.on_equity(equity);
+        oms.on_target(1, 1.0, 0, out);
+        if (equity == 0) {
+            EXPECT_TRUE(out.empty());
+            continue;
+        }
+        ASSERT_EQ(out.size(), 1u);
+        EXPECT_EQ(out[0].order.kind, OrderKind::Ioc);
+        Money worst = notional(out[0].order.price, 1, out[0].order.qty, 3);
+        EXPECT_LE(worst, equity);
+        // 赚了钱也只用初始资金那么多，和永续的口径一致；亏了就用剩下的，误差在一个最小单位内
+        Money want = std::min<Money>(equity, 10'050 * kUsd);
+        EXPECT_GT(worst, want - 60 * kUsd);
+    }
+}
+
 TEST(Sizing, QuantityIsTruncatedTowardZeroToTheLot) {
     Fixture f;
     f.oms.on_target(1, 0.50499, 0, f.out); // 5049.9 美元 ÷ 50 = 100.998 个最小单位

@@ -269,3 +269,13 @@ def test_refdata_rejects_unknown_symbols_and_unrepresentable_precision():
     info["symbols"][0]["pricePrecision"] = 0
     with pytest.raises(bn.DataError, match="超过了声明的精度"):
         bn.refdata_from_exchange_info(info, {"BTCUSDT": 1}, "0", "0", "0")
+
+
+def test_saving_one_venue_keeps_the_others(tmp_path):
+    a = {"id": 1, "venue": "binance_um", "symbol": "BTCUSDT"}
+    b = {"id": 3, "venue": "uniswap_v3_arb", "symbol": "WETHUSDC_500"}
+    bn.save_refdata(tmp_path, [b])
+    bn.save_refdata(tmp_path, [a])
+    bn.save_refdata(tmp_path, [{**b, "tick": "0.1"}])
+    doc = json.loads((tmp_path / "refdata.json").read_text())
+    assert doc == {"instruments": [a, {**b, "tick": "0.1"}]}

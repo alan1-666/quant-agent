@@ -40,6 +40,16 @@ FetchContent_Declare(json
     URL https://github.com/nlohmann/json/releases/download/v3.12.0/json.tar.xz)
 FetchContent_MakeAvailable(json)
 
+# 大整数：只用来算 Uniswap 的兑换公式（要 400 多位）。用 Boost 的单独发布版，只有头文件。
+# SOURCE_SUBDIR 指向一个没有 CMakeLists 的目录：只下载，不编它自己的工程。
+FetchContent_Declare(multiprecision
+    URL https://github.com/boostorg/multiprecision/archive/refs/tags/Boost_1_92_0.tar.gz
+    URL_HASH SHA256=d53a907779b1ba88c80c15953c24106bf92b1b4731678441a8655e527c9d3df1
+    SOURCE_SUBDIR include)
+FetchContent_MakeAvailable(multiprecision)
+add_library(bigint INTERFACE)
+target_include_directories(bigint SYSTEM INTERFACE ${multiprecision_SOURCE_DIR}/include)
+
 # wasmtime：运行策略模块的沙箱。用官方发布的预编译 C 接口库，版本和校验值都写死。
 set(_wt_ver v51.0.2)
 if(APPLE AND CMAKE_SYSTEM_PROCESSOR STREQUAL "arm64")

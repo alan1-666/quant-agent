@@ -72,9 +72,16 @@ void Oms::on_target(std::uint32_t id, double weight, std::int64_t now_ns,
     // 目标数量 = weight × 资金 × 杠杆 ÷ 参考价，往 0 的方向取整到 lot
     Money budget = mul_div_round(config_.capital, config_.leverage_bp, 10'000);
     Money target_value = mul_div_round(budget, *w, kMoneyOne);
-    std::int64_t mid = (l->bid + l->ask) / 2;
+    std::int64_t ref = (l->bid + l->ask) / 2;
+    if (l->info.kind == Kind::Spot) {
+        // 现货不能借钱：亏过钱以后，目标不能超过手里的权益。留出保护价的余量，
+        // 这样哪怕真按保护价成交也付得起。
+        Money funds = mul_div_round(equity_, kMoneyOne, kMoneyOne + config_.cross_band);
+        target_value = std::min(target_value, mul_div_round(funds, *w, kMoneyOne));
+        ref = l->ask;
+    }
     std::int64_t unit =
-        mid * pow10(kMoneyExp - l->info.price_exp - l->info.qty_exp); // 一个最小数量单位值多少钱
+        ref * pow10(kMoneyExp - l->info.price_exp - l->info.qty_exp); // 一个最小数量单位值多少钱
     std::int64_t qty = trunc_to_step(target_value / unit, l->info.lot);
     if (state_ == CircuitState::Flatten)
         qty = 0;
@@ -130,8 +137,9 @@ void Oms::pump(Leg& l, std::int64_t now_ns, std::vector<Command>& out) {
     }
 
     bool buy = delta > 0;
-    bool passive = config_.algo == Algo::PassiveThenCross && now_ns < l.deadline_ns &&
-                   state_ != CircuitState::Flatten;
+    // 现货是 AMM 的池子，没有挂单这回事，一律直接兑换
+    bool passive = config_.algo == Algo::PassiveThenCross && l.info.kind == Kind::Perp &&
+                   now_ns < l.deadline_ns && state_ != CircuitState::Flatten;
     OrderRequest order;
     order.cl_id = (static_cast<std::uint64_t>(config_.start_sec) << 32) | ++seq_;
     order.instrument_id = l.info.id;

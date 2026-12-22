@@ -15,6 +15,16 @@ enum class Kind : std::uint8_t {
     Spot, // 现货：仓位不能为负，没有资金费
 };
 
+// 现货目前只有一种：Uniswap v3 的池子。
+// ponytail: 假设品种的基础币是池子的 token0，而且就是付 gas 的币（WETH）。
+// 接别的池子（基础币是 token1，或者不是 ETH）时，这里要加方向和 ETH 的价格来源。
+struct Pool {
+    int base_decimals{};       // 基础币在链上的小数位，WETH 是 18
+    int quote_decimals{};      // 计价币在链上的小数位，USDC 是 6
+    std::int64_t gas_units{};  // 一笔交易按多少 gas 算
+    std::int64_t max_impact{}; // 单笔最多把池内价格推多远，10^-8。超过就拒单
+};
+
 struct Instrument {
     std::uint32_t id{};
     std::string venue; // 场所，也是数据目录的名字：binance_um、hyperliquid、uniswap_v3_arb
@@ -29,7 +39,8 @@ struct Instrument {
     std::int64_t taker_fee{}; // 吃单费率，10^-8
     std::int64_t slippage{};  // 主动单的滑点，10^-8（0.0002 = 2 个基点）。按品种的流动性分档
     std::int64_t half_spread_ticks{
-        1}; // 只有 K 线时估计盘口：买一 = close − 这么多个 tick，卖一 = close + 这么多个
+        1};    // 只有 K 线时估计盘口：买一 = close − 这么多个 tick，卖一 = close + 这么多个
+    Pool pool; // 只有现货用
 };
 
 // 检查一个品种的各项是否自洽，不自洽抛 std::invalid_argument，信息里带 symbol。

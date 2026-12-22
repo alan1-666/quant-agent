@@ -263,6 +263,16 @@ def refdata_from_exchange_info(
     return {"instruments": out}
 
 
+def save_refdata(root: Path, entries: list[dict]) -> None:
+    """把一个场所的品种写进 refdata.json，替换这个场所原来的，别的场所不动。"""
+    path = root / "refdata.json"
+    old = json.loads(path.read_text())["instruments"] if path.exists() else []
+    venues = {e["venue"] for e in entries}
+    merged = sorted([e for e in old if e["venue"] not in venues] + entries, key=lambda e: e["id"])
+    root.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"instruments": merged}, indent=2) + "\n")
+
+
 # ---- 命令行 ----
 
 
@@ -307,8 +317,7 @@ def main(argv: list[str] | None = None) -> None:
         doc = refdata_from_exchange_info(
             json.loads(a.exchange_info.read_text()), ids, a.maker_fee, a.taker_fee, a.slippage
         )
-        a.root.mkdir(parents=True, exist_ok=True)
-        (a.root / "refdata.json").write_text(json.dumps(doc, indent=2) + "\n")
+        save_refdata(a.root, doc["instruments"])
         print(f"写了 {len(doc['instruments'])} 个品种")
 
 

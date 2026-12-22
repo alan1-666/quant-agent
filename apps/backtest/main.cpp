@@ -111,6 +111,11 @@ int main(int argc, char** argv) {
                          result.ended_active ? "" : "不");
             return 3;
         }
+        if (result.impact_rejects > 0) {
+            std::fprintf(stderr, "警告：有 %llu 次单子太大、会把池内价格推过上限，被拒绝了\n",
+                         static_cast<unsigned long long>(result.impact_rejects));
+            return 3;
+        }
     } catch (const std::exception& e) {
         std::fprintf(stderr, "回测失败：%s\n", e.what());
         return 1;

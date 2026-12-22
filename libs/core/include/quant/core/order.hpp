@@ -35,8 +35,11 @@ enum class RejectReason : std::uint8_t {
     BadPrice, // 不是 tick 的整数倍，或者不是正数
     BadQty,   // 不是 lot 的整数倍，或者不是正数
     BelowMinNotional,
-    WouldCross,   // 只挂单的订单会立刻成交
-    UnknownOrder, // 撤一个不存在的订单
+    WouldCross,        // 只挂单的订单会立刻成交
+    UnknownOrder,      // 撤一个不存在的订单
+    InsufficientFunds, // 现货：买入超过手里的现金，或者卖出超过持仓
+    ImpactTooLarge,    // 池子：这一笔会把价格推得太远
+    PoolHasNoBook,     // 池子没有挂单，只能直接兑换
 };
 
 struct ExecReport {

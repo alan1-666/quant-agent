@@ -1,6 +1,7 @@
 """Uniswap v3 池子事件 → 1 分钟 K 线（回测用的列文件）。
 
     python -m research.chain.bars gas       # 给每个有事件的分钟取一次 gas 价，断点续拉
+    python -m research.chain.bars refdata   # 把这个池子写进 data/refdata.json
     python -m research.chain.bars convert   # 离线，事件 + gas 价 → data/col/uniswap_v3_arb/WETHUSDC_500/bars
 
 和交易所的 K 线有一处不同：池内价格是合约里的状态，没人交易就不变。所以每分钟的开盘价就是上一分钟的
@@ -8,6 +9,7 @@
 """
 
 import argparse
+import json
 from collections.abc import Callable
 from pathlib import Path
 
@@ -16,7 +18,7 @@ import numpy as np
 import polars as pl
 
 from research.chain import univ3
-from research.data.binance import DataError, check_minutes
+from research.data.binance import DataError, check_minutes, save_refdata
 from research.data.colfile import write_dataset
 
 HEADER_URL = "https://arbitrum-one.public.blastapi.io"  # 能一批取很多旧块的区块头
@@ -150,9 +152,19 @@ def build_bars(lake: Path, gas: Path) -> dict[str, np.ndarray]:
     }
 
 
+def refdata_entry(instrument_id: int) -> dict:
+    """成交模型要的参数。gas 实测一笔约 21 万，按 30 万算；单笔冲击上限 10 个基点。"""
+    return {
+        "id": instrument_id, "venue": "uniswap_v3_arb", "kind": "spot", "symbol": univ3.NAME,
+        "price_exp": PRICE_EXP, "qty_exp": 4, "tick": "0.0001", "lot": "0.0001", "min_notional": "1",
+        "maker_fee": "0", "taker_fee": f"{univ3.FEE / 1e6:.6f}", "slippage": "0",
+        "pool": {"base_decimals": 18, "quote_decimals": 6, "gas_units": 300_000, "max_impact": "0.001"},
+    }  # fmt: skip
+
+
 def main(argv: list[str] | None = None) -> None:
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    p.add_argument("command", choices=["gas", "convert"])
+    p.add_argument("command", choices=["gas", "convert", "refdata"])
     p.add_argument("--root", type=Path, default=Path("data"))
     args = p.parse_args(argv)
     lake = args.root / "lake" / "uniswap_v3_arb" / univ3.NAME
@@ -160,6 +172,10 @@ def main(argv: list[str] | None = None) -> None:
     if args.command == "gas":
         with httpx.Client(timeout=60) as client:
             print(f"新取 {fetch_gas(lake, gas, http_headers(client))} 段")
+        return
+    if args.command == "refdata":
+        ids = json.loads(Path("config/instruments.json").read_text())
+        save_refdata(args.root, [refdata_entry(ids["uniswap_v3_arb"][univ3.NAME])])
         return
     bars = build_bars(lake, gas)
     write_dataset(args.root / "col" / "uniswap_v3_arb" / univ3.NAME / "bars", bars)

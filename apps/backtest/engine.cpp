@@ -27,7 +27,8 @@ struct Feed {
     Dataset bars;
     std::optional<Dataset> funding; // 只有永续有
     std::span<const std::int64_t> t, o, h, l, c, ft, fr;
-    std::span<const double> v;
+    std::span<const double> v, liquidity; // 流动性和 gas 价只有池子有
+    std::span<const std::int64_t> gas;
     std::size_t begin = 0, end = 0; // 这次回测用到的行
     std::size_t next_funding = 0;
     std::int64_t last_rate = 0;
@@ -39,6 +40,9 @@ struct Feed {
             funding.emplace(dir / "funding");
             ft = funding->i64("funding_time_ns");
             fr = funding->i64("rate");
+        } else {
+            liquidity = bars.f64("liquidity");
+            gas = bars.i64("gas_price_wei");
         }
     }
 };
@@ -68,6 +72,9 @@ Result run(const Params& p) {
         feeds.emplace_back(*it, p.data / it->venue / it->symbol);
         instruments.push_back(*it);
     }
+    bool pool = !instruments.empty() && instruments.front().kind == Kind::Spot;
+    if (pool && p.leverage_bp > 10'000)
+        throw std::invalid_argument("现货没有杠杆，--leverage 不能大于 1");
     for (auto& f : feeds) {
         f.begin = static_cast<std::size_t>(std::lower_bound(f.t.begin(), f.t.end(), p.from_ns) -
                                            f.t.begin());
@@ -153,7 +160,15 @@ Result run(const Params& p) {
         // 1. 这根 K 线撮合上一分钟留下的订单
         for (auto& f : feeds) {
             std::size_t i = f.begin + k;
-            sim.on_bar(f.info.id, {f.t[i], f.o[i], f.h[i], f.l[i], f.c[i]}, reports);
+            sim::Bar bar{f.t[i], f.o[i], f.h[i], f.l[i], f.c[i]};
+            if (pool) {
+                // 成交模型用上一分钟收盘的状态成交，靠的就是这个性质
+                if (k > 0 && f.o[i] != f.c[i - 1])
+                    throw std::runtime_error(f.info.symbol + "：池子的开盘价不等于上一分钟收盘价");
+                bar.liquidity = f.liquidity[i];
+                bar.gas_price_wei = f.gas[i];
+            }
+            sim.on_bar(f.info.id, bar, reports);
         }
         settle(now);
 
@@ -188,8 +203,12 @@ Result run(const Params& p) {
                          to_double(f.last_rate, kMoneyExp),
                          oms.position_weight(f.info.id)};
         }
-        for (const auto& target : strategy.on_bar(now, inputs))
+        for (const auto& target : strategy.on_bar(now, inputs)) {
+            if (pool && target.weight < 0)
+                throw wasm::StrategyError("品种 " + std::to_string(target.instrument_id) +
+                                          " 是现货，目标仓位不能是负数");
             oms.on_target(target.instrument_id, target.weight, now, cmds);
+        }
         oms.on_timer(now, cmds);
         settle(now);
 
@@ -205,6 +224,10 @@ Result run(const Params& p) {
     r.orders = oms.counters().orders;
     r.risk_rejects = oms.counters().risk_rejects;
     r.venue_rejects = oms.counters().venue_rejects;
+    r.pool = pool;
+    r.gas = sim.gas_paid();
+    r.reverts = sim.reverts();
+    r.impact_rejects = sim.impact_rejects();
     for (std::size_t v = 0; v < oms.counters().risk_rejects_by_verdict.size(); ++v)
         if (auto count = oms.counters().risk_rejects_by_verdict[v])
             r.reject_reasons.emplace_back(risk::to_string(static_cast<risk::Verdict>(v)), count);
@@ -297,6 +320,9 @@ void write(const Result& r, const Params& p, const std::filesystem::path& out) {
         {"years", periods(m.years)},
         {"months", periods(m.months)},
     };
+    if (r.pool)
+        doc["pool"] = {
+            {"gas", money(r.gas)}, {"reverts", r.reverts}, {"impact_rejects", r.impact_rejects}};
     std::ofstream file(out / "result.json", std::ios::trunc);
     file << doc.dump(2) << '\n';
     if (!file)
