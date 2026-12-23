@@ -13,10 +13,11 @@
 //     symbols         白名单。账户里出现别的品种的持仓就触发
 //     max_exposure    全部持仓的市值上限，美元。必填：它取决于你放了多少钱，没有合理的默认值
 //     day_loss        当日亏损的比例，默认 "0.05"
-//     price_band      平仓时最多比现价差多少，默认 "0.005"。没平完就翻倍
+//     price_band      平仓时最多比现价差多少，默认 "0.005"。对手单不够、没平完就翻倍
 //     price_band_max  放宽到这里为止，默认 "0.05"
 //     options、gateway  场所的选项和凭证，写法和 trader 一样（apps/common/venue_config.hpp），
-//                       不用写 leverage
+//                       不用写 leverage。几个 Hyperliquid 账户共用一份限频，
+//                       weight_per_minute 要写成一样的
 
 #include <chrono>
 #include <cstdint>
@@ -48,18 +49,23 @@ struct Config {
     std::string state_dir;
     std::uint16_t port = 8089, trader_port = 8088;
     std::chrono::milliseconds interval{5'000};
-    // 下面两个不在配置里，测试改短
+    // 下面三个不在配置里，测试改短
     std::chrono::milliseconds retry{1'000};     // 平仓之后隔多久去看结果
     std::chrono::milliseconds patience{15'000}; // 一次查询这么久没有回答就算失败
+    std::chrono::milliseconds recheck{60'000};  // 核对没通过，隔多久再来；通过了就隔它的 60 倍
     std::vector<AccountConfig> accounts;
 };
 
-// 不对就抛，信息里不含凭证。凭证文件在这里读、在这里验格式，不联网。
+// 不对就抛，信息里不含凭证。凭证文件在这里读，不联网。
 Config load_config(const std::string& path);
 
 // 凭证从 config 里移走，不留第二份。
 std::vector<std::unique_ptr<Venue>> make_venues(asio::io_context& io, asio::ssl::context& tls,
                                                 Config& config);
+
+// --check 用：把 make_venues 走一遍再扔掉，它会拒绝的（凭证的格式、节点地址、限频、坏了的流水）
+// 现在就抛。不联网。流水文件拿拷贝来试：正式的守护可能正开着它，文件有锁。
+void try_venues(Config config);
 
 // 一个账户要跨重启记住的东西。
 struct Mark {

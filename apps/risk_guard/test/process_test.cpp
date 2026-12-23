@@ -183,10 +183,36 @@ TEST_F(GuardProcess, BadConfigIsRefusedWithoutLeaking) {
     refused("price_band_max", account(0, "price_band_max", "1"));
     refused("leverage", [](json& c) { c["accounts"][0]["gateway"]["leverage"] = 3; });
     refused("WETHUSDC_3000", account(2, "symbols", {"WETHUSDC_3000"}));
-    refused("私钥", [&](json& c) {
-        c["accounts"][2]["gateway"]["credentials_file"] =
-            file("bad.json", R"({"private_key":"topsecret"})");
-    });
+}
+
+// 几个 Hyperliquid 账户共用一份限频。额度不够，锁住的那个会拖慢正常的那个
+TEST_F(GuardProcess, HyperliquidAccountsShareOneBudget) {
+    const auto load = [&](int accounts, std::initializer_list<int> weights, int seconds) {
+        json c = example();
+        const json one = c["accounts"][1];
+        c["accounts"] = json::array();
+        c["interval_seconds"] = seconds;
+        for (int i = 0; i < accounts; ++i) {
+            json a = one;
+            a["account_id"] = 201 + i;
+            a["options"].erase("weight_per_minute");
+            if (static_cast<std::size_t>(i) < weights.size())
+                a["options"]["weight_per_minute"] = weights.begin()[i];
+            c["accounts"].push_back(a);
+        }
+        try {
+            (void)load_config(file("guard.json", c.dump()));
+            return std::string();
+        } catch (const std::exception& e) {
+            return std::string(e.what());
+        }
+    };
+    EXPECT_NE(load(2, {500}, 5).find("要写成一样的"), std::string::npos); // 第二个没写，是 400
+    EXPECT_NE(load(2, {500, 100}, 5).find("要写成一样的"), std::string::npos);
+    EXPECT_NE(load(2, {}, 5).find("至少要 496"), std::string::npos);
+    EXPECT_EQ(load(2, {496, 496}, 5), "");
+    EXPECT_EQ(load(1, {}, 1), "");
+    EXPECT_NE(load(1, {319}, 1).find("至少要 320"), std::string::npos); // 查得勤，平时就要这么多
 }
 
 TEST_F(GuardProcess, ExitCodes) {
@@ -196,6 +222,37 @@ TEST_F(GuardProcess, ExitCodes) {
     EXPECT_EQ(wait(start({})), 2);
     EXPECT_EQ(wait(start({"--config", dir / "nothing"})), 2);
     EXPECT_EQ(exit_code(example(), {"--chekc"}), 2);
+    // --check 说没问题的，启动就不能因为配置再被拒绝：systemd 看到 2 就不拉起来了。
+    // 这几样要到建客户端时才验得出来
+    const auto refused = [&](const std::string& mention, const std::function<void(json&)>& change) {
+        json c = example();
+        change(c);
+        const Log log(dir);
+        EXPECT_EQ(exit_code(c, {"--check"}), 2) << mention;
+        EXPECT_TRUE(log.has(mention)) << log.text();
+        EXPECT_FALSE(log.has("topsecret")) << log.text();
+    };
+    refused("账户 101：币安的凭证必须是", [&](json& c) {
+        c["accounts"][0]["gateway"]["credentials_file"] =
+            file("bad.json", R"({"api_key":"abc-1","secret":"topsecret"})");
+    });
+    refused("账户 201：每分钟的权重", [](json& c) {
+        c["interval_seconds"] = 60;
+        c["accounts"][1]["options"]["weight_per_minute"] = 249; // 够用，但是限频器要 250
+    });
+    refused("账户 301：节点地址的格式不对", [&](json& c) {
+        c["accounts"][2]["options"]["nodes_file"] = file("bad.json", R"({"nodes":["topsecret"]})");
+    });
+    refused("账户 301：", [&](json& c) {
+        c["accounts"][2]["gateway"]["credentials_file"] =
+            file("bad.json", R"({"private_key":"topsecret"})");
+    });
+    std::filesystem::create_directories(dir / "old");
+    refused("账户 301：流水文件第 0 字节处的记录坏了", [&](json& c) {
+        file("old/uniswap_v3-42161-" + evm::to_hex(me.bytes) + ".jsonl", "topsecret\n");
+        c["accounts"][2]["options"]["journal_dir"] = dir / "old";
+    });
+    EXPECT_FALSE(std::filesystem::exists(dir / "state"));
     // 存盘坏了：不能当成没有锁
     std::filesystem::create_directories(dir / "state");
     file("state/state.json", R"({"version":1,"accou)");
@@ -213,13 +270,12 @@ TEST_F(GuardProcess, WholeLifeAgainstAFakeChain) {
     const std::string path = file("guard.json", config.dump());
     const auto weth = [&] { return chain.wallet(me).weth; };
 
-    // systemd 的通知口。路径有长度限制，放不进测试目录
-    const std::string sock = "/tmp/quant_guard_" + std::to_string(::getpid());
-    ::unlink(sock.c_str());
+    const std::string sock = dir / "notify"; // systemd 的通知口
     const int fd = ::socket(AF_UNIX, SOCK_DGRAM, 0);
     sockaddr_un at{};
     at.sun_family = AF_UNIX;
-    sock.copy(at.sun_path, sizeof at.sun_path - 1);
+    ASSERT_LT(sock.size(), sizeof at.sun_path); // 它有长度限制
+    sock.copy(at.sun_path, sock.size());
     ASSERT_EQ(::bind(fd, reinterpret_cast<const sockaddr*>(&at), sizeof at), 0);
     ::setenv("NOTIFY_SOCKET", sock.c_str(), 1);
     std::vector<std::string> notes;
@@ -255,6 +311,7 @@ TEST_F(GuardProcess, WholeLifeAgainstAFakeChain) {
                   return other;
               }()),
               2);
+    EXPECT_EQ(wait(start({"--config", path, "--check"})), 0); // 开着的时候也能检查
     ASSERT_TRUE(run_until(io, [&] { return weth() < uni::test::Int(100'000'000'000'000); }));
     const auto state = [&] {
         return json::parse(http(io, tls, port, {.target = "/state"}).body)["accounts"][0];
@@ -280,7 +337,6 @@ TEST_F(GuardProcess, WholeLifeAgainstAFakeChain) {
     EXPECT_EQ(wait(pid), 0);
     EXPECT_FALSE(load_marks(dir / "state/state.json").at(301).tripped);
     ::close(fd);
-    ::unlink(sock.c_str());
 }
 
 } // namespace

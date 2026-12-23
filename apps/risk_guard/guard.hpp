@@ -2,7 +2,8 @@
 
 // 独立的风控守护：定时直接问交易所，越线就绕过 trader 撤单平仓，锁住，等人来解。
 //
-// 只有一个线程，每个账户一个协程，互不等待。不读 trader 的任何文件，也不链接它的代码。
+// 只有一个线程，每个账户一个协程，互不等待。定时核对另有协程，卡住了不耽误查账户。
+// 不读 trader 的任何文件，也不链接它的代码。
 //
 //   查 ──越线两次──▶ 锁住（先存盘）──▶ 通知 trader 停机 ──▶ 撤单 ─▶ 看 ─▶ 平 ─▶ 看 … 直到空仓
 //                                                             ▲                       │
@@ -12,7 +13,8 @@
 //
 // 命令（POST /cmd）：{"cmd":"trip"|"reset","scope":"account:<号>"|"all"}
 //   trip   当作越线了，马上动手
-//   reset  解锁，参照点作废，从现在的权益重新算。出入金之后也用它
+//   reset  解锁，参照点作废，从现在的权益重新算。出入金之后也用它。
+//          正在平仓的话马上停手：回答 200 之后不会再发新的平仓单
 
 #include <cstdint>
 #include <map>
@@ -48,7 +50,6 @@ private:
     friend class Account;
 
     bool save(); // 写不进去返回 false，之后每秒再试
-    void notify_trader(std::uint32_t account);
     asio::awaitable<void> every_second();
     std::pair<unsigned, std::string> command(const std::string& body);
     std::string metrics() const;
@@ -65,5 +66,9 @@ private:
     std::vector<std::unique_ptr<class Account>> accounts_;
     std::optional<app::LocalHttp> http_;
 };
+
+// 跑到 io 停下来。冒出来的异常都是没料到的：记日志，以退出码 3 退出，由 systemd
+// 拉起来，锁还在盘上。
+void run_or_exit(asio::io_context& io);
 
 } // namespace quant::guard

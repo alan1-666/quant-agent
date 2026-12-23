@@ -1,6 +1,8 @@
 #include "config.hpp"
 
+#include <algorithm>
 #include <cstddef>
+#include <cstdlib>
 #include <filesystem>
 #include <optional>
 #include <stdexcept>
@@ -8,11 +10,11 @@
 #include <utility>
 
 #include <nlohmann/json.hpp>
+#include <unistd.h>
 
 #include "json_object.hpp"
 #include "process.hpp"
 #include "quant/core/refdata.hpp"
-#include "quant/evm/sign.hpp"
 #include "venue_config.hpp"
 
 namespace quant::guard {
@@ -20,6 +22,7 @@ namespace quant::guard {
 using app::bad_config;
 using app::JsonObject;
 using nlohmann::json;
+using namespace std::chrono_literals;
 
 namespace {
 
@@ -81,12 +84,6 @@ AccountConfig parse_account(const json& j, const std::string& where, const std::
         if (!options.contains("journal_dir"))
             options["journal_dir"] = state_dir + "/journal";
         a.gateway = app::uniswap_config(options, std::move(market), {account});
-        try { // 别家的私钥在解析时就验过，这家要到打开客户端才验，--check 走不到那里
-            (void)evm::PrivateKey::from_hex(
-                std::get<venues::uniswap_v3::Config>(a.gateway).accounts.at(0).private_key);
-        } catch (const std::exception& e) {
-            bad_config(where + " 的私钥", e.what());
-        }
         return a;
     }
     // 守护进程不开仓，用不着杠杆；解析函数要它必填，所以替人填上
@@ -102,6 +99,32 @@ AccountConfig parse_account(const json& j, const std::string& where, const std::
         a.gateway = app::hyperliquid_config(options, std::move(market), {account});
     }
     return a;
+}
+
+// 几个 Hyperliquid 账户共用一份限频（官方按出口 IP 算）。额度要够它们全都锁住、又一起在核对时用，
+// 否则查账户的请求要排队，锁住的那个会把正常的那个拖慢，越线了发现不了。
+void check_hyperliquid_weight(const Config& c) {
+    std::int64_t weight = 0, steady = 0, burst = 0;
+    for (const AccountConfig& a : c.accounts) {
+        const auto* h = std::get_if<venues::hyperliquid::Config>(&a.gateway);
+        if (!h)
+            continue;
+        if (weight != 0 && weight != h->weight_per_minute)
+            bad_config("weight_per_minute", "几个 Hyperliquid 账户共用一份，要写成一样的");
+        weight = h->weight_per_minute;
+        // 每分钟：每一轮查一次账户，权重 2；锁着时再加上列挂单，每次 20
+        const std::int64_t ms = c.interval.count();
+        steady += (2 * 60'000 + ms - 1) / ms + 20 * (60s / kHyperliquidListEvery);
+        // 最挤的一刻：查一次账户、列一次挂单，再加上核对。核对要品种表 20，
+        // 查 API 钱包和子账户的身份各 60，账户模式 20，账户 2
+        burst += 22 + (h->accounts.at(0).sub_account ? 162 : 102);
+    }
+    // 限频器把额度的一半存着应付突发，另一半在一分钟里慢慢补回来
+    const std::int64_t need = 2 * std::max(steady, burst);
+    if (weight != 0 && weight < need)
+        bad_config("weight_per_minute", "这么多 Hyperliquid 账户、这么短的间隔，至少要 " +
+                                            std::to_string(need) +
+                                            "。写大它，或者把 interval_seconds 调大");
 }
 
 } // namespace
@@ -133,6 +156,7 @@ Config load_config(const std::string& path) {
         if (!ids.insert(c.accounts.back().id).second)
             bad_config(where + ".account_id", "重复了");
     }
+    check_hyperliquid_weight(c);
     return c;
 }
 
@@ -141,21 +165,53 @@ std::vector<std::unique_ptr<Venue>> make_venues(asio::io_context& io, asio::ssl:
     std::vector<std::unique_ptr<Venue>> out;
     std::shared_ptr<venues::hyperliquid::Throttle> throttle;
     for (AccountConfig& a : config.accounts) {
-        if (auto* b = std::get_if<venues::binance::Config>(&a.gateway)) {
-            // ponytail: 每个币安账户各有一份限频，靠应答里的已用数对齐。账户多了再合成一个客户端
-            out.push_back(make_binance(io, tls, std::move(*b), a.symbols));
-        } else if (auto* h = std::get_if<venues::hyperliquid::Config>(&a.gateway)) {
-            if (!throttle)
-                throttle =
-                    std::make_shared<venues::hyperliquid::Throttle>(io, h->weight_per_minute);
-            out.push_back(make_hyperliquid(io, tls, std::move(*h), a.symbols, throttle));
-        } else {
-            auto& u = std::get<venues::uniswap_v3::Config>(a.gateway);
-            std::filesystem::create_directories(u.journal_dir);
-            out.push_back(make_uniswap(io, tls, std::move(u)));
+        try {
+            if (auto* b = std::get_if<venues::binance::Config>(&a.gateway)) {
+                // ponytail: 每个币安账户各有一份限频，靠应答里的已用数对齐。多了再合成一个客户端
+                out.push_back(make_binance(io, tls, std::move(*b), a.symbols));
+            } else if (auto* h = std::get_if<venues::hyperliquid::Config>(&a.gateway)) {
+                if (!throttle)
+                    throttle =
+                        std::make_shared<venues::hyperliquid::Throttle>(io, h->weight_per_minute);
+                out.push_back(make_hyperliquid(io, tls, std::move(*h), a.symbols, throttle));
+            } else {
+                auto& u = std::get<venues::uniswap_v3::Config>(a.gateway);
+                std::filesystem::create_directories(u.journal_dir);
+                out.push_back(make_uniswap(io, tls, std::move(u)));
+            }
+        } catch (const std::exception& e) { // 场所的报错里没有账户号
+            throw std::runtime_error("账户 " + std::to_string(a.id) + "：" + e.what());
         }
     }
     return out;
+}
+
+void try_venues(Config config) {
+    namespace fs = std::filesystem;
+    struct Temp {
+        std::string path = (fs::temp_directory_path() / "risk_guard_XXXXXX").string();
+        Temp() {
+            if (!::mkdtemp(path.data()))
+                throw std::runtime_error("建不了临时目录 " + path);
+        }
+        ~Temp() {
+            std::error_code ignored;
+            fs::remove_all(path, ignored);
+        }
+    } temp;
+    for (AccountConfig& a : config.accounts)
+        if (auto* u = std::get_if<venues::uniswap_v3::Config>(&a.gateway)) {
+            const fs::path from = fs::absolute(u->journal_dir),
+                           to = temp.path / from.relative_path();
+            fs::create_directories(to);
+            if (fs::exists(from))
+                fs::copy(from, to,
+                         fs::copy_options::recursive | fs::copy_options::overwrite_existing);
+            u->journal_dir = to.string();
+        }
+    asio::io_context io; // 从头到尾不跑它，所以什么都发不出去
+    auto tls = net::make_tls_context();
+    (void)make_venues(io, tls, config);
 }
 
 // ---- 存盘 ----

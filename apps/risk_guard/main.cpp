@@ -1,11 +1,13 @@
 // risk_guard --config config/guard.json
-// risk_guard --config config/guard.json --check      只检查配置、凭证、存盘文件，不联网
+// risk_guard --config config/guard.json --check      只检查配置、凭证、存盘文件、流水文件，不联网，
+//                                                    不留下任何文件。正式的守护开着时也能跑
 // risk_guard --config config/guard.json --dry-run    真的查交易所，越线只写日志，不动手也不存盘
 //
 // 收到 SIGTERM 或 SIGINT 直接退出，不平仓。锁着的时候退出，再启动接着平。
 // 退出码：0 正常，2 配置或启动条件不对（重启没有用），3 运行中出了没料到的错（要求重启）。
 
 #include <csignal>
+#include <cstddef>
 #include <cstdio>
 #include <exception>
 #include <string>
@@ -44,12 +46,13 @@ int main(int argc, char** argv) {
 
     std::signal(SIGPIPE, SIG_IGN); // 对方断开时写返回错误，不要整个进程死掉
     boost::asio::io_context io{1};
-    bool started = false;
     try {
         guard::Config config = guard::load_config(path);
         guard::Marks marks = guard::load_marks(config.state_dir + "/state.json");
         if (check) {
-            std::printf("配置没有问题，%zu 个账户\n", config.accounts.size());
+            const std::size_t accounts = config.accounts.size();
+            guard::try_venues(std::move(config));
+            std::printf("配置没有问题，%zu 个账户\n", accounts);
             for (const auto& [id, m] : marks)
                 if (m.tripped)
                     std::printf("账户 %u 锁着：%s\n", id, m.reason.c_str());
@@ -64,12 +67,9 @@ int main(int argc, char** argv) {
             io.stop();
         });
         g.start();
-        started = true;
-        io.run();
+        guard::run_or_exit(io);
         return 0;
     } catch (const std::exception& e) {
-        if (started)
-            app::fatal("main", e.what());
         std::fprintf(stderr, "启动失败：%s\n", e.what());
         return 2;
     }

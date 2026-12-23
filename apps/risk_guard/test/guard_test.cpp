@@ -1,6 +1,7 @@
 // 守护逻辑：用一个照剧本回答的假账户，不经过网络。三家交易所的适配在 venues_test.cpp。
 
 #include <algorithm>
+#include <cstdlib>
 #include <deque>
 #include <fstream>
 #include <functional>
@@ -19,6 +20,8 @@ namespace {
 constexpr std::int64_t kDay = 86'400'000'000'000;
 constexpr std::int64_t kNoon = 20'000 * kDay + kDay / 2; // 第 20000 天的中午
 
+constexpr std::int64_t kFail = INT64_MIN; // 放在 equity 里：这一次查询失败
+
 // 剧本。测试直接改里面的数，下一次查询就看到。
 struct Script {
     std::int64_t time_ns = kNoon;
@@ -26,11 +29,13 @@ struct Script {
     std::vector<Position> positions;
     int orders = 0;
     bool offline = false, mute = false, cancel_fails = false;
+    bool thin = false; // 平仓时对手单不够
+    bool check_hangs = false;
     std::string check_error;
     std::function<void(std::int64_t band)> on_flatten; // 不给就是一次全平掉
     std::function<void()> on_cancel;
 
-    int looks = 0, cancels = 0;
+    int looks = 0, cancels = 0, checks = 0, halts = 0;
     std::vector<std::int64_t> bands; // 每次平仓用的价格带
 };
 
@@ -44,14 +49,15 @@ public:
             co_await sleep_for(1ms);
         if (s_.offline)
             throw std::runtime_error("连不上");
-        View v{.time_ns = s_.time_ns,
-               .equity = s_.equity.front() * kMoneyOne,
-               .positions = s_.positions};
+        const std::int64_t equity = s_.equity.front();
         if (s_.equity.size() > 1)
             s_.equity.pop_front();
-        co_return v;
+        if (equity == kFail)
+            throw std::runtime_error("这次没查到");
+        co_return View{
+            .time_ns = s_.time_ns, .equity = equity * kMoneyOne, .positions = s_.positions};
     }
-    asio::awaitable<void> cancel_all() override {
+    asio::awaitable<void> cancel_all(bool) override {
         ++s_.cancels;
         co_await asio::post(io_, asio::use_awaitable);
         if (s_.on_cancel)
@@ -60,17 +66,21 @@ public:
             throw std::runtime_error("撤不掉");
         s_.orders = 0;
     }
-    asio::awaitable<std::string> flatten(std::int64_t band) override {
+    asio::awaitable<Flattened> flatten(std::int64_t band) override {
         s_.bands.push_back(band);
         co_await asio::post(io_, asio::use_awaitable);
         if (s_.on_flatten)
             s_.on_flatten(band);
         else
             s_.positions.clear();
-        co_return "";
+        co_return Flattened{.thin = s_.thin};
     }
+    void halt() override { ++s_.halts; }
     asio::awaitable<void> check() override {
+        ++s_.checks;
         co_await asio::post(io_, asio::use_awaitable);
+        while (s_.check_hangs)
+            co_await sleep_for(1ms);
         if (!s_.check_error.empty())
             throw std::runtime_error(s_.check_error);
     }
@@ -83,6 +93,20 @@ private:
 Position btc(std::int64_t notional) {
     return {.symbol = "BTC", .qty = "1", .notional = notional * kMoneyOne};
 }
+
+// 假的 trader：记下收到的命令，照 status 回答。它有自己的事件循环，要有人轮着转它。
+struct Trader {
+    asio::io_context io;
+    std::vector<json> got;
+    std::function<unsigned()> status = [] { return 200U; };
+    app::LocalHttp http{
+        io, 0, {.metrics = {}, .state = {}, .command = [this](const std::string& body) {
+                    got.push_back(json::parse(body));
+                    return std::pair{status(), std::string("{}")};
+                }}};
+    Trader() { http.start(); }
+    ~Trader() { io.stop(); }
+};
 
 struct World {
     asio::io_context io;
@@ -163,8 +187,25 @@ TEST_F(GuardTest, QuietWithinLimits) {
     EXPECT_EQ(w.metric("tripped"), "0");
     EXPECT_EQ(w.metric("open_positions"), "1");
     EXPECT_EQ(w.metric("flatten_failures_total"), "0");
-    EXPECT_EQ(w.metric("check_ok"), "1");
+    EXPECT_TRUE(poll_until(w.io, [&] { return w.metric("check_ok") == "1"; }));
     EXPECT_NE(test::metric(w.get("/metrics"), "quant_guard_start_time_seconds"), "");
+}
+
+// 一次都没查成功过，不能说自己是好的
+TEST_F(GuardTest, NotOkBeforeTheFirstAnswer) {
+    a.mute = true;
+    World w(config(), {&a});
+    ASSERT_TRUE(w.until([&] { return a.looks == 1; }));
+    EXPECT_EQ(w.metric("account_ok"), "0");
+    EXPECT_EQ(w.metric("last_ok_age_seconds"), "+Inf");
+    EXPECT_EQ(w.metric("query_failures_total"), "0");
+    EXPECT_TRUE(w.state()["last_ok_age_seconds"].is_null());
+    EXPECT_FALSE(w.state()["ok"].get<bool>());
+    EXPECT_EQ(w.state()["error"], "还没有查成功过");
+    a.mute = false;
+    EXPECT_TRUE(poll_until(w.io, [&] { return w.metric("account_ok") == "1"; }));
+    EXPECT_EQ(w.metric("last_ok_age_seconds"), "0");
+    EXPECT_EQ(w.state()["error"], "");
 }
 
 TEST_F(GuardTest, LossTripsLocksThenFlattens) {
@@ -191,35 +232,64 @@ TEST_F(GuardTest, LossTripsLocksThenFlattens) {
 }
 
 TEST_F(GuardTest, TellsTraderToHalt) {
-    asio::io_context io; // 假的 trader 和守护跑在两个事件循环里，轮流转
-    std::vector<json> got;
-    app::LocalHttp trader(io, 0,
-                          {.metrics = [] { return ""; },
-                           .state = [] { return ""; },
-                           .command =
-                               [&](const std::string& body) {
-                                   got.push_back(json::parse(body));
-                                   return std::pair<unsigned, std::string>{200, "{}"};
-                               }});
-    trader.start();
+    Trader trader;
     a.positions = {btc(6'000)};
+    const auto with_trader = [&] {
+        Config c = config();
+        c.trader_port = trader.http.port();
+        return c;
+    };
+    {
+        World w(with_trader(), {&a});
+        const auto until = [&](auto pred) {
+            return w.until([&] {
+                trader.io.poll();
+                return pred();
+            });
+        };
+        const auto told = [&](std::size_t n) {
+            return until([&] { return trader.got.size() == n; });
+        };
+        ASSERT_TRUE(told(1));
+        EXPECT_EQ(trader.got[0], (json{{"cmd", "halt"}, {"scope", "account:101"}}));
+        // 它答应了，账户也清干净了，就不用再说
+        ASSERT_TRUE(until([&, n = a.looks] { return a.looks > n + 50; }));
+        EXPECT_EQ(trader.got.size(), 1u);
+        // 清干净之后又冒出持仓，说明 trader 没停住，再说一次
+        a.positions = {btc(10)};
+        ASSERT_TRUE(told(2));
+    }
+    // 重启之后还锁着，也要说一次：这期间 trader 可能也重启过
+    World w(with_trader(), {&a});
+    ASSERT_TRUE(w.until([&] {
+        trader.io.poll();
+        return trader.got.size() == 3;
+    }));
+}
+
+// 第一次没说成要接着说：trader 还活着、还在补仓的话，两边就一直对着下单
+TEST_F(GuardTest, KeepsTellingTheTraderUntilItAnswers) {
+    Trader trader;
+    trader.status = [&] { return trader.got.size() <= 2 ? 503U : 200U; };
+    a.positions = {btc(6'000)}; // 一次就平掉
     Config c = config();
-    c.trader_port = trader.port();
+    c.trader_port = trader.http.port();
     World w(std::move(c), {&a});
-    const auto told = [&](std::size_t n) {
+    const auto until = [&](auto pred) {
         return w.until([&] {
-            io.poll();
-            return got.size() == n;
+            trader.io.poll();
+            return pred();
         });
     };
-    ASSERT_TRUE(told(1));
-    EXPECT_EQ(got[0], (json{{"cmd", "halt"}, {"scope", "account:101"}}));
-    // 清干净之后又冒出持仓，说明 trader 没停住，再说一次
-    ASSERT_TRUE(w.until([&] { return a.positions.empty(); }));
-    ASSERT_TRUE(w.looks(a, 3));
+    ASSERT_TRUE(until([&] { return trader.got.size() == 3; }));
+    ASSERT_TRUE(until([&, n = a.looks] { return a.looks > n + 50; }));
+    EXPECT_EQ(trader.got.size(), 3u); // 它答应了，就不说了
+    // 答应了，持仓却又冒出来，平掉马上又补上：隔几次就要再说
+    a.on_flatten = [](std::int64_t) {};
     a.positions = {btc(10)};
-    ASSERT_TRUE(told(2));
-    io.stop();
+    ASSERT_TRUE(until([&] { return trader.got.size() >= 6; }));
+    a.on_flatten = nullptr;
+    ASSERT_TRUE(until([&] { return a.positions.empty(); }));
 }
 
 // trader 还活着、还在下单
@@ -239,6 +309,7 @@ TEST_F(GuardTest, KeepsClearingWhatTheTraderAdds) {
 
 TEST_F(GuardTest, WidensBandUntilTheCap) {
     a.positions = {btc(6'000)};
+    a.thin = true;
     bool thick = false;
     a.on_flatten = [&](std::int64_t) {
         if (thick)
@@ -252,10 +323,28 @@ TEST_F(GuardTest, WidensBandUntilTheCap) {
                                          5'000'000, 5'000'000}));
     EXPECT_GE(std::stoi(w.metric("flatten_failures_total")), 6);
     EXPECT_EQ(w.state()["price_band"], "0.05000000");
+    // 一直平不掉的时候，挂单也要接着撤
+    ASSERT_TRUE(w.until([&] { return a.cancels >= 4; }));
     thick = true;
     ASSERT_TRUE(w.until([&] { return a.positions.empty(); }));
     ASSERT_TRUE(w.looks(a, 2));
     EXPECT_EQ(w.state()["price_band"], "0.00500000");
+}
+
+// 单子被拒、没发出去，和价格没有关系：放宽了，等交易所恢复，第一张单就成交在最差的价格上
+TEST_F(GuardTest, BandStaysWhenNoOrderReachedTheBook) {
+    a.positions = {btc(6'000)};
+    int calls = 0;
+    a.on_flatten = [&](std::int64_t) {
+        if (++calls == 3)
+            throw std::runtime_error("请求没发出去");
+    };
+    World w(config(), {&a});
+    ASSERT_TRUE(w.until([&] { return a.bands.size() >= 12; }));
+    EXPECT_EQ(std::ranges::count(a.bands, 500'000), std::ssize(a.bands));
+    EXPECT_GE(a.cancels, 2);
+    a.thin = true; // 恢复了，这时才是真的不够
+    ASSERT_TRUE(w.until([&] { return a.bands.back() == 1'000'000; }));
 }
 
 TEST_F(GuardTest, PartialFillsAndErrorsAreRetried) {
@@ -352,7 +441,7 @@ TEST_F(GuardTest, QueryFailuresOnlyAlarm) {
     a.equity = {1'000};
     Config c = config();
     c.patience = 100ms;
-    testing::internal::CaptureStderr();
+    const Log log(dir);
     {
         World w(std::move(c), {&a});
         ASSERT_TRUE(w.looks(a, 5));
@@ -363,26 +452,39 @@ TEST_F(GuardTest, QueryFailuresOnlyAlarm) {
         EXPECT_GE(std::stoi(w.metric("query_failures_total")), 19);
         EXPECT_EQ(w.metric("equity"), "1000.00000000"); // 最后一次查到的
         EXPECT_EQ(w.state()["error"], "连不上");
-        const auto start = std::chrono::steady_clock::now();
-        ASSERT_TRUE(w.until([&] { return std::chrono::steady_clock::now() - start > 2'200ms; }));
+        ASSERT_TRUE(poll_until(w.io, [&] { return log.has("【严重告警】"); }));
         EXPECT_EQ(a.cancels, 0);
         EXPECT_TRUE(a.bands.empty());
         a.offline = false; // 查到了，还是要连着两次才动手
         ASSERT_TRUE(w.until([&] { return a.positions.empty(); }));
     }
-    const std::string log = testing::internal::GetCapturedStderr();
-    const std::size_t first = log.find("【告警】0 秒没有查到账户了");
-    EXPECT_NE(first, std::string::npos) << log;
-    EXPECT_NE(log.find("【严重告警】", first), std::string::npos) << log;
-    EXPECT_NE(log.find("查询恢复"), std::string::npos) << log;
+    const std::string text = log.text();
+    const std::size_t first = text.find(" 秒没有查到账户了");
+    EXPECT_NE(first, std::string::npos) << text;
+    EXPECT_EQ(text.rfind("【严重告警】", first), std::string::npos) << text; // 先轻后重
+    EXPECT_NE(text.find("查询恢复"), std::string::npos) << text;
+}
+
+// 间隔配得长，两次查询之间本来就要等这么久，不能当成断线
+TEST_F(GuardTest, LongIntervalIsNotAnOutage) {
+    Config c = config();
+    c.patience = 400ms;
+    c.interval = 1'500ms;
+    const Log log(dir);
+    World w(std::move(c), {&a});
+    ASSERT_TRUE(w.looks(a, 3));
+    EXPECT_FALSE(log.has("秒没有查到账户了")) << log.text();
+    a.mute = true; // 真的断了，照样要报
+    ASSERT_TRUE(poll_until(w.io, [&] { return log.has("秒没有查到账户了"); }));
 }
 
 TEST_F(GuardTest, OneOddReadingIsIgnored) {
     a.positions = {btc(10)};
-    // 亏损、赚钱各跳一次又回来；失败的查询夹在中间不算数
-    a.equity = {1'000, 1'000, 600, 1'000, 1'000, 1'600, 1'000};
+    // 亏损、赚钱各跳一次又回来。隔开的两次不能加在一起算
+    a.equity = {1'000, 1'000, 600, 1'000, 1'000, 1'600, 1'000, 600, kFail, 1'000, 600, 1'000};
     World w(config(), {&a});
-    ASSERT_TRUE(w.looks(a, 12));
+    ASSERT_TRUE(w.until([&] { return a.equity.size() == 1; }));
+    ASSERT_TRUE(w.looks(a, 5));
     EXPECT_EQ(a.cancels, 0);
     // 跨日时第一次读到的正好是坏的：不能拿它当参照点
     a.equity = {3'000, 1'000, 1'000};
@@ -391,6 +493,15 @@ TEST_F(GuardTest, OneOddReadingIsIgnored) {
     EXPECT_EQ(saved().day_start, 1'000 * kMoneyOne);
     ASSERT_TRUE(w.looks(a, 5));
     EXPECT_EQ(a.cancels, 0);
+}
+
+// 越线、没查到、又越线：没查到的那次既不算越线，也不能证明回来了
+TEST_F(GuardTest, FailedQueryBetweenTwoBreachesStillTrips) {
+    a.positions = {btc(10)};
+    a.equity = {1'000, 1'000, 600, kFail, 600, 1'000};
+    World w(config(), {&a});
+    ASSERT_TRUE(w.until([&] { return a.positions.empty(); }));
+    EXPECT_EQ(w.metric("tripped"), "1");
 }
 
 TEST_F(GuardTest, TripsOnSymbolOutsideTheList) {
@@ -416,6 +527,36 @@ TEST_F(GuardTest, ResetUnlocksAndTakesNewReference) {
     ASSERT_TRUE(w.looks(a, 5));
     EXPECT_EQ(a.positions.size(), 1u);
     EXPECT_EQ(w.metric("tripped"), "0");
+}
+
+// 误触发时人最想做的就是马上止住：解锁之后，这一轮剩下的不能接着平
+TEST_F(GuardTest, ResetStopsTheRoundInProgress) {
+    a.positions = {btc(6'000)};
+    a.on_flatten = [](std::int64_t) {};
+    World w(config(), {&a});
+    ASSERT_TRUE(w.until([&] { return !a.bands.empty(); }));
+    EXPECT_EQ(a.halts, 0);
+    a.positions = {btc(10)}; // 不越线，但是锁着就会接着平
+    EXPECT_EQ(w.command("reset", "all").status, 200);
+    EXPECT_EQ(a.halts, 1); // 正在发的那一批也要停手，各家的停法在 venues_test
+    const std::size_t sent = a.bands.size();
+    ASSERT_TRUE(w.looks(a, 20));
+    EXPECT_EQ(a.bands.size(), sent);
+    EXPECT_EQ(a.positions.size(), 1u);
+}
+
+// 解锁之后从头算：之前那次越线、之前等着确认的参照点，都不能和之后的凑成一对
+TEST_F(GuardTest, ResetForgetsHalfFinishedDecisions) {
+    a.equity = {1'000, 990};
+    a.positions = {btc(6'000)};
+    Config c = config();
+    c.interval = 1h; // 只有 reset 会叫醒它
+    World w(std::move(c), {&a});
+    ASSERT_TRUE(poll_until(w.io, [&] { return w.metric("equity") == "1000.00000000"; }));
+    EXPECT_EQ(w.command("reset", "all").status, 200);
+    ASSERT_TRUE(poll_until(w.io, [&] { return w.metric("equity") == "990.00000000"; }));
+    EXPECT_EQ(w.metric("tripped"), "0");
+    EXPECT_EQ(saved().day_start, 0);
 }
 
 // 没有查到越线也能人工触发，而且不等下一个间隔
@@ -469,32 +610,74 @@ TEST_F(GuardTest, UnwritableDiskDoesNotStopFlattening) {
     EXPECT_TRUE(saved().tripped);
 }
 
-TEST_F(GuardTest, FailedCheckIsVisible) {
-    a.check_error = "这个 Key 不能交易";
+// 人工触发时存不了盘：照样平仓，但要告诉下命令的人这把锁重启会丢
+TEST_F(GuardTest, ManualTripReportsAnUnwritableDisk) {
+    a.positions = {btc(10)};
     World w(config(), {&a});
-    ASSERT_TRUE(w.looks(a, 3));
+    ASSERT_TRUE(w.until([&] { return saved().day_start > 0; }));
+    std::filesystem::remove(dir / "state.json");
+    std::filesystem::create_directories(dir / "state.json/x");
+    EXPECT_EQ(w.command("trip", "account:101").status, 500);
+    ASSERT_TRUE(w.until([&] { return a.positions.empty(); }));
+}
+
+// 没通过就勤着点查，人改好了马上能看到；通过了隔 60 倍的时间再查
+TEST_F(GuardTest, CheckIsRepeated) {
+    a.check_error = "这个 Key 不能交易";
+    Config c = config();
+    c.recheck = 20ms;
+    World w(std::move(c), {&a});
+    ASSERT_TRUE(w.until([&] { return a.checks >= 3; }));
     EXPECT_EQ(w.metric("check_ok"), "0");
     EXPECT_EQ(w.state()["check_error"], a.check_error);
+    a.check_error.clear();
+    ASSERT_TRUE(poll_until(w.io, [&] { return w.metric("check_ok") == "1"; }));
+    const int checks = a.checks;
+    ASSERT_TRUE(w.looks(a, 50)); // 至少 100 毫秒
+    EXPECT_EQ(a.checks, checks);
+    ASSERT_TRUE(w.until([&] { return a.checks > checks; }));
+}
+
+// 核对要问的东西多，哪个接口卡住都可能很久。这段时间照样要盯着、照样要能动手
+TEST_F(GuardTest, StuckCheckDoesNotBlindTheAccount) {
+    a.positions = {btc(10)};
+    a.check_hangs = true;
+    World w(config(), {&a});
+    ASSERT_TRUE(w.until([&] { return a.checks == 1; }));
+    ASSERT_TRUE(w.looks(a, 10));
+    EXPECT_EQ(w.command("trip", "all").status, 200);
+    ASSERT_TRUE(w.until([&] { return a.positions.empty(); }));
+    EXPECT_EQ(a.checks, 1); // 上一次没完，不再开新的
+    EXPECT_EQ(w.metric("check_ok"), "");
+}
+
+// 协程里冒出没料到的异常：退出码 3，由 systemd 拉起来
+TEST(GuardExit, UnexpectedErrorExitsWithThree) {
+    EXPECT_EXIT(
+        {
+            asio::io_context io;
+            asio::post(io, [] { throw std::runtime_error("没料到"); });
+            run_or_exit(io);
+            std::_Exit(0);
+        },
+        testing::ExitedWithCode(3), "致命错误：没料到");
 }
 
 TEST_F(GuardTest, DryRunTouchesNothing) {
     a.equity = {1'000, 1'000, 500};
     a.positions = {btc(10)};
     a.orders = 1;
-    testing::internal::CaptureStderr();
+    const Log log(dir);
     {
         Config c = config();
         c.patience = 50ms;
         World w(std::move(c), {&a}, true);
         ASSERT_TRUE(w.looks(a, 10));
         a.mute = true; // 演练时交易所不回答，也要说出来
-        const auto start = std::chrono::steady_clock::now();
-        ASSERT_TRUE(w.until([&] { return std::chrono::steady_clock::now() - start > 1'200ms; }));
+        ASSERT_TRUE(poll_until(w.io, [&] { return log.has("一直没有回答"); }));
     }
-    const std::string log = testing::internal::GetCapturedStderr();
-    EXPECT_NE(log.find("演练，不动手"), std::string::npos);
-    EXPECT_NE(log.find("一直没有回答"), std::string::npos) << log;
-    EXPECT_EQ(log.find("【触发】"), std::string::npos) << log;
+    EXPECT_TRUE(log.has("演练，不动手")) << log.text();
+    EXPECT_FALSE(log.has("【触发】")) << log.text();
     EXPECT_EQ(a.cancels, 0);
     EXPECT_TRUE(a.bands.empty());
     EXPECT_FALSE(std::filesystem::exists(dir / "state.json"));

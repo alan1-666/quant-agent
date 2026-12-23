@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <exception>
 #include <filesystem>
 #include <memory>
@@ -17,7 +18,9 @@
 #include <utility>
 #include <vector>
 
+#include <fcntl.h>
 #include <gtest/gtest.h>
+#include <unistd.h>
 
 #include <boost/asio/awaitable.hpp>
 #include <boost/asio/co_spawn.hpp>
@@ -39,12 +42,10 @@ using core::kMoneyOne;
 // 每个测试一个空目录，测完删掉。
 class Dir {
 public:
-    Dir() {
-        const auto* t = testing::UnitTest::GetInstance()->current_test_info();
-        path_ = std::filesystem::path(testing::TempDir()) /
-                ("guard-" + std::string(t->test_suite_name()) + "-" + t->name());
-        std::filesystem::remove_all(path_);
-        std::filesystem::create_directories(path_);
+    // 名字每次都不一样：同一台机器上可能有几个人在跑同一条测试
+    Dir() : path_((std::filesystem::path(testing::TempDir()) / "guard-XXXXXX").string()) {
+        if (!::mkdtemp(path_.data()))
+            throw std::runtime_error("建不了临时目录 " + path_);
     }
     ~Dir() {
         std::error_code ignored;
@@ -52,11 +53,33 @@ public:
     }
     Dir(const Dir&) = delete;
     Dir& operator=(const Dir&) = delete;
-    std::string operator/(const std::string& name) const { return (path_ / name).string(); }
-    std::string str() const { return path_.string(); }
+    std::string operator/(const std::string& name) const { return path_ + "/" + name; }
+    const std::string& str() const { return path_; }
 
 private:
-    std::filesystem::path path_;
+    std::string path_;
+};
+
+// 在它活着的时候，标准错误写进一个文件，随时能看写了什么。等一条日志出现，用它当条件。
+class Log {
+public:
+    explicit Log(const Dir& dir) : path_(dir / "stderr.txt"), old_(::dup(STDERR_FILENO)) {
+        const int fd = ::open(path_.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_APPEND, 0600);
+        ::dup2(fd, STDERR_FILENO);
+        ::close(fd);
+    }
+    ~Log() {
+        ::dup2(old_, STDERR_FILENO);
+        ::close(old_);
+    }
+    Log(const Log&) = delete;
+    Log& operator=(const Log&) = delete;
+    std::string text() const { return app::read_all(path_); }
+    bool has(const std::string& part) const { return text().find(part) != std::string::npos; }
+
+private:
+    std::string path_;
+    int old_;
 };
 
 // 跑事件循环直到条件成立，10 秒还不成立算失败。

@@ -5,7 +5,6 @@
 #include <cstddef>
 #include <exception>
 #include <filesystem>
-#include <iterator>
 #include <string_view>
 
 #include <boost/asio/co_spawn.hpp>
@@ -30,6 +29,7 @@ namespace {
 
 constexpr std::int64_t kSec = 1'000'000'000, kDay = 86'400 * kSec;
 constexpr int kConfirm = 2; // 连着几次查询都越线才动手
+constexpr int kTries = 5;   // 一轮里最多平这么多次，然后回到外面再撤一遍挂单
 
 std::string money(Money v) {
     return format_fixed(v, kMoneyExp);
@@ -54,17 +54,17 @@ public:
     bool locked() const { return mark_.tripped && !guard_.dry_run_; }
 
     asio::awaitable<void> run() {
-        if (locked()) {
+        if (locked())
             say("启动时就锁着，接着清：" + mark_.reason);
-            guard_.notify_trader(id());
-        }
         for (;;) {
             if (!locked() && co_await look() && !locked())
                 judge();
             if (locked())
                 co_await clean();
-            if (mono_now_ns() >= next_check_)
-                co_await check();
+            if (seen_ && !checking_ && mono_now_ns() >= next_check_) {
+                checking_ = true;
+                asio::co_spawn(guard_.io_, check(), rethrow);
+            }
             if (!std::exchange(woken_, false)) {
                 timer_.expires_after(guard_.config_.interval);
                 boost::system::error_code ec; // 被 wake 提前叫醒
@@ -82,10 +82,10 @@ public:
         mark_.reason = why;
         mark_.tripped_ns = core::utc_now_ns();
         band_ = config_.band;
-        clean_ = false;
+        clean_ = told_ = false;
         const bool saved = guard_.save();
         say("【触发】" + why + "。锁住，撤单、平仓" + (saved ? "" : "（没能存盘，重启会忘掉）"));
-        guard_.notify_trader(id());
+        tell_trader();
     }
 
     // 盘上的锁没解开就不算解开，否则重启之后又锁上了，人却不知道。
@@ -97,11 +97,13 @@ public:
         }
         candidate_ = 0;
         breaches_ = 0;
+        if (old.tripped)
+            venue_->halt();
         say("人工 reset：" + std::string(old.tripped ? "解锁，" : "") + "参照点重新算");
         return true;
     }
 
-    // 不等下一个间隔，马上走一轮。
+    // 不等下一个间隔，马上走一轮。正在等一个查询的回答时，要先等到它。
     void wake() {
         woken_ = true;
         timer_.cancel();
@@ -114,15 +116,17 @@ public:
             waiting_since_ = now; // 请求没有取消，交易所通了还会回来
             failed("交易所一直没有回答");
         }
-        // 一直查不到就越报越重：30 秒、2 分钟、10 分钟，之后每 10 分钟一次
-        constexpr std::int64_t kSteps[] = {2, 8, 40};
-        const std::int64_t due =
-            level_ < std::ssize(kSteps) ? kSteps[level_] : (level_ - std::ssize(kSteps) + 2) * 40;
-        if (now - last_ok_ < due * patience)
+        // 一直查不到就越报越重：30 秒、2 分钟、10 分钟，之后每 10 分钟一次。
+        // 间隔配得长，两次成功之间本来就隔这么久，第一级要让开它
+        const std::int64_t every = std::chrono::nanoseconds(guard_.config_.interval).count();
+        const std::int64_t due = level_ == 0   ? std::max(2 * patience, every + patience)
+                                 : level_ == 1 ? 8 * patience
+                                               : (level_ - 1) * 40 * patience;
+        if (now - last_ok_ < due)
             return;
         say((++level_ == 1 ? "【告警】" : "【严重告警】") +
             std::to_string((now - last_ok_) / kSec) + " 秒没有查到账户了，这段时间没有保护：" +
-            (error_.empty() ? "还在等" : error_));
+            error_);
     }
 
     json state() const {
@@ -134,12 +138,13 @@ public:
                 {"venue", core::to_string(config_.venue)},
                 {"ok", ok_},
                 {"error", error_},
-                {"last_ok_age_seconds", (mono_now_ns() - last_ok_) / kSec},
-                {"check_error", check_error_},
+                {"last_ok_age_seconds",
+                 seen_ ? json((mono_now_ns() - last_ok_) / kSec) : json(nullptr)},
+                {"check_error", checked_ ? check_error_ : "还没有核对过"},
                 {"equity", seen_ ? json(money(view_.equity)) : json(nullptr)},
                 {"day_start", mark_.day_start > 0 ? json(money(mark_.day_start)) : json(nullptr)},
                 {"day", mark_.day},
-                {"day_loss_ratio", money(loss_ratio())},
+                {"day_loss_ratio", seen_ ? json(money(loss_ratio())) : json(nullptr)},
                 {"tripped", mark_.tripped},
                 {"reason", mark_.reason},
                 {"tripped_ns", mark_.tripped_ns},
@@ -154,10 +159,11 @@ public:
     };
     std::vector<Metric> metrics(std::int64_t now) const {
         return {{"account_ok", "gauge", ok_ ? "1" : "0"},
-                {"last_ok_age_seconds", "gauge", std::to_string((now - last_ok_) / kSec)},
+                {"last_ok_age_seconds", "gauge",
+                 seen_ ? std::to_string((now - last_ok_) / kSec) : "+Inf"},
                 {"query_failures_total", "counter", std::to_string(query_failures_)},
                 {"check_ok", "gauge",
-                 next_check_ == 0       ? ""
+                 !checked_              ? ""
                  : check_error_.empty() ? "1"
                                         : "0"},
                 {"equity", "gauge", seen_ ? money(view_.equity) : ""},
@@ -171,6 +177,31 @@ public:
 private:
     void say(const std::string& text) const {
         app::log("guard", "账户 " + std::to_string(id()) + " " + text);
+    }
+
+    // 尽力而为：trader 可能已经死了，也可能正是它出了问题。不等结果，不影响后面。
+    // 没通知到的，锁着的每一轮再试：它要是还活着、还在补仓，停不下来就会一直对着下单。
+    void tell_trader() {
+        if (std::exchange(telling_, true))
+            return;
+        guard_.trader_.request(
+            {.method = "POST",
+             .target = "/cmd",
+             .headers = {{"Content-Type", "application/json"}},
+             .body = json{{"cmd", "halt"}, {"scope", "account:" + std::to_string(id())}}.dump(),
+             .timeout = 2s},
+            [this](const net::HttpResponse& r) {
+                telling_ = false;
+                told_ = r.outcome == net::Outcome::Ok && r.status == 200;
+                const std::string why = told_             ? ""
+                                        : r.error.empty() ? "HTTP " + std::to_string(r.status)
+                                                          : r.error;
+                if (told_)
+                    say("已让 trader 停掉这个账户");
+                else if (why != trader_error_) // 一样的原因不重复写
+                    say("让 trader 停掉这个账户没成功，下一轮再试：" + why);
+                trader_error_ = why;
+            });
     }
 
     // ---- 查 ----
@@ -212,11 +243,14 @@ private:
         } catch (const std::exception& e) {
             why = e.what();
         }
-        if (why != check_error_ || next_check_ == 0)
+        if (why != check_error_ || !checked_)
             say(why.empty() ? "核对通过，需要时动得了手"
                             : "【告警】核对没通过，真出事时可能平不了：" + why);
         check_error_ = why;
-        next_check_ = mono_now_ns() + (why.empty() ? 3600 : 60) * kSec;
+        checking_ = false;
+        checked_ = true;
+        const std::int64_t again = std::chrono::nanoseconds(guard_.config_.recheck).count();
+        next_check_ = mono_now_ns() + (why.empty() ? 60 : 1) * again;
     }
 
     // ---- 判断 ----
@@ -292,20 +326,22 @@ private:
 
     // ---- 清 ----
 
-    // 锁着时的一轮：撤单，然后看、平、再看，直到空仓。每平一次还有剩的，价格带就翻倍；
-    // 放到头还没平完，这一轮先到这里，下一轮接着用最宽的带来。
+    // 锁着时的一轮：撤单，然后看、平、再看，直到空仓。对手单不够、没平完，价格带就翻倍，到上限为止；
+    // 单子没进撮合的不翻，照原来的带再试。试够几次还有剩的，这一轮先到这里，下一轮接着来。
     asio::awaitable<void> clean() {
+        if (!told_)
+            tell_trader();
         std::string left;
         try {
-            co_await venue_->cancel_all();
+            co_await venue_->cancel_all(clean_);
         } catch (const std::exception& e) {
             left = e.what();
         }
-        if (!left.empty()) // 撤不掉也照样平仓
+        if (!left.empty() && locked()) // 撤不掉也照样平仓
             say("【告警】挂单没有撤干净：" + left);
-        std::string why;
-        for (bool again = false;; again = true) {
-            if (again)
+        Flattened last;
+        for (int tries = 0;; ++tries) {
+            if (tries > 0)
                 co_await sleep_for(guard_.config_.retry);
             if (!co_await look() || !locked())
                 co_return;
@@ -317,20 +353,23 @@ private:
             }
             if (std::exchange(clean_, false)) {
                 say("【告警】锁着的时候又有了持仓：" + holdings() + "。再清一遍");
-                guard_.notify_trader(id());
+                tell_trader();
             }
-            if (again) {
+            if (tries > 0) {
                 ++flatten_failures_;
                 say("【告警】平仓之后还剩 " + holdings() + "，价格带 " + money(band_) +
-                    (why.empty() ? "" : "：" + why));
-                if (band_ >= config_.band_max)
+                    (last.why.empty() ? "" : "：" + last.why));
+                if (last.thin)
+                    band_ = std::min(band_ * 2, config_.band_max);
+                if (tries == kTries) {
+                    told_ = false; // 一直清不完，也许是它停下之后又被放开了，再说一次
                     co_return;
-                band_ = std::min(band_ * 2, config_.band_max);
+                }
             }
             try {
-                why = co_await venue_->flatten(band_);
+                last = co_await venue_->flatten(band_);
             } catch (const std::exception& e) {
-                why = e.what();
+                last = {.why = e.what()};
             }
         }
     }
@@ -344,12 +383,13 @@ private:
 
     View view_;
     bool seen_ = false; // 查到过
-    bool ok_ = true;    // 最近一次查询成功。还没有结果时先当成好的，15 秒没回答就不是了
-    std::string error_;
+    bool ok_ = false;   // 最近一次查询成功
+    std::string error_ = "还没有查成功过";
     std::int64_t last_ok_ = mono_now_ns(), waiting_since_ = 0;
     std::uint64_t query_failures_ = 0;
     std::int64_t level_ = 0; // 告警升到第几级了
 
+    bool checking_ = false, checked_ = false;
     std::string check_error_;
     std::int64_t next_check_ = 0;
 
@@ -357,7 +397,9 @@ private:
     int breaches_ = 0;
 
     std::int64_t band_;
-    bool clean_ = false; // 锁住之后已经清干净过
+    bool clean_ = false;                  // 锁住之后已经清干净过
+    bool telling_ = false, told_ = false; // 正在通知 trader；它答应停了
+    std::string trader_error_;
     std::uint64_t flatten_failures_ = 0;
 };
 
@@ -427,22 +469,12 @@ bool Guard::save() {
     }
 }
 
-// 尽力而为：trader 可能已经死了，也可能正是它出了问题。不等结果，不影响后面。
-void Guard::notify_trader(std::uint32_t account) {
-    const std::string scope = "account:" + std::to_string(account);
-    trader_.request(
-        {.method = "POST",
-         .target = "/cmd",
-         .headers = {{"Content-Type", "application/json"}},
-         .body = json{{"cmd", "halt"}, {"scope", scope}}.dump(),
-         .timeout = 2s},
-        [scope](const net::HttpResponse& r) {
-            app::log("guard",
-                     r.outcome == net::Outcome::Ok && r.status == 200
-                         ? "已让 trader 停掉 " + scope
-                         : "通知 trader 停掉 " + scope + " 没成功：" +
-                               (r.error.empty() ? "HTTP " + std::to_string(r.status) : r.error));
-        });
+void run_or_exit(asio::io_context& io) {
+    try {
+        io.run();
+    } catch (const std::exception& e) {
+        app::fatal("main", e.what());
+    }
 }
 
 std::pair<unsigned, std::string> Guard::command(const std::string& body) {
