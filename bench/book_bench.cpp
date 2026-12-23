@@ -1,13 +1,19 @@
 // X3：三种盘口结构的更新和查询。记录见 docs/perf/x3-book.md。
-// 数据是随机造的，不是真实行情：价格随机游走，九成的变化落在离中间价 20 档以内，其余散到 1000
-// 档以外。
+//
+// 两种数据：
+//   随机造的：价格随机游走，九成的变化落在离中间价 20 档以内，其余散到 1000 档
+//   Real 开头的：录下来的币安增量深度，先全部解析好，只量改盘口（含编号核对）
 #include <benchmark/benchmark.h>
 
+#include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <random>
 #include <type_traits>
 #include <vector>
 
+#include "common.hpp"
+#include "depth_books.hpp"
 #include "quant/md/book.hpp"
 
 using namespace quant::md;
@@ -90,6 +96,66 @@ template <class Book> void Top20(benchmark::State& state) {
     }
 }
 
+// 真实的增量，先解析好放在内存里。每一轮从空盘口开始，把整段录制过一遍。
+struct Replayed {
+    std::vector<quant::core::Instrument> instruments;
+    std::vector<quant::mdbench::DepthFrame> frames;
+    std::int64_t levels = 0;
+};
+const Replayed& replayed() {
+    static const Replayed r = [] {
+        const auto rec = quant::mdbench::load({bench_file("depth.rec")});
+        Replayed out{quant::mdbench::parse_symbols_frame(rec.frames.at(0).bytes), {}};
+        quant::mdbench::DepthParser parser(out.instruments);
+        for (std::size_t i = 1; i < rec.frames.size(); ++i) {
+            if (rec.frames[i].bytes.starts_with("{\"symbols\""))
+                continue;
+            parser.parse(rec.frames[i].bytes, out.frames.emplace_back());
+            out.levels += static_cast<std::int64_t>(out.frames.back().bids.size() +
+                                                    out.frames.back().asks.size());
+        }
+        return out;
+    }();
+    return r;
+}
+template <class Book> void RealUpdate(benchmark::State& state) {
+    using quant::mdbench::DepthFrame;
+    const Replayed& r = replayed();
+    for (auto _ : state) {
+        quant::mdbench::DepthBooks<Book> books(r.instruments, [](const auto&) {
+            if constexpr (std::is_same_v<Book, LadderBook>)
+                return LadderBook(1); // 不能用品种的最小价格变动，见 depth_books.cpp
+            else
+                return Book{};
+        });
+        for (const DepthFrame& f : r.frames)
+            f.kind == DepthFrame::Kind::Snapshot ? books.on_snapshot(f) : books.on_update(f);
+        if (books.usable_count() != r.instruments.size())
+            state.SkipWithError("有品种没同步上");
+    }
+    state.SetItemsProcessed(state.iterations() * r.levels);
+}
+
+// 装一份快照：每边 1000 档。币安给的是从最优往外排，参数 1 是反过来、从最远往里装。
+template <class Book> void Snapshot(benchmark::State& state) {
+    std::vector<Change> levels = make_changes(1000, 0);
+    if (state.range(0) == 1)
+        std::reverse(levels.begin(), levels.end());
+    auto book = make_book<Book>();
+    for (auto _ : state) {
+        book.clear();
+        for (const Change& c : levels)
+            book.set(c.side, c.price, c.qty);
+        benchmark::DoNotOptimize(book.best(Side::Buy));
+    }
+}
+BENCHMARK(Snapshot<MapBook>)->Arg(0)->Arg(1)->Unit(benchmark::kMicrosecond);
+BENCHMARK(Snapshot<VectorBook>)->Arg(0)->Arg(1)->Unit(benchmark::kMicrosecond);
+BENCHMARK(Snapshot<LadderBook>)->Arg(0)->Arg(1)->Unit(benchmark::kMicrosecond);
+
+BENCHMARK(RealUpdate<MapBook>)->Unit(benchmark::kMillisecond);
+BENCHMARK(RealUpdate<VectorBook>)->Unit(benchmark::kMillisecond);
+BENCHMARK(RealUpdate<LadderBook>)->Unit(benchmark::kMillisecond);
 BENCHMARK(Update<MapBook>)->Arg(100)->Arg(1000)->Unit(benchmark::kMillisecond);
 BENCHMARK(Update<VectorBook>)->Arg(100)->Arg(1000)->Unit(benchmark::kMillisecond);
 BENCHMARK(Update<LadderBook>)->Arg(100)->Arg(1000)->Unit(benchmark::kMillisecond);

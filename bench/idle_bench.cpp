@@ -1,16 +1,16 @@
 // X2：退避等待对比忙等。看两样：消息来了多久能处理到（单跳延迟），以及消费线程占多少 CPU。
-// 参数是平均多久来一条消息（微秒）。Linux 上想绑核：QUANT_BENCH_CPUS=2,3（生产方,消费方）。
+// 参数是平均多久来一条消息（微秒）。
 // 记录见 docs/perf/x2-idle.md。
 #include <benchmark/benchmark.h>
 
+#include <algorithm>
 #include <cstdint>
-#include <cstdio>
-#include <cstdlib>
 #include <ctime>
 #include <memory>
 #include <random>
 #include <thread>
 
+#include "common.hpp"
 #include "quant/core/clock.hpp"
 #include "quant/core/histogram.hpp"
 #include "quant/core/idle.hpp"
@@ -20,26 +20,11 @@ using namespace quant::core;
 
 namespace {
 
-std::int64_t thread_cpu_ns() {
-    timespec t{};
-    ::clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t);
-    return t.tv_sec * 1'000'000'000LL + t.tv_nsec;
-}
-
-void pin_if_asked(bool producer) {
-    const char* cpus = std::getenv("QUANT_BENCH_CPUS");
-    int p = 0, c = 0;
-    if (cpus == nullptr)
-        return;
-    if (std::sscanf(cpus, "%d,%d", &p, &c) != 2 || !pin_this_thread(producer ? p : c)) {
-        std::fprintf(stderr, "绑核失败：QUANT_BENCH_CPUS=%s\n", cpus);
-        std::exit(1);
-    }
-}
-
 void Wait(benchmark::State& state, IdleStrategy strategy) {
     const std::int64_t mean_gap_ns = state.range(0) * 1000;
-    const auto count = static_cast<int>(1'000'000'000 / mean_gap_ns); // 每轮约 1 秒
+    // 每个基准只跑一轮，样本数在这里定：最稀的那档也要有 1000 条，p99 后面才有十来个样本。
+    // 20 毫秒一条就要跑 20 秒
+    const auto count = static_cast<int>(std::max<std::int64_t>(3'000'000'000 / mean_gap_ns, 1000));
     auto hist = std::make_unique<Histogram>();
     std::int64_t cpu = 0, wall = 0;
     for (auto _ : state) {
@@ -78,11 +63,30 @@ void Wait(benchmark::State& state, IdleStrategy strategy) {
         producer.join();
         consumer.join();
     }
+    state.counters["samples"] = static_cast<double>(hist->count());
     state.counters["p50_ns"] = static_cast<double>(hist->quantile(0.5));
     state.counters["p99_ns"] = static_cast<double>(hist->quantile(0.99));
     state.counters["max_ns"] = static_cast<double>(hist->max());
     state.counters["cpu_pct"] = 100.0 * static_cast<double>(cpu) / static_cast<double>(wall);
 }
+
+// 睡一觉实际要多久。参数是要求睡的纳秒数，退避里会用到的几档。
+// 上面「退避」那几行的尾巴有多长，主要由它决定。
+void Sleep(benchmark::State& state) {
+    pin_if_asked(false);
+    Histogram hist;
+    for (auto _ : state) {
+        const timespec t{0, static_cast<long>(state.range(0))};
+        const auto begin = mono_now_ns();
+        ::nanosleep(&t, nullptr);
+        hist.record(mono_now_ns() - begin);
+    }
+    state.counters["samples"] = static_cast<double>(hist.count());
+    state.counters["p50_ns"] = static_cast<double>(hist.quantile(0.5));
+    state.counters["p99_ns"] = static_cast<double>(hist.quantile(0.99));
+    state.counters["max_ns"] = static_cast<double>(hist.max());
+}
+BENCHMARK(Sleep)->Arg(1'000)->Arg(64'000)->Arg(1'000'000)->UseRealTime()->Iterations(2000);
 
 BENCHMARK_CAPTURE(Wait, backoff, IdleStrategy::Backoff)
     ->Arg(10)
@@ -90,13 +94,13 @@ BENCHMARK_CAPTURE(Wait, backoff, IdleStrategy::Backoff)
     ->Arg(20'000)
     ->UseRealTime()
     ->Unit(benchmark::kMillisecond)
-    ->Iterations(3);
+    ->Iterations(1);
 BENCHMARK_CAPTURE(Wait, busy_spin, IdleStrategy::BusySpin)
     ->Arg(10)
     ->Arg(1000)
     ->Arg(20'000)
     ->UseRealTime()
     ->Unit(benchmark::kMillisecond)
-    ->Iterations(3);
+    ->Iterations(1);
 
 } // namespace
