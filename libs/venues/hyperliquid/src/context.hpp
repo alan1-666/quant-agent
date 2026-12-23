@@ -59,6 +59,9 @@ struct Context {
 // 应用层心跳。官方规定 60 秒没有消息就断开，而 WebSocket 自带的 ping 不算消息。
 inline constexpr std::int64_t kPingNs = 30'000'000'000;
 inline constexpr const char* kPing = R"({"method":"ping"})";
+// 订阅这么久没确认就再发一次。被拒绝时连接不会断（12-24 实测），所以只补发没确认的：
+// 例如官方每个 IP 最多订阅 10 个用户，名额空出来就好了。
+inline constexpr std::int64_t kResubscribeNs = 3'000'000'000;
 std::string subscribe(const char* type, const char* key, std::string_view value,
                       const char* interval = nullptr);
 

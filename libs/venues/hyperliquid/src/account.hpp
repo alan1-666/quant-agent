@@ -38,15 +38,21 @@ private:
     struct Final {
         core::OrderStatus status{}; // Canceled 或 Rejected
         core::RejectReason reason{};
-        std::int64_t filled{}; // 结束时一共成交了多少
     };
     struct Order {
         core::OrderRequest req;
         Stage stage = Stage::Waiting;
         std::int64_t expires_ms{}; // 交易所在这之后不会再受理
-        std::int64_t time_ms{};    // 不晚于第一笔成交的时间，补成交时从这里找起
-        bool reported{};           // 发过回报了
-        std::int64_t filled{};
+        // 不晚于第一笔成交的时间，补成交时从这里找起。0：上一次运行的单，委托的内容还没查到。
+        std::int64_t time_ms{};
+        std::int64_t since_ns{}; // 收到命令的时间（单调钟）
+        bool reported{};         // 发过回报了
+        std::int64_t filled{};   // 已经报出去的成交
+        // 交易所那边少掉的数量（委托 − 剩余），和知道这件事的时间（交易所的钟）。普通的单全是成交。
+        // 只减仓的单不一定：持仓变小时，交易所会直接把剩余数量缩小。查实不是成交的记在 shrunk。
+        std::int64_t gone{}, gone_ms{}, shrunk{};
+        // 还没收到的成交，最多这么多
+        std::int64_t missing() const { return gone - shrunk - filled; }
         std::optional<Final> final{}; // 已经结束，但成交可能还没收齐
         bool asked{};                 // core 在等查单的回答
         bool refreshing{};
@@ -57,6 +63,7 @@ private:
 
     void verify();
     void connect();
+    void subscribe_pending();
     void on_frame(std::string_view frame);
     void resync();
 
@@ -67,7 +74,7 @@ private:
     void send_cancel(Order& o);
     void on_query(const core::OrderRequest& req);
     void refresh(Order& o);
-    void fetch_fills(Order& o, std::int64_t want); // 补到一共成交 want 为止
+    void fetch_fills(Order& o);
     void run_cancel_all();
     void run_snapshot();
     void arm_dead_man();
@@ -95,9 +102,9 @@ private:
     Client client_;
     AccountParser parser_;
     std::unique_ptr<net::WsClient> ws_;
-    std::uint32_t conn_ = 0; // 当前连接，0 是没连上
-    int acks_ = 0;
-    std::int64_t ping_at_ = 0;
+    std::uint32_t conn_ = 0;        // 当前连接，0 是没连上
+    std::set<std::string> pending_; // 还没确认的订阅
+    std::int64_t ping_at_ = 0, subscribe_at_ = 0;
 
     bool verified_ = false, verifying_ = false, refused_ = false, subscribed_ = false,
          synced_ = false;
@@ -115,12 +122,14 @@ private:
     bool cancel_all_ = false, canceling_all_ = false, cancel_all_again_ = false,
          cancel_all_overdue_ = false;
     std::int64_t cancel_all_since_ = 0, cancel_all_at_ = 0;
+    int cancel_all_failures_ = 0;
     std::optional<std::int64_t> snapshot_id_;
     bool snapshotting_ = false;
     std::int64_t snapshot_at_ = 0;
 
     std::int64_t dead_man_ms_ = 0; // 交易所会在这个时间全撤，0 是没设
-    bool dead_man_busy_ = false, dead_man_waived_ = false;
+    bool dead_man_busy_ = false;
+    bool dead_man_waived_ = false; // 交易所不让设，配置又允许没有它
     std::int64_t dead_man_at_ = 0;
     std::vector<std::uint64_t> waiting_; // 等死人开关设好再发的单
 

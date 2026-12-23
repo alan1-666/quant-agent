@@ -16,6 +16,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -105,8 +106,10 @@ struct ClientConfig {
 };
 // 地址和 mainnet 对不上就抛 std::invalid_argument。
 void validate(const ClientConfig& config);
+// 只记下单。同一条连接上，前一个请求收到回答之后下一个才写得出去，这段排队算在 sign 里。
+// 连接刚好断着的时候，重新建连接的时间分不出来，算在 round_trip 里。
 struct ClientMetrics {
-    core::Histogram sign;       // 调用 place → 签好写出去，包括限频等待
+    core::Histogram sign;       // 收到命令 → 写出去：限频等待、等死人开关、签名、等前一个请求
     core::Histogram round_trip; // 写出去 → 收到结果
 };
 
@@ -119,7 +122,8 @@ public:
     void stop();
 
     // ---- 公开 ----
-    void load_universe(Callback<Nothing> cb); // 下单、撤单、查账户之前要先有它
+    // 品种表。place 和 cancel 用的 asset 编号从这里来；查账户、全撤、平仓在没有它的时候自己会先拉。
+    void load_universe(Callback<Nothing> cb);
     const Universe& universe() const { return universe_; }
     void candles(const core::Instrument& in, std::int64_t from_ms, std::int64_t to_ms,
                  Callback<std::vector<core::Kline>> cb);
@@ -131,6 +135,7 @@ public:
     // 全仓、杠杆等于配置的倍数，顺带拿到 universe。
     // Refused 是核对不上，重试没有意义；其余状态是没查成，可以再来。
     void verify(std::vector<std::string> coins, Callback<Nothing> cb);
+    // 逐仓之类不支持的持仓照样列出来，原因在 Position::problem。
     void account(Callback<AccountSnapshot> cb);
     void order_status(std::uint64_t cl_id, Callback<std::optional<OrderUpdate>> cb);
     // from_ms 起的全部成交，自动翻页，按时间从早到晚。
@@ -140,24 +145,34 @@ public:
     // ---- 交易 ----
     // 过了 expires_ms 才轮到处理的单，交易所自己会拒绝，所以不会有单子很晚才冒出来。
     // before_send 在排队结束、签名之前调一次，返回 false 就不发了（回调是 NotSent）。
+    // since_ns 是收到命令的时间（单调钟），只用来算耗时，0 就是现在。
     void place(std::vector<WireOrder> orders, std::int64_t expires_ms, Callback<ExchangeReply> cb,
-               std::function<bool()> before_send = {});
+               std::function<bool()> before_send = {}, std::int64_t since_ns = 0);
     void cancel(std::uint32_t asset, std::uint64_t cl_id, Callback<ExchangeReply> cb);
     // 列出全部永续挂单、撤掉、再列一遍，直到列出来是空的。撤单可以重复做，所以失败了再调就行。
+    // 列和撤都按撤单的优先级排队，走撤单那条连接，不会等在 K 线、成交这些查询后面。
     void cancel_all(Callback<Nothing> cb);
     // 交易所侧的定时全撤（死人开关）。空 = 取消定时。
     void schedule_cancel(std::optional<std::int64_t> time_ms, Callback<Nothing> cb);
-    // 平掉全部持仓：每个品种一张只减仓的 IOC，保护价是对手价再让 slippage_bps。
-    // 返回平完之后还剩几个持仓，不是 0 就再调。挂着的单要先 cancel_all。
+    // 平掉全部持仓：每个品种一张只减仓的 IOC，保护价是对手价再让 slippage_bps。逐仓的也平。
+    // 一个品种一个品种地来，哪个出了问题就跳过，不耽误其余的。
+    // 返回平完之后还剩几个持仓，不是 0 就再调；没平成的原因在 error 里，status 是 Ok 时也可能有。
+    // 挂着的单要先 cancel_all。
     void flatten(std::int64_t slippage_bps, Callback<std::size_t> cb);
 
 private:
-    struct Steps; // verify 的各个步骤
-    template <class T, class F> void info(std::string body, int weight, Callback<T> cb, F parse);
+    struct Steps;     // verify 的各个步骤
+    struct CancelAll; // 一次 cancel_all 的进度
+    struct Flatten;
+    // 撤单优先级的查询走撤单那条连接
+    template <class T, class F>
+    void info(std::string body, int weight, Callback<T> cb, F parse,
+              Throttle::Priority priority = Throttle::Priority::Info);
+    // 没有品种表就先去拉，拉到了再调 again，拉不到就让 cb 报错。返回 true 表示要等。
+    template <class T> bool need_universe(const Callback<T>& cb, std::function<void()> again);
     void exchange(net::HttpClient& http, Throttle::Priority priority, int weight,
                   std::function<std::string(std::uint64_t)> body, Callback<ExchangeReply> cb,
-                  std::function<bool()> before_send = {});
-    void cancel_round(int left, Callback<Nothing> cb);
+                  std::function<bool()> before_send = {}, std::int64_t since_ns = 0);
     void fills_page(std::int64_t from_ms, std::vector<Fill> got, Callback<std::vector<Fill>> cb);
     std::string user_query(const char* type) const;
 
@@ -170,6 +185,7 @@ private:
     AccountParser parser_;
     Universe universe_;
     std::uint64_t last_nonce_ = 0;
+    std::int64_t trade_free_ns_ = 0; // 下单那条连接上，前一个请求什么时候有了结果
     std::shared_ptr<int> alive_ = std::make_shared<int>(0); // 排队的任务靠它知道客户端还在不在
 };
 

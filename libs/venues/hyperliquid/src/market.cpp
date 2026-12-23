@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -22,9 +23,12 @@ constexpr std::int64_t kMsNs = 1'000'000;
 constexpr std::int64_t kMinuteMs = 60'000;
 constexpr std::int64_t kHourMs = 3'600'000;
 constexpr std::int64_t kSettleMs = 1'000;      // 过了收盘这么久才去拉
-constexpr std::int64_t kFlatMs = 3'000;        // 过了收盘这么久还没有，就是这一分钟没有成交
-constexpr std::int64_t kFlatBlindMs = 10'000;  // 那一分钟推送没有全程连着，多等一会儿
-constexpr std::int64_t kLateNs = 60 * kSecond; // 收盘后超过这么久才拿到的算补的
+constexpr std::int64_t kQuietMs = 3'000;       // 过了收盘这么久还没有新的线，才认为后面真的没有成交
+constexpr std::int64_t kQuietBlindMs = 10'000; // 那一分钟推送没有全程连着，多等一会儿
+constexpr std::int64_t kLateMs = kMinuteMs;    // 收盘后超过这么久才拿到的算补的
+// 每个品种订阅这三个
+constexpr std::pair<const char*, const char*> kChannels[] = {
+    {"bbo", nullptr}, {"activeAssetCtx", nullptr}, {"candle", "1m"}};
 
 std::vector<std::uint32_t> ids(const Config& config) {
     std::vector<std::uint32_t> out;
@@ -97,13 +101,11 @@ void Market::connect() {
                     if (conn > 1)
                         ctx_.metrics.market_reconnects += 1;
                     conn_ = conn;
-                    acks_ = 0;
                     ping_at_ = mono_now_ns() + kPingNs;
-                    for (const auto& i : instruments_) {
-                        (void)ws_->send(conn, subscribe("bbo", "coin", i.info.symbol));
-                        (void)ws_->send(conn, subscribe("activeAssetCtx", "coin", i.info.symbol));
-                        (void)ws_->send(conn, subscribe("candle", "coin", i.info.symbol, "1m"));
-                    }
+                    for (const auto& i : instruments_)
+                        for (const auto& [type, interval] : kChannels)
+                            pending_.insert(std::string(type) + "/" + i.info.symbol);
+                    subscribe_pending();
                 },
             .on_frame = [this](std::uint32_t conn, std::int64_t recv_ts,
                                std::string_view frame) { on_frame(conn, recv_ts, frame); },
@@ -116,6 +118,14 @@ void Market::connect() {
                     conn_ms_ = 0;
                     update_venue(accounts_ready_);
                 }});
+}
+
+void Market::subscribe_pending() {
+    subscribe_at_ = mono_now_ns() + kResubscribeNs;
+    for (const auto& i : instruments_)
+        for (const auto& [type, interval] : kChannels)
+            if (pending_.contains(std::string(type) + "/" + i.info.symbol))
+                (void)ws_->send(conn_, subscribe(type, "coin", i.info.symbol, interval));
 }
 
 void Market::on_frame(std::uint32_t conn, std::int64_t recv_ts, std::string_view text) {
@@ -136,7 +146,7 @@ void Market::on_frame(std::uint32_t conn, std::int64_t recv_ts, std::string_view
     using Kind = MarketFrame::Kind;
     switch (f.kind) {
     case Kind::Ack:
-        ++acks_;
+        pending_.erase(f.channel);
         break;
     case Kind::Bbo: {
         const auto& b = std::get<core::Bbo>(f.msg);
@@ -157,7 +167,10 @@ void Market::on_frame(std::uint32_t conn, std::int64_t recv_ts, std::string_view
     case Kind::Candle: {
         const auto& k = std::get<Kline>(f.msg);
         Instrument& i = at(k.instrument_id);
-        i.ws_open_ms = std::max(i.ws_open_ms, k.open_time_ns / kMsNs);
+        if (k.open_time_ns >= i.bars.next_open_ns()) {
+            std::int64_t& volume = i.seen[k.open_time_ns / kMsNs];
+            volume = std::max(volume, k.volume);
+        }
         break;
     }
     case Kind::Error:
@@ -168,7 +181,7 @@ void Market::on_frame(std::uint32_t conn, std::int64_t recv_ts, std::string_view
         break;
     }
     // 订阅全部确认，而且知道了交易所现在几点，才算连上
-    if (conn_ms_ == 0 && acks_ == 3 * instruments_.size() && f.exch_ms > 0) {
+    if (conn_ms_ == 0 && pending_.empty() && f.exch_ms > 0) {
         conn_ms_ = f.exch_ms;
         for (auto& i : instruments_)
             i.fetch_at = 0;
@@ -195,7 +208,12 @@ void Market::fetch_bars(Instrument& i) {
                     });
 }
 
-// chain_ms 是发请求那一刻交易所的时间，回答只会比它新。
+// 后面没有新的线时，这一分钟过了收盘多久，才能认定它收完了，或者没有成交。
+std::int64_t Market::quiet_ms(std::int64_t open_ms) const {
+    return conn_ms_ > 0 && conn_ms_ <= open_ms ? kQuietMs : kQuietBlindMs;
+}
+
+// chain_ms 是发请求那一刻交易所的时间。
 void Market::on_bars(Instrument& i, std::int64_t chain_ms, const std::vector<Kline>& got) {
     const std::int64_t next = i.bars.next_open_ns();
     if (!got.empty() && got.front().open_time_ns > next) {
@@ -205,26 +223,38 @@ void Market::on_bars(Instrument& i, std::int64_t chain_ms, const std::vector<Kli
                    " 根（交易所只留最近 5000 根）。补不了，后面的也不会再给");
     }
     for (std::size_t n = 0; n < got.size(); ++n) {
-        const std::int64_t end_ms = got[n].open_time_ns / kMsNs + kMinuteMs;
-        // 后面已经有更新的线，或者交易所的时间已经过了收盘，这一根才算收完
-        if (n + 1 < got.size() || end_ms + kSettleMs <= chain_ms)
-            push(i, got[n], chain_ms);
+        const std::int64_t open_ms = got[n].open_time_ns / kMsNs, end_ms = open_ms + kMinuteMs;
+        const bool last = n + 1 == got.size();
+        if (last && chain_ms < end_ms + kSettleMs)
+            break; // 还在走的这一分钟
+        const auto seen = i.seen.find(open_ms);
+        if ((last && i.seen_from(end_ms)) ||
+            (seen != i.seen.end() && got[n].volume < seen->second)) {
+            log(i.info.symbol + " 开盘 " + std::to_string(open_ms) +
+                " 的 K 线，REST 比推送旧，1 秒后再拉");
+            break;
+        }
+        if (last && chain_ms < end_ms + quiet_ms(open_ms))
+            break;
+        push(i, got[n], chain_ms);
     }
-    if (i.last_close == 0) {
-        i.fetch_at = mono_now_ns() + 10 * kSecond;
-        return log(i.info.symbol + " 从起点到现在一笔成交都没有，没有价格可用");
+    if (i.last_close == 0) { // 第一根都还没放出来
+        if (got.empty()) {
+            i.fetch_at = mono_now_ns() + 10 * kSecond;
+            log(i.info.symbol + " 从起点到现在一笔成交都没有，没有价格可用");
+        }
+        return;
     }
     // 没有成交的分钟，交易所要等下一笔成交之后才补出平线。等不了，自己按上一根的收盘价补。
-    // 已经给了更后面的线、中间却缺一根的不补：那不是没有成交，是数据有问题
+    // 推送或者 REST 里已经有这一分钟或者更后面的，就不补：交易所会给，只是这个节点慢了，
+    // 或者数据有问题。补错了改不回来
     if (i.bars.gap()) {
         i.fetch_at = mono_now_ns() + 10 * kSecond;
         log(i.info.symbol + " 的 K 线中间缺了一段，10 秒后再拉");
     } else {
         for (;;) {
             const std::int64_t open_ms = i.bars.next_open_ns() / kMsNs;
-            const bool watched = conn_ms_ > 0 && conn_ms_ <= open_ms;
-            if (open_ms + kMinuteMs + (watched ? kFlatMs : kFlatBlindMs) > chain_ms ||
-                i.ws_open_ms == open_ms ||
+            if (open_ms + kMinuteMs + quiet_ms(open_ms) > chain_ms || i.seen_from(open_ms) ||
                 (!got.empty() && got.back().open_time_ns >= open_ms * kMsNs))
                 break;
             Kline flat;
@@ -240,8 +270,9 @@ void Market::on_bars(Instrument& i, std::int64_t chain_ms, const std::vector<Kli
 }
 
 void Market::push(Instrument& i, Kline bar, std::int64_t chain_ms) {
-    bar.backfill =
-        i.first || (chain_ms - bar.open_time_ns / kMsNs - kMinuteMs) * kMsNs > kLateNs ? 1 : 0;
+    // 启动时补的历史、断线期间收盘的（连上之前就收盘了）、隔了很久才拿到的，都算补的
+    const std::int64_t end_ms = bar.open_time_ns / kMsNs + kMinuteMs;
+    bar.backfill = i.first || end_ms <= conn_ms_ || chain_ms - end_ms > kLateMs ? 1 : 0;
     std::vector<Kline> out;
     if (i.bars.push(bar, out) == md::BarSequence::Result::Conflict) {
         ctx_.metrics.bar_conflicts += 1;
@@ -253,6 +284,7 @@ void Market::push(Instrument& i, Kline bar, std::int64_t chain_ms) {
         ctx_.emit(k);
         staleness_.on_kline(i.info.id, k.open_time_ns, utc_now_ns(), status_);
     }
+    i.seen.erase(i.seen.begin(), i.seen.lower_bound(i.bars.next_open_ns() / kMsNs));
 }
 
 // ---- 资金费 ----
@@ -294,11 +326,15 @@ void Market::tick(std::int64_t mono) {
         ping_at_ = mono + kPingNs;
         (void)ws_->send(conn_, kPing);
     }
+    if (conn_ != 0 && !pending_.empty() && mono >= subscribe_at_)
+        subscribe_pending();
     if (conn_ms_ == 0)
         return;
     for (auto& i : instruments_) {
-        const std::int64_t end_ms = i.bars.next_open_ns() / kMsNs + kMinuteMs;
-        if (!i.fetching && mono >= i.fetch_at && ctx_.chain_ms >= end_ms + kSettleMs)
+        // 推送里还没有下一分钟的线时，早去了也认定不了收没收完
+        const std::int64_t open_ms = i.bars.next_open_ns() / kMsNs, end_ms = open_ms + kMinuteMs;
+        if (!i.fetching && mono >= i.fetch_at &&
+            ctx_.chain_ms >= end_ms + (i.seen_from(end_ms) ? kSettleMs : quiet_ms(open_ms)))
             fetch_bars(i);
         // 没有标记价格就没法记结算，等第一条推送
         if (!i.funding_busy && mono >= i.funding_at && i.funding.mark > 0 &&

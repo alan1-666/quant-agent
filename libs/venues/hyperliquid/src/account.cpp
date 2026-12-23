@@ -6,6 +6,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -35,6 +36,7 @@ constexpr std::int64_t kCancelAllSlowNs = 1'500'000'000; // core 等 2 秒没动
 constexpr std::int64_t kResyncOverlapMs = 60'000;        // 比发现断线的最长时间（20 秒）留得更宽
 // 动作额度（按地址，每成交 1 USDC 加 1 次）剩这么多就只许减仓，留着撤单和平仓
 constexpr std::int64_t kActionReserve = 200;
+constexpr std::int64_t kDeadManRetryNs = 600 * kSecond; // 交易所不让设死人开关时，隔这么久再试
 
 std::int64_t now_ms() {
     return core::utc_now_ns() / kMsNs;
@@ -115,12 +117,9 @@ void AccountLink::connect() {
                                 if (conn > 1)
                                     ctx_.metrics.private_reconnects += 1;
                                 conn_ = conn;
-                                acks_ = 0;
+                                pending_ = {"orderUpdates", "userFills"};
                                 ping_at_ = mono_now_ns() + kPingNs;
-                                const std::string user =
-                                    evm::to_hex(account_.query_address().bytes);
-                                for (const char* type : {"orderUpdates", "userFills"})
-                                    (void)ws_->send(conn, subscribe(type, "user", user));
+                                subscribe_pending();
                             },
                         .on_frame = [this](std::uint32_t, std::int64_t,
                                            std::string_view frame) { on_frame(frame); },
@@ -134,6 +133,13 @@ void AccountLink::connect() {
                                 resync_at_ = INT64_MAX;
                                 ctx_.changed();
                             }});
+}
+
+void AccountLink::subscribe_pending() {
+    subscribe_at_ = mono_now_ns() + kResubscribeNs;
+    for (const auto& type : pending_)
+        (void)ws_->send(
+            conn_, subscribe(type.c_str(), "user", evm::to_hex(account_.query_address().bytes)));
 }
 
 void AccountLink::on_frame(std::string_view text) {
@@ -159,7 +165,8 @@ void AccountLink::on_frame(std::string_view text) {
             on_fill(fill);
         break;
     case PrivateFrame::Kind::Ack:
-        if (++acks_ == 2) {
+        pending_.erase(f.channel);
+        if (pending_.empty() && !subscribed_) {
             subscribed_ = true;
             resync();
         }
@@ -225,7 +232,9 @@ void AccountLink::handle(const GatewayCmd& cmd) {
 
 AccountLink::Order& AccountLink::add(const OrderRequest& req) {
     live_.insert(req.cl_id);
-    return orders_.emplace(req.cl_id, Order{.req = req, .time_ms = now_ms()}).first->second;
+    return orders_
+        .emplace(req.cl_id, Order{.req = req, .time_ms = now_ms(), .since_ns = mono_now_ns()})
+        .first->second;
 }
 AccountLink::Order* AccountLink::find(std::uint64_t cl_id) {
     auto it = orders_.find(cl_id);
@@ -289,13 +298,26 @@ void AccountLink::submit(std::uint64_t cl_id) {
                 return false;
             order.stage = Stage::InFlight;
             return true;
-        });
+        },
+        o.since_ns);
 }
 
 void AccountLink::on_placed(std::uint64_t cl_id, const Result<ExchangeReply>& r) {
     Order& o = orders_.at(cl_id);
-    if (o.stage == Stage::Done || o.final)
+    if (o.stage == Stage::Done)
         return; // 推送比这个回答先到，已经有结果了
+    if (r.ok() && r.value.statuses[0].kind == ExchangeReply::Status::Kind::Filled) {
+        // 这是结束时一共成交多少的准数，推送里算出来的只是上限。每一笔的价格和手续费等成交推送
+        const auto total = core::parse_fixed(r.value.statuses[0].total_sz,
+                                             ctx_.by_id(o.req.instrument_id)->qty_exp);
+        if (total && *total > 0) {
+            o.gone = *total;
+            o.shrunk = 0;
+            return finish(o, o.final.value_or(Final{.status = OrderStatus::Canceled}));
+        }
+    }
+    if (o.final)
+        return;
     const std::string id = std::to_string(cl_id);
     switch (r.status) {
     case Status::NotSent:
@@ -311,13 +333,6 @@ void AccountLink::on_placed(std::uint64_t cl_id, const Result<ExchangeReply>& r)
         using Kind = ExchangeReply::Status::Kind;
         if (s.kind == Kind::Resting)
             return opened(o);
-        if (s.kind == Kind::Filled) {
-            // 只当作「结束时一共成交这么多」，每一笔的价格和手续费等成交推送
-            const auto total =
-                core::parse_fixed(s.total_sz, ctx_.by_id(o.req.instrument_id)->qty_exp);
-            if (total && *total > 0)
-                return finish(o, {.status = OrderStatus::Canceled, .filled = *total});
-        }
         if (s.kind == Kind::Error) {
             // 吃单没有对手盘：对我们来说是 IOC 到期，不是拒单
             if (s.error.find("could not immediately match") != s.error.npos)
@@ -407,7 +422,7 @@ void AccountLink::on_query(const OrderRequest& r) {
                                             .instrument_id = r.instrument_id});
         o = &add(r); // 上一次运行时下的单
         o->stage = Stage::Unknown;
-        o->time_ms = 0; // 不知道是什么时候下的，查到了再填
+        o->time_ms = 0; // 命令里只保证有编号和品种，委托的内容查到了再填
     }
     o->asked = true;
     refresh(*o);
@@ -436,12 +451,16 @@ void AccountLink::refresh(Order& o) {
             }
             if (r.value) {
                 const auto& u = *r.value;
-                if (order.time_ms == 0)
+                if (order.time_ms == 0) {
                     order.time_ms = u.order.time_ms;
+                    order.req.side = u.order.side;
+                    order.req.price = u.order.price;
+                    order.req.qty = u.order.qty;
+                    order.req.reduce_only = u.order.reduce_only;
+                }
                 on_update(u);
-                const std::int64_t filled = u.order.qty - u.order.remaining;
-                if (order.stage != Stage::Done && order.filled < filled)
-                    fetch_fills(order, filled);
+                if (order.stage != Stage::Done && order.missing() > 0)
+                    fetch_fills(order);
                 return;
             }
             // 交易所没有这张单。但它可能还在路上：过期之前不能说没有，否则 core
@@ -460,42 +479,61 @@ void AccountLink::refresh(Order& o) {
         });
 }
 
-void AccountLink::fetch_fills(Order& o, std::int64_t want) {
+// 把缺的成交补来。只减仓的单，缺的可能根本不是成交，见 Order::gone。
+// 从知道数量变少起，等交易所又走了 2 秒再去查，还是没有，就认定是被缩掉的。
+void AccountLink::fetch_fills(Order& o) {
     const std::uint64_t cl_id = o.req.cl_id;
-    client_.fills_since(std::max<std::int64_t>(o.time_ms - 60'000, 1), // 本机的钟可能比交易所快一点
-                        [this, cl_id, want](Result<std::vector<Fill>> r) {
-                            if (r.ok())
-                                for (const auto& f : r.value)
-                                    on_fill(f);
-                            Order& order = orders_.at(cl_id);
-                            if (order.stage == Stage::Done || order.filled >= want)
-                                return;
-                            log("成交还没收齐 " + std::to_string(cl_id) + "，2 秒后再查 " +
-                                r.error);
-                            order.refresh_at = mono_now_ns() + 2 * kSecond;
-                        });
+    const bool conclusive = o.req.reduce_only && ctx_.chain_ms >= o.gone_ms + kLandMarginMs;
+    client_.fills_since(
+        std::max<std::int64_t>(o.time_ms - 60'000, 1), // 本机的钟可能比交易所快一点
+        [this, cl_id, conclusive, gone = o.gone](Result<std::vector<Fill>> r) {
+            if (r.ok())
+                for (const auto& f : r.value)
+                    on_fill(f);
+            Order& order = orders_.at(cl_id);
+            if (order.stage == Stage::Done || order.missing() <= 0)
+                return;
+            if (r.ok() && conclusive && order.gone == gone) {
+                log("只减仓的单 " + std::to_string(cl_id) + " 被交易所缩小了，少掉的不是成交");
+                order.shrunk = order.gone - order.filled;
+                return settle(order);
+            }
+            log("成交还没收齐 " + std::to_string(cl_id) + "，2 秒后再查 " + r.error);
+            order.refresh_at = mono_now_ns() + 2 * kSecond;
+        });
 }
 
 // ---- 回报 ----
 
 void AccountLink::on_update(const OrderUpdate& u) {
-    Order* o = u.order.cl_id ? find(*u.order.cl_id) : nullptr;
+    Order* o = find(u.order.cl_id);
     // 不是我们这次运行下的单，core 也不认识。它的成交会从 on_fill 报出去
     if (!o || o->stage == Stage::Done || o->final)
         return;
-    const std::int64_t filled = u.order.qty - u.order.remaining;
+    if (o->time_ms == 0) { // 正在查它是什么单，推送里的不全，过一会儿再查一遍
+        o->refresh_at = std::min(o->refresh_at, mono_now_ns() + kSecond);
+        return;
+    }
+    const std::int64_t gone = u.order.qty - u.order.remaining;
+    auto know = [&] {
+        o->gone = gone;
+        o->gone_ms = std::max(u.status_ms, ctx_.chain_ms);
+    };
     if (u.state == OrderUpdate::State::Open) {
+        if (gone > o->gone) // 查单可能比推送旧，不往回退
+            know();
         opened(*o);
-        if (o->filled < filled && o->refresh_at == INT64_MAX)
+        if (o->missing() > 0 && o->refresh_at == INT64_MAX)
             o->refresh_at = mono_now_ns() + kSecond;
         return;
     }
     if (u.state == OrderUpdate::State::Rejected || u.reason != RejectReason::None)
         log("交易所结束了 " + std::to_string(o->req.cl_id) + "：" + u.status);
+    know();
+    o->shrunk = 0; // 挂着的时候认定的不算数，结束时重新核一遍
     finish(*o, {.status = u.state == OrderUpdate::State::Rejected ? OrderStatus::Rejected
                                                                   : OrderStatus::Canceled,
-                .reason = u.reason,
-                .filled = filled});
+                .reason = u.reason});
 }
 
 void AccountLink::on_fill(const Fill& f) {
@@ -503,6 +541,10 @@ void AccountLink::on_fill(const Fill& f) {
     // 启动之前的成交，持仓快照里已经有了。除非 core 正在查那张单
     if (!o && f.time_ms < start_ms_)
         return;
+    if (o && o->time_ms == 0) { // 还不知道委托多少，分不出是不是全部成交。查到之后会一起补
+        o->refresh_at = std::min(o->refresh_at, mono_now_ns() + kSecond);
+        return;
+    }
     if (!seen_.emplace(f.time_ms, f.tid, f.oid).second)
         return;
     if (!f.fee_in_usdc)
@@ -557,7 +599,7 @@ void AccountLink::finish(Order& o, Final final) {
 void AccountLink::settle(Order& o) {
     if (!o.final)
         return;
-    if (o.filled < o.final->filled) {
+    if (o.missing() > 0) {
         if (o.refresh_at == INT64_MAX)
             o.refresh_at = mono_now_ns() + kSecond;
         return;
@@ -590,6 +632,7 @@ void AccountLink::run_cancel_all() {
         const std::int64_t now = mono_now_ns();
         if (r.ok() && !landing && !cancel_all_again_) {
             cancel_all_ = false;
+            cancel_all_failures_ = 0;
             for (std::uint64_t id : live_) // 撤销的推送没来的，自己去查
                 orders_.at(id).refresh_at = std::min(orders_.at(id).refresh_at, now + kSecond);
             if (std::exchange(cancel_all_overdue_, false))
@@ -597,11 +640,13 @@ void AccountLink::run_cancel_all() {
             return;
         }
         if (!r.ok()) {
-            log("全撤没成功，半秒后再来：" + r.error);
+            log("全撤没成功，过一会儿再来：" + r.error);
             if (!std::exchange(cancel_all_overdue_, true))
                 ctx_.changed();
         }
-        cancel_all_at_ = now + kSecond / 2;
+        // 一直失败就越等越久，最多 4 秒：它排在所有请求前面，猛试会把限频额度占光
+        cancel_all_failures_ = r.ok() ? 0 : std::min(cancel_all_failures_ + 1, 4);
+        cancel_all_at_ = now + (kSecond / 4 << std::max(cancel_all_failures_, 1));
     });
 }
 
@@ -611,8 +656,9 @@ void AccountLink::run_snapshot() {
     snapshotting_ = true;
     client_.account([this, id = *snapshot_id_](Result<AccountSnapshot> r) {
         snapshotting_ = false;
-        if (!r.ok()) {
-            log("拉账户快照失败，1 秒后再来：" + r.error);
+        // 有不支持的持仓时不能照常给：逐仓的维持保证金不在里面，风控会算错
+        if (std::string why = r.ok() ? r.value.problem() : r.error; !why.empty()) {
+            log("拉账户快照失败，1 秒后再来：" + why);
             snapshot_at_ = mono_now_ns() + kSecond;
             return;
         }
@@ -661,12 +707,18 @@ void AccountLink::arm_dead_man() {
         dead_man_at_ = mono_now_ns() + ctx_.dead_man_ms * kMsNs / 12;
         if (r.ok()) {
             dead_man_ms_ = until;
+            if (std::exchange(dead_man_waived_, false))
+                ctx_.metrics.without_dead_man -= 1;
         } else {
             log("死人开关没设上：" + r.error);
-            if (r.status == Status::Refused && ctx_.config.allow_without_dead_man) {
+            // 只有交易所说成交量不够、不让设，才照配置放行，过 10 分钟再试。限频、编号不对之类的
+            // 是临时的，不能因为碰上一次，之后就一直没有死人开关
+            if (r.status == Status::Refused && ctx_.config.allow_without_dead_man &&
+                r.error.find("volume") != r.error.npos) {
                 log("配置允许没有死人开关也挂单，继续");
-                dead_man_waived_ = true;
-                ctx_.metrics.without_dead_man += 1;
+                if (!std::exchange(dead_man_waived_, true))
+                    ctx_.metrics.without_dead_man += 1;
+                dead_man_at_ = mono_now_ns() + kDeadManRetryNs;
             }
         }
         for (std::uint64_t id : std::exchange(waiting_, {})) {
@@ -678,16 +730,19 @@ void AccountLink::arm_dead_man() {
     });
 }
 
-// 只在有挂单的时候续：每次续期都占用这个地址的动作额度，一直续的话一天要 2000 多次。
+// 只在有挂单的时候续：每次续期都占用这个地址的动作额度。每 20 秒一次，一直续的话一天是 4320 次，
+// 起步的 1 万次额度两天多就没了。
 void AccountLink::keep_dead_man(std::int64_t mono_ns) {
-    if (dead_man_ms_ == 0 || dead_man_busy_ || dead_man_waived_ || mono_ns < dead_man_at_)
+    if (dead_man_busy_ || mono_ns < dead_man_at_)
         return;
     const std::int64_t left = dead_man_ms_ - now_ms();
-    const bool resting = std::ranges::any_of(
-        live_, [&](std::uint64_t id) { return orders_.at(id).req.kind == OrderKind::PostOnly; });
+    const bool resting = std::ranges::any_of(live_, [&](std::uint64_t id) {
+        const Order& o = orders_.at(id);
+        return o.req.kind == OrderKind::PostOnly && o.time_ms != 0; // 0：还没查到是什么单
+    });
     if (resting && left < ctx_.dead_man_ms * 2 / 3)
         return arm_dead_man();
-    if (resting || left >= ctx_.dead_man_ms / 4)
+    if (dead_man_ms_ == 0 || resting || left >= ctx_.dead_man_ms / 4)
         return;
     if (left <= 0) { // 已经触发过了，没有可取消的
         dead_man_ms_ = 0;
@@ -729,6 +784,8 @@ void AccountLink::tick(std::int64_t mono) {
         ping_at_ = mono + kPingNs;
         (void)ws_->send(conn_, kPing);
     }
+    if (conn_ != 0 && !pending_.empty() && mono >= subscribe_at_)
+        subscribe_pending();
     if (subscribed_ && mono >= resync_at_)
         resync();
     if (subscribed_ && synced_)

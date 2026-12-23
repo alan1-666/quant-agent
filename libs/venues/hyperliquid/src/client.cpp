@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -129,46 +130,61 @@ void Client::stop() {
 }
 
 template <class T, class F>
-void Client::info(std::string body, int weight, Callback<T> cb, F parse) {
-    throttle_.run(Throttle::Priority::Info, weight,
-                  [this, alive = std::weak_ptr(alive_), body = std::move(body), cb = std::move(cb),
-                   parse = std::move(parse)](bool go) {
+void Client::info(std::string body, int weight, Callback<T> cb, F parse,
+                  Throttle::Priority priority) {
+    const bool urgent = priority == Throttle::Priority::Cancel;
+    net::HttpClient& http = urgent ? cancel_ : info_;
+    const auto timeout = urgent ? kTradeTimeout : kInfoTimeout; // 后面可能有单张的撤单在等
+    throttle_.run(priority, weight,
+                  [this, &http, timeout, alive = std::weak_ptr(alive_), body = std::move(body),
+                   cb = std::move(cb), parse = std::move(parse)](bool go) {
                       if (alive.expired())
                           return;
                       if (!go)
                           return cb({Status::NotSent, {}, "限频排队太久"});
-                      info_.request({.method = "POST",
-                                     .target = "/info",
-                                     .headers = {{"Content-Type", "application/json"}},
-                                     .body = body,
-                                     .timeout = kInfoTimeout},
-                                    [this, alive, cb, parse](net::HttpResponse r) {
-                                        if (alive.expired())
-                                            return;
-                                        Result<T> out;
-                                        if (r.outcome != net::Outcome::Ok) {
-                                            out.error = r.error;
-                                            return cb(std::move(out));
-                                        }
-                                        throttle_.on_response(r.status, r.header("Retry-After"));
-                                        if (r.status != 200) {
-                                            out.error = http_error(r);
-                                            return cb(std::move(out));
-                                        }
-                                        try {
-                                            out.value = parse(std::string_view(r.body));
-                                            out.status = Status::Ok;
-                                        } catch (const ParseError& e) {
-                                            out.error = e.what();
-                                        }
-                                        cb(std::move(out));
-                                    });
+                      http.request({.method = "POST",
+                                    .target = "/info",
+                                    .headers = {{"Content-Type", "application/json"}},
+                                    .body = body,
+                                    .timeout = timeout},
+                                   [this, alive, cb, parse](net::HttpResponse r) {
+                                       if (alive.expired())
+                                           return;
+                                       Result<T> out;
+                                       if (r.outcome != net::Outcome::Ok) {
+                                           out.error = r.error;
+                                           return cb(std::move(out));
+                                       }
+                                       throttle_.on_response(r.status, r.header("Retry-After"));
+                                       if (r.status != 200) {
+                                           out.error = http_error(r);
+                                           return cb(std::move(out));
+                                       }
+                                       try {
+                                           out.value = parse(std::string_view(r.body));
+                                           out.status = Status::Ok;
+                                       } catch (const ParseError& e) {
+                                           out.error = e.what();
+                                       }
+                                       cb(std::move(out));
+                                   });
                   });
+}
+
+template <class T> bool Client::need_universe(const Callback<T>& cb, std::function<void()> again) {
+    if (!universe_.empty())
+        return false;
+    load_universe([cb, again = std::move(again)](Result<Nothing> r) {
+        if (!r.ok())
+            return cb({r.status, {}, "拉品种表失败：" + r.error});
+        again();
+    });
+    return true;
 }
 
 void Client::exchange(net::HttpClient& http, Throttle::Priority priority, int weight,
                       std::function<std::string(std::uint64_t)> body, Callback<ExchangeReply> cb,
-                      std::function<bool()> before_send) {
+                      std::function<bool()> before_send, std::int64_t since_ns) {
     if (!account_)
         throw std::logic_error("这个客户端没有账户，不能交易");
     const bool order = priority == Throttle::Priority::Order;
@@ -176,7 +192,7 @@ void Client::exchange(net::HttpClient& http, Throttle::Priority priority, int we
         priority, weight,
         [this, &http, alive = std::weak_ptr(alive_), body = std::move(body), cb = std::move(cb),
          before_send = std::move(before_send), measure = order && metrics_,
-         called = mono_now_ns()](bool go) {
+         since = since_ns > 0 ? since_ns : mono_now_ns()](bool go) {
             if (alive.expired())
                 return;
             if (!go)
@@ -192,9 +208,17 @@ void Client::exchange(net::HttpClient& http, Throttle::Priority priority, int we
                           .headers = {{"Content-Type", "application/json"}},
                           .body = body(last_nonce_),
                           .timeout = kTradeTimeout},
-                         [this, alive, cb, measure, sent = mono_now_ns()](net::HttpResponse r) {
+                         [this, &http, alive, cb, measure, since,
+                          handed = mono_now_ns()](net::HttpResponse r) {
                              if (alive.expired())
                                  return;
+                             // 交给 http 不等于写出去了：前一个请求的回答没收完，这一个还在排队
+                             const std::int64_t now = mono_now_ns();
+                             const std::int64_t sent = std::max(handed, trade_free_ns_);
+                             if (&http == &trade_)
+                                 trade_free_ns_ = now;
+                             if (measure && r.outcome != net::Outcome::NotSent)
+                                 metrics_->sign.record(sent - since);
                              Result<ExchangeReply> out;
                              if (r.outcome != net::Outcome::Ok) {
                                  out.status = r.outcome == net::Outcome::NotSent ? Status::NotSent
@@ -203,7 +227,7 @@ void Client::exchange(net::HttpClient& http, Throttle::Priority priority, int we
                                  return cb(std::move(out));
                              }
                              if (measure)
-                                 metrics_->round_trip.record(mono_now_ns() - sent);
+                                 metrics_->round_trip.record(now - sent);
                              throttle_.on_response(r.status, r.header("Retry-After"));
                              if (r.status != 200) {
                                  // 4xx 是没受理；5xx 可能已经执行了
@@ -221,8 +245,6 @@ void Client::exchange(net::HttpClient& http, Throttle::Priority priority, int we
                              }
                              cb(std::move(out));
                          });
-            if (measure)
-                metrics_->sign.record(mono_now_ns() - called);
         });
 }
 
@@ -263,11 +285,15 @@ std::string Client::user_query(const char* type) const {
 }
 
 void Client::account(Callback<AccountSnapshot> cb) {
+    if (need_universe<AccountSnapshot>(cb, [this, cb] { account(cb); }))
+        return;
     info<AccountSnapshot>(user_query("clearinghouseState"), 2, std::move(cb),
                           [this](std::string_view b) { return parser_.account(b, universe_); });
 }
 
 void Client::order_status(std::uint64_t cl_id, Callback<std::optional<OrderUpdate>> cb) {
+    if (need_universe<std::optional<OrderUpdate>>(cb, [=, this] { order_status(cl_id, cb); }))
+        return;
     Action req = Action::parse(user_query("orderStatus"));
     req["oid"] = cloid_of(cl_id);
     info<std::optional<OrderUpdate>>(req.dump(), 2, std::move(cb), [this](std::string_view b) {
@@ -281,6 +307,8 @@ void Client::actions_left(Callback<std::int64_t> cb) {
 }
 
 void Client::fills_since(std::int64_t from_ms, Callback<std::vector<Fill>> cb) {
+    if (need_universe<std::vector<Fill>>(cb, [=, this] { fills_since(from_ms, cb); }))
+        return;
     fills_page(from_ms, {}, std::move(cb));
 }
 
@@ -378,10 +406,14 @@ struct Client::Steps : std::enable_shared_from_this<Steps> {
                                 &Steps::positions),
                             [&p = c.parser_](std::string_view b) { return p.text(b); });
     }
-    // 单向、全仓在解析里就查了，不符会抛 ParseError。那种情况人改了设置就能好，所以当作可重试
+    // 有逐仓的持仓，人平掉就能好，所以当作没查成，过一会儿再来
     void positions() {
-        c.account(then<AccountSnapshot>([](AccountSnapshot&) { return std::string(); },
-                                        &Steps::leverage));
+        c.account([next = then<AccountSnapshot>([](AccountSnapshot&) { return std::string(); },
+                                                &Steps::leverage)](Result<AccountSnapshot> r) {
+            if (std::string why = r.value.problem(); r.ok() && !why.empty())
+                r = {Status::Unknown, {}, std::move(why)};
+            next(std::move(r));
+        });
     }
     void leverage() {
         if (coins.empty())
@@ -415,7 +447,8 @@ void Client::verify(std::vector<std::string> coins, Callback<Nothing> cb) {
 // ---- 交易 ----
 
 void Client::place(std::vector<WireOrder> orders, std::int64_t expires_ms,
-                   Callback<ExchangeReply> cb, std::function<bool()> before_send) {
+                   Callback<ExchangeReply> cb, std::function<bool()> before_send,
+                   std::int64_t since_ns) {
     const std::size_t n = orders.size();
     auto check = [n, cb = std::move(cb)](Result<ExchangeReply> r) {
         // 答的张数和问的对不上，就不知道哪张是哪张
@@ -429,7 +462,7 @@ void Client::place(std::vector<WireOrder> orders, std::int64_t expires_ms,
             return signed_body(account_->api_key, mainnet_, order_action(orders), nonce,
                                account_->sub_account, expires_ms);
         },
-        std::move(check), std::move(before_send));
+        std::move(check), std::move(before_send), since_ns);
 }
 
 void Client::cancel(std::uint32_t asset, std::uint64_t cl_id, Callback<ExchangeReply> cb) {
@@ -446,36 +479,66 @@ void Client::cancel(std::uint32_t asset, std::uint64_t cl_id, Callback<ExchangeR
         });
 }
 
-void Client::cancel_all(Callback<Nothing> cb) {
-    cancel_round(5, std::move(cb));
-}
-
-void Client::cancel_round(int left, Callback<Nothing> cb) {
+struct Client::CancelAll : std::enable_shared_from_this<CancelAll> {
     using Orders = std::vector<std::pair<std::uint32_t, std::uint64_t>>;
-    info<Orders>(
-        user_query("openOrders"), 20,
-        [this, left, cb = std::move(cb)](Result<Orders> r) mutable {
-            if (!r.ok())
-                return cb({Status::Unknown, {}, "列挂单失败：" + r.error});
-            if (r.value.empty())
-                return cb({Status::Ok, {}, {}});
-            if (left == 0)
-                return cb({Status::Unknown, {}, "撤了几遍还有挂单"});
-            const int weight = 1 + static_cast<int>(r.value.size() / 40);
-            exchange(
-                cancel_, Throttle::Priority::Cancel, weight,
-                [this, orders = std::move(r.value)](std::uint64_t nonce) {
-                    return signed_body(account_->api_key, mainnet_, cancel_action(orders), nonce,
-                                       account_->sub_account, {});
-                },
-                // 单张撤不掉多半是刚好成交了，再列一遍就知道，不看每张的结果
-                [this, left, cb = std::move(cb)](Result<ExchangeReply> c) mutable {
-                    if (!c.ok())
-                        return cb({c.status, {}, "撤单失败：" + c.error});
-                    cancel_round(left - 1, std::move(cb));
-                });
-        },
-        [this](std::string_view b) { return parser_.open_orders(b, universe_); });
+    Client& c;
+    Callback<Nothing> cb;
+    int left = 5;
+    bool reloaded = false;
+    std::string unknown{}; // 挂单里不在品种表的那个品种
+    std::string why{};     // 最近一张没撤掉的原因
+    CancelAll(Client& client, Callback<Nothing> done) : c(client), cb(std::move(done)) {}
+
+    void list() {
+        c.info<Orders>(
+            c.user_query("openOrders"), 20,
+            [self = shared_from_this()](Result<Orders> r) {
+                if (!r.ok())
+                    return self->cb({Status::Unknown, {}, "列挂单失败：" + r.error});
+                self->cancel(std::move(r.value));
+            },
+            [self = shared_from_this()](std::string_view b) {
+                self->unknown.clear();
+                return self->c.parser_.open_orders(b, self->c.universe_, self->unknown);
+            },
+            Throttle::Priority::Cancel);
+    }
+    void cancel(Orders orders) {
+        if (orders.empty() && unknown.empty())
+            return cb({Status::Ok, {}, {}});
+        if (orders.empty()) {
+            // 剩下的都在不认识的品种上：还没拉过品种表，或者启动之后新上架的，重拉一次就有了
+            if (std::exchange(reloaded, true))
+                return cb({Status::Unknown, {}, unknown + " 不在品种表里，它的挂单撤不掉"});
+            return c.load_universe([self = shared_from_this()](Result<Nothing> r) {
+                if (!r.ok())
+                    return self->cb({Status::Unknown, {}, "拉品种表失败：" + r.error});
+                self->list();
+            });
+        }
+        if (left-- == 0)
+            return cb({Status::Unknown, {}, "撤了几遍还有挂单：" + why});
+        const int weight = 1 + static_cast<int>(orders.size() / 40);
+        c.exchange(
+            c.cancel_, Throttle::Priority::Cancel, weight,
+            [&c = c, orders = std::move(orders)](std::uint64_t nonce) {
+                return signed_body(c.account_->api_key, c.mainnet_, cancel_action(orders), nonce,
+                                   c.account_->sub_account, {});
+            },
+            [self = shared_from_this()](Result<ExchangeReply> r) {
+                if (!r.ok())
+                    return self->cb({r.status, {}, "撤单失败：" + r.error});
+                // 单张撤不掉多半是刚好成交了，再列一遍就知道
+                for (const auto& s : r.value.statuses)
+                    if (s.kind == ExchangeReply::Status::Kind::Error)
+                        self->why = s.error;
+                self->list();
+            });
+    }
+};
+
+void Client::cancel_all(Callback<Nothing> cb) {
+    std::make_shared<CancelAll>(*this, std::move(cb))->list();
 }
 
 void Client::schedule_cancel(std::optional<std::int64_t> time_ms, Callback<Nothing> cb) {
@@ -489,74 +552,95 @@ void Client::schedule_cancel(std::optional<std::int64_t> time_ms, Callback<Nothi
         [cb = std::move(cb)](Result<ExchangeReply> r) { cb({r.status, {}, std::move(r.error)}); });
 }
 
+struct Client::Flatten : std::enable_shared_from_this<Flatten> {
+    using Book = std::pair<std::int64_t, std::int64_t>;
+    Client& c;
+    std::int64_t bps;
+    Callback<std::size_t> cb;
+    std::vector<Position> todo{};
+    std::string errors{};
+    Flatten(Client& client, std::int64_t b, Callback<std::size_t> done)
+        : c(client), bps(b), cb(std::move(done)) {}
+
+    void start(bool reloaded) {
+        c.account([self = shared_from_this(), reloaded](Result<AccountSnapshot> r) {
+            if (!r.ok())
+                return self->cb({r.status, {}, "平仓前查持仓失败：" + r.error});
+            if (r.value.positions.empty())
+                return self->cb({Status::Ok, 0, {}});
+            // 数量是 0 表示不在品种表里：可能是启动之后新上架的，重拉一次。拉不到就先平认识的
+            if (!reloaded && std::ranges::count(r.value.positions, 0, &Position::qty) > 0)
+                return self->c.load_universe([self](Result<Nothing>) { self->start(true); });
+            self->todo = std::move(r.value.positions);
+            self->next();
+        });
+    }
+    void skip(const std::string& coin, const std::string& why) {
+        errors += (errors.empty() ? "" : "；") + coin + " 没平：" + why;
+        next();
+    }
+    // 查一个品种的盘口、马上下它的单，再轮到下一个：某个品种卡住时，前面的已经平了，
+    // 后面的只多等它一次超时。价格也是刚查的。
+    void next() {
+        if (todo.empty())
+            return finish();
+        const Position p = std::move(todo.back());
+        todo.pop_back();
+        if (p.qty == 0)
+            return skip(p.coin, p.problem);
+        const Coin coin = c.universe_.at(p.coin);
+        const int price_exp = kPerpPriceDecimals - coin.sz_decimals;
+        c.info<Book>(
+            Action{{"type", "l2Book"}, {"coin", p.coin}}.dump(), 2,
+            [self = shared_from_this(), p, coin, price_exp](Result<Book> r) {
+                if (!r.ok())
+                    return self->skip(p.coin, "查盘口失败：" + r.error);
+                const bool buy = p.qty < 0;
+                const std::int64_t best = buy ? r.value.second : r.value.first;
+                if (best == 0)
+                    return self->skip(p.coin, "盘口上没有对手盘");
+                self->send(p, coin, buy, best, price_exp);
+            },
+            [&parser = c.parser_, price_exp](std::string_view b) {
+                return parser.top_of_book(b, price_exp);
+            });
+    }
+    void send(const Position& p, const Coin& coin, bool buy, std::int64_t best, int price_exp) {
+        const std::int64_t limit = core::mul_div_round(best, 10'000 + (buy ? bps : -bps), 10'000);
+        // 往能成交的方向取整
+        const std::int64_t tick = price_tick(std::max<std::int64_t>(limit, 1), price_exp);
+        const std::int64_t price = buy ? core::ceil_to_step(limit, tick)
+                                       : std::max(core::floor_to_step(limit, tick), tick);
+        c.place({{.asset = coin.asset,
+                  .buy = buy,
+                  .price = wire_number(price, price_exp),
+                  .size = wire_number(buy ? -p.qty : p.qty, coin.sz_decimals),
+                  .reduce_only = true,
+                  .ioc = true}},
+                utc_now_ns() / 1'000'000 + 5'000,
+                [self = shared_from_this(), name = p.coin](Result<ExchangeReply> r) {
+                    if (!r.ok())
+                        return self->skip(name, r.error);
+                    if (const auto& s = r.value.statuses[0];
+                        s.kind == ExchangeReply::Status::Kind::Error)
+                        return self->skip(name, s.error);
+                    self->next();
+                });
+    }
+    void finish() {
+        c.account([self = shared_from_this()](Result<AccountSnapshot> r) {
+            if (!r.ok())
+                self->errors +=
+                    (self->errors.empty() ? "" : "；") + ("平仓后查持仓失败：" + r.error);
+            self->cb({r.status, r.value.positions.size(), std::move(self->errors)});
+        });
+    }
+};
+
 void Client::flatten(std::int64_t slippage_bps, Callback<std::size_t> cb) {
     if (slippage_bps <= 0 || slippage_bps >= 10'000)
         throw std::invalid_argument("平仓的保护价要在 0 到 10000 个基点之间");
-    struct Work : std::enable_shared_from_this<Work> {
-        Client& c;
-        std::int64_t bps;
-        std::vector<Position> todo;
-        std::vector<WireOrder> orders;
-        Callback<std::size_t> cb;
-        Work(Client& client, std::int64_t b) : c(client), bps(b) {}
-
-        void next() {
-            auto self = shared_from_this();
-            if (todo.empty())
-                return send();
-            const Position p = std::move(todo.back());
-            todo.pop_back();
-            const Coin coin = c.universe_.at(p.coin);
-            const int price_exp = kPerpPriceDecimals - coin.sz_decimals;
-            c.info<std::pair<std::int64_t, std::int64_t>>(
-                Action{{"type", "l2Book"}, {"coin", p.coin}}.dump(), 2,
-                [self, p, coin, price_exp](Result<std::pair<std::int64_t, std::int64_t>> r) {
-                    if (!r.ok())
-                        return self->cb({Status::Unknown, {}, "平仓前查盘口失败：" + r.error});
-                    const bool buy = p.qty < 0;
-                    const std::int64_t limit =
-                        core::mul_div_round(buy ? r.value.second : r.value.first,
-                                            10'000 + (buy ? self->bps : -self->bps), 10'000);
-                    // 往能成交的方向取整
-                    const std::int64_t tick =
-                        price_tick(std::max<std::int64_t>(limit, 1), price_exp);
-                    const std::int64_t price =
-                        buy ? core::ceil_to_step(limit, tick)
-                            : std::max(core::floor_to_step(limit, tick), tick);
-                    self->orders.push_back(
-                        {.asset = coin.asset,
-                         .buy = buy,
-                         .price = wire_number(price, price_exp),
-                         .size = wire_number(buy ? -p.qty : p.qty, coin.sz_decimals),
-                         .reduce_only = true,
-                         .ioc = true});
-                    self->next();
-                },
-                [this, price_exp](std::string_view b) {
-                    return c.parser_.top_of_book(b, price_exp);
-                });
-        }
-        void send() {
-            c.place(std::move(orders), utc_now_ns() / 1'000'000 + 5'000,
-                    [self = shared_from_this()](Result<ExchangeReply> r) {
-                        if (!r.ok())
-                            return self->cb({r.status, {}, "平仓下单失败：" + r.error});
-                        self->c.account([self](Result<AccountSnapshot> a) {
-                            self->cb({a.status, a.value.positions.size(), std::move(a.error)});
-                        });
-                    });
-        }
-    };
-    auto work = std::make_shared<Work>(*this, slippage_bps);
-    work->cb = std::move(cb);
-    account([work](Result<AccountSnapshot> r) {
-        if (!r.ok())
-            return work->cb({r.status, {}, "平仓前查持仓失败：" + r.error});
-        if (r.value.positions.empty())
-            return work->cb({Status::Ok, 0, {}});
-        work->todo = std::move(r.value.positions);
-        work->next();
-    });
+    std::make_shared<Flatten>(*this, slippage_bps, std::move(cb))->start(false);
 }
 
 } // namespace quant::venues::hyperliquid

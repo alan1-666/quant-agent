@@ -93,9 +93,10 @@ TEST(HyperliquidParse, MarketFrames) {
                   .kind,
               MarketFrame::Kind::Empty);
     EXPECT_EQ(p.parse(kRecv, R"({"channel":"pong"})").kind, MarketFrame::Kind::Pong);
-    EXPECT_EQ(
-        p.parse(kRecv, R"({"channel":"subscriptionResponse","data":{"method":"subscribe"}})").kind,
-        MarketFrame::Kind::Ack);
+    f = p.parse(kRecv, R"({"channel":"subscriptionResponse","data":{"method":"subscribe",)"
+                       R"("subscription":{"type":"candle","interval":"1m","coin":"BTC"}}})");
+    EXPECT_EQ(f.kind, MarketFrame::Kind::Ack);
+    EXPECT_EQ(f.channel, "candle/BTC");
     EXPECT_EQ(p.parse(kRecv, R"({"channel":"error","data":"Invalid subscription"})").error,
               "Invalid subscription");
 }
@@ -151,9 +152,16 @@ TEST(HyperliquidParse, OrderUpdates) {
                 R"(","oid":641718722300,"timestamp":1798040408100,"origSz":"14.46",)"
                 R"("cloid":"0x7175616e74000001000000000000002a"},"status":")" +
                 status +
-                R"(","statusTimestamp":1798040408219},{"order":{"coin":"xyz:ZHIPU"},"status":"open"}]})",
+                R"(","statusTimestamp":1798040408219},)"
+                // 不是我们的单一律跳过，字段再怪也不影响同一帧里别的：仓位止盈止损的数量是 0，
+                // 状态是 triggered；还有别人的编号、别的交易区
+                R"({"order":{"coin":"BTC","side":"A","limitPx":"46000.0","sz":"0.0","oid":1,)"
+                R"("timestamp":1798040408100,"origSz":"0.0","cloid":null},"status":"triggered",)"
+                R"("statusTimestamp":1798040408219},)"
+                R"({"order":{"coin":"BTC","cloid":"0x00000000000000000000000000000001"}},)"
+                R"({"order":{"coin":"xyz:ZHIPU"},"status":"open"}]})",
             kUniverse);
-        EXPECT_EQ(f.orders.size(), 1u); // 别的交易区跳过
+        EXPECT_EQ(f.orders.size(), 1u);
         return f.orders.at(0);
     };
     const auto open = one("open", "14.46");
@@ -162,6 +170,8 @@ TEST(HyperliquidParse, OrderUpdates) {
     EXPECT_EQ(open.order.price, 657'270);
     EXPECT_EQ(open.order.qty, 1'446);
     EXPECT_EQ(open.order.side, Side::Sell);
+    EXPECT_EQ(open.status_ms, 1'798'040'408'219);
+    EXPECT_FALSE(open.order.reduce_only); // 推送里没有这个字段
     const std::vector<std::tuple<std::string, OrderUpdate::State, RejectReason>> cases{
         {"filled", OrderUpdate::State::Filled, RejectReason::None},
         {"canceled", OrderUpdate::State::Canceled, RejectReason::None},
@@ -205,10 +215,11 @@ TEST(HyperliquidParse, FillsAndAccount) {
     EXPECT_EQ(f.fills[0].tid, 647'994'946'922'358u);
 
     // 官方文档 clearinghouseState 的样例，去掉用不到的字段
-    const auto account = [&](const std::string& type, const std::string& margin) {
+    const auto account = [&](const std::string& type, const std::string& margin,
+                             const std::string& coin = "HYPE") {
         return p.account(
-            R"({"assetPositions":[{"position":{"coin":"HYPE","entryPx":"65.98605","leverage":{"type":")" +
-                margin +
+            R"({"assetPositions":[{"position":{"coin":")" + coin +
+                R"(","entryPx":"65.98605","leverage":{"type":")" + margin +
                 R"(","value":20},"liquidationPx":null,"szi":"-0.33","unrealizedPnl":"-0.0134"},)"
                 R"("type":")" +
                 type +
@@ -223,8 +234,17 @@ TEST(HyperliquidParse, FillsAndAccount) {
     EXPECT_EQ(a.positions[0].qty, -33);
     EXPECT_EQ(a.positions[0].entry_price, 659'861);
     EXPECT_EQ(a.positions[0].liq_price, 0);
-    EXPECT_THROW(account("hedge", "cross"), ParseError);
-    EXPECT_THROW(account("oneWay", "isolated"), ParseError);
+    EXPECT_EQ(a.problem(), "");
+    // 网关不支持的持仓：不抛异常，权益和持仓照给，另外写明原因
+    for (const auto& odd : {account("hedge", "cross"), account("oneWay", "isolated")}) {
+        EXPECT_NE(odd.problem(), "");
+        EXPECT_EQ(odd.equity, a.equity);
+        EXPECT_EQ(odd.positions.at(0).qty, -33);
+    }
+    const auto unlisted = account("oneWay", "cross", "NEW");
+    EXPECT_EQ(unlisted.wallet, a.wallet);
+    EXPECT_EQ(unlisted.positions.at(0).qty, 0); // 不知道小数位
+    EXPECT_EQ(unlisted.problem(), "NEW 的持仓不在品种表里");
 }
 
 TEST(HyperliquidParse, ExchangeReplies) {
@@ -256,13 +276,41 @@ TEST(HyperliquidParse, SmallQueries) {
         R"({"name":"MATIC","szDecimals":1,"isDelisted":true},{"name":"HYPE","szDecimals":2}]})");
     EXPECT_EQ(u.at("HYPE").asset, 2u); // 下架的也占一个编号
     EXPECT_TRUE(u.at("MATIC").delisted);
+    EXPECT_THROW(p.universe(R"({"universe":[]})"), ParseError);
     EXPECT_FALSE(p.order_status(R"({"status":"unknownOid"})", kUniverse));
+    // 官方文档 orderStatus 的样例，换成我们的编号
+    const auto o = p.order_status(
+        R"({"status":"order","order":{"order":{"coin":"HYPE","side":"A","limitPx":"2412.7",)"
+        R"("sz":"0.0","oid":1,"timestamp":1724361546645,"triggerCondition":"N/A",)"
+        R"("isTrigger":false,"triggerPx":"0.0","children":[],"isPositionTpsl":false,)"
+        R"("reduceOnly":true,"orderType":"Market","origSz":"0.76","tif":"FrontendMarket",)"
+        R"("cloid":"0x7175616e74000001000000000000002a"},"status":"filled",)"
+        R"("statusTimestamp":1724361546645}})",
+        kUniverse);
+    ASSERT_TRUE(o);
+    EXPECT_TRUE(o->order.reduce_only);
+    EXPECT_EQ(o->order.qty, 76);
+    std::string unknown;
+    using Orders = std::vector<std::pair<std::uint32_t, std::uint64_t>>;
+    EXPECT_EQ(p.open_orders(R"([{"coin":"HYPE","oid":7},{"coin":"@107","oid":8},)"
+                            R"({"coin":"PURR/USDC","oid":9},{"coin":"xyz:NVDA","oid":10}])",
+                            kUniverse, unknown),
+              (Orders{{159, 7}}));
+    EXPECT_EQ(unknown, "");
+    EXPECT_TRUE(p.open_orders(R"([{"coin":"kNEW2","oid":7}])", kUniverse, unknown).empty());
+    EXPECT_EQ(unknown, "kNEW2");
     EXPECT_EQ(p.actions_left(R"({"nRequestsUsed":2890,"nRequestsCap":10001,"nRequestsSurplus":5})"),
               7'116);
     EXPECT_EQ(p.role(R"({"role":"agent","data":{"user":"0x01"}})").owner, "0x01");
     EXPECT_EQ(p.top_of_book(R"({"levels":[[{"px":"1.0"}],[{"px":"1.1"}]]})", 1),
               (std::pair<std::int64_t, std::int64_t>{10, 11}));
-    EXPECT_THROW(p.top_of_book(R"({"levels":[[],[{"px":"1.1"}]]})", 1), ParseError);
+    EXPECT_EQ(p.top_of_book(R"({"levels":[[],[{"px":"1.1"}]]})", 1),
+              (std::pair<std::int64_t, std::int64_t>{0, 11}));
+    EXPECT_EQ(p.top_of_book(R"({"levels":[[{"px":"1.1"}],[]]})", 1),
+              (std::pair<std::int64_t, std::int64_t>{11, 0}));
+    for (const char* bad : {R"({"levels":[[{"px":"1.0"}]]})", R"({"levels":[[{"px":"0"}],[]]})",
+                            R"({"levels":[[{"px":"1.1"}],[{"px":"1.1"}]]})"})
+        EXPECT_THROW(p.top_of_book(bad, 1), ParseError) << bad;
     const auto f = p.funding(R"([{"coin":"BTC","fundingRate":"0.0000125","time":1798038000052}])");
     EXPECT_EQ(f.at(0), (std::pair<std::int64_t, std::int64_t>{1'798'038'000'052, 1'250}));
 }

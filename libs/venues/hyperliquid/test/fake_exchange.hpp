@@ -15,6 +15,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -67,14 +68,18 @@ public:
 
     // 测试可以先看一眼请求，返回非空就用它当回答，不走下面的默认逻辑。
     std::function<std::optional<Reply>(const json& request)> hook;
-    // 返回 true 时先压着这个下单请求不处理，过一会儿再问。
-    std::function<bool()> hold_order;
+    // 返回 true 时先压着这个请求不处理，过一会儿再问。参数是动作，或者查询的正文。
+    std::function<bool(const json& request)> hold;
+    // 返回 true 就拒绝这个订阅，参数是频道名。
+    std::function<bool(const std::string& type)> deny;
     std::int64_t chain_ms = now_ms();
+    std::optional<std::int64_t> rest_ms;       // REST 节点走到的时间，空就是没有落后
     std::map<std::string, User> users;         // 按查询地址
     std::map<std::string, std::string> agents; // API 钱包 → 主账户
     std::map<std::string, std::string> subs;   // 子账户 → 主账户
     std::set<std::int64_t> quiet;              // 没有成交的分钟（开盘毫秒）
     std::int64_t oldest_bar = 0;               // 比这更早的 K 线没有
+    std::string more_coins;                    // 品种表里另外加的，例如 ,{"name":…}
     std::vector<json> actions;                 // 收到的全部交易动作，加上 user 和 expiresAfter
     std::vector<std::uint64_t> nonces;         // 每个 order 动作的编号
     std::vector<json> infos;                   // 收到的全部查询
@@ -88,11 +93,13 @@ public:
     // ---- 行情 ----
     // 每分钟的价格都不同，漏一根、错一根都看得出来
     static std::int64_t close_of(std::int64_t open_ms) { return 46'000 + open_ms / 60'000 % 500; }
-    json candle(const std::string& coin, std::int64_t open_ms) const {
+    // 还没走完的那一分钟，价格和量都和走完之后的不一样，误当成收盘的线就看得出来。
+    json candle(const std::string& coin, std::int64_t open_ms,
+                const char* partial = nullptr) const {
         std::int64_t from = open_ms;
         while (quiet.contains(from))
             from -= 60'000;
-        const std::string c = std::to_string(close_of(from)) + ".0";
+        const std::string c = std::to_string(close_of(from) + (partial ? 7 : 0)) + ".0";
         const bool flat = from != open_ms;
         return {{"t", open_ms},
                 {"T", open_ms + 59'999},
@@ -102,7 +109,9 @@ public:
                 {"c", c},
                 {"h", c},
                 {"l", c},
-                {"v", flat ? "0.0" : "1.5"},
+                {"v", flat      ? "0.0"
+                      : partial ? partial
+                                : "1.5"},
                 {"n", flat ? 0 : 7}};
     }
     void bbo(const std::string& coin = "BTC") {
@@ -167,6 +176,11 @@ public:
     }
     void finish(const std::string& user, json& o, const std::string& status) {
         o["status"] = status;
+        o["statusTimestamp"] = now_ms();
+        push_order(user, o);
+    }
+    void push_order(const std::string& user, json o) {
+        o["order"].erase("reduceOnly"); // 推送里没有这个字段，查单才有
         push("orderUpdates", user, json::array({o}));
     }
 
@@ -188,6 +202,13 @@ public:
         return static_cast<int>(std::ranges::count_if(
             sessions_, [&](const auto& s) { return s->subs.contains(channel + "/" + key); }));
     }
+    int pings(const std::string& channel, const std::string& key) const {
+        int n = 0;
+        for (const auto& s : sessions_)
+            if (s->subs.contains(channel + "/" + key))
+                n += s->pings;
+        return n;
+    }
     void drop(const std::string& channel, const std::string& key) {
         for (const auto& s : std::vector(sessions_))
             if (s->subs.contains(channel + "/" + key))
@@ -201,6 +222,7 @@ private:
         asio::steady_timer wake;
         std::deque<std::string> out;
         std::set<std::string> subs;
+        int pings = 0;
         bool closed = false;
         Session(Stream s, asio::io_context& io) : ws(std::move(s)), wake(io) {}
         void send(std::string text) {
@@ -224,8 +246,7 @@ private:
                 co_return;
             }
             const json body = json::parse(req.body());
-            while (hold_order && body.contains("action") && body["action"]["type"] == "order" &&
-                   hold_order()) {
+            while (hold && hold(body.contains("action") ? body["action"] : body)) {
                 asio::steady_timer pause(io_, std::chrono::milliseconds(1));
                 co_await pause.async_wait(use_awaitable);
             }
@@ -252,12 +273,19 @@ private:
                 co_await session->ws.async_read(b, use_awaitable);
                 const json m = json::parse(beast::buffers_to_string(b.data()));
                 if (m["method"] == "ping") {
+                    ++session->pings;
                     session->send(R"({"channel":"pong"})");
                     continue;
                 }
                 const json& sub = m["subscription"];
                 const std::string type = sub["type"],
                                   key = sub.contains("user") ? sub["user"] : sub["coin"];
+                if (deny && deny(type)) {
+                    session->send(json{{"channel", "error"},
+                                       {"data", "Cannot track more than 10 total users."}}
+                                      .dump());
+                    continue;
+                }
                 session->subs.insert(type + "/" + key);
                 session->send(json{{"channel", "subscriptionResponse"}, {"data", m}}.dump());
                 if (type == "userFills") {
@@ -380,7 +408,8 @@ private:
                {"sz", o["s"]},
                {"oid", ++last_oid_},
                {"timestamp", now_ms()},
-               {"origSz", o["s"]}};
+               {"origSz", o["s"]},
+               {"reduceOnly", o["r"]}};
         const std::string cloid = o.value("c", "");
         if (!cloid.empty())
             r["cloid"] = cloid;
@@ -398,19 +427,21 @@ private:
     std::string info_reply(const json& q) {
         const std::string type = q["type"];
         if (type == "meta")
-            return R"({"universe":[{"name":"BTC","szDecimals":5,"maxLeverage":40},)"
-                   R"({"name":"ETH","szDecimals":4,"maxLeverage":25},)"
-                   R"({"name":"SOL","szDecimals":2,"maxLeverage":20}]})";
+            return std::string(R"({"universe":[{"name":"BTC","szDecimals":5,"maxLeverage":40},)"
+                               R"({"name":"ETH","szDecimals":4,"maxLeverage":25},)"
+                               R"({"name":"SOL","szDecimals":2,"maxLeverage":20})") +
+                   more_coins + "]}";
         if (type == "candleSnapshot") {
             const json& req = q["req"];
-            const std::int64_t minute = 60'000, newest = chain_ms / minute * minute;
+            const std::int64_t minute = 60'000,
+                               newest = rest_ms.value_or(chain_ms) / minute * minute;
             json out = json::array();
             std::int64_t last = newest; // 末尾没有成交的分钟，真的交易所要等下一笔成交才补
             while (quiet.contains(last))
                 last -= minute;
             for (std::int64_t t = std::max(req["startTime"].get<std::int64_t>(), oldest_bar);
                  t <= std::min(req["endTime"].get<std::int64_t>(), last); t += minute)
-                out.push_back(candle(req["coin"], t));
+                out.push_back(candle(req["coin"], t, t == newest ? "0.3" : nullptr));
             return out.dump();
         }
         if (type == "fundingHistory") {

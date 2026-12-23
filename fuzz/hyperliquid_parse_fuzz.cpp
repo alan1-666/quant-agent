@@ -1,6 +1,7 @@
 // Hyperliquid 的帧和 REST 正文：随便什么输入，只许抛 ParseError，不许崩，不许放出不合理的价格。
 #include <cstdint>
 #include <cstdlib>
+#include <string>
 #include <string_view>
 #include <variant>
 
@@ -64,14 +65,21 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
             check(x.price > 0 && x.qty > 0 && x.time_ms > 0);
     });
     attempt([&] { (void)account.exchange(text); });
-    attempt([&] { (void)account.account(text, universe); });
-    attempt([&] { (void)account.universe(text); });
+    attempt([&] {
+        for (const auto& p : account.account(text, universe).positions)
+            check(p.qty != 0 || !p.problem.empty()); // 数量是 0 的一定写了原因
+    });
+    attempt([&] {
+        std::string unknown;
+        (void)account.open_orders(text, universe, unknown);
+    });
+    attempt([&] { check(!account.universe(text).empty()); });
     attempt([&] { (void)account.order_status(text, universe); });
     attempt([&] { (void)account.funding(text); });
     attempt([&] { check(account.actions_left(text) >= 0); });
     attempt([&] {
         const auto [bid, ask] = account.top_of_book(text, 1);
-        check(bid > 0 && ask > bid);
+        check(bid >= 0 && ask >= 0 && (ask == 0 || ask > bid));
     });
     return 0;
 }

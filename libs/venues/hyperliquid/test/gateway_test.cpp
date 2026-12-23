@@ -154,10 +154,17 @@ protected:
                 s = m.state;
         return s;
     }
+    // 场所级的状态报过几次。单个品种的状态另算，行情一到它自己会变
+    auto venue_reports() const {
+        return std::ranges::count(sink.get<MdStatus>(), 0u, &MdStatus::instrument_id);
+    }
     bool bbo_flowing() { // 每等一会儿推一次，网关才知道交易所的时间
         if (now_ms() - last_bbo_ > 20) {
             last_bbo_ = now_ms();
             ex.bbo();
+            // K 线的推送只到一半：真的交易所也会漏掉一分钟里最后几笔
+            if (!ex.quiet.contains(minute()))
+                ex.push("candle", "BTC", ex.candle("BTC", minute(), "0.2"));
         }
         return true;
     }
@@ -213,6 +220,15 @@ protected:
             return !all.empty() && all.back() == s;
         });
     }
+    // 边等边让交易所的时间往前走。只拨一次不行：网关可能先看到拨过的时间、后收到结束的推送，
+    // 那就再也等不到「又走了 2 秒」
+    [[nodiscard]] bool wait_canceled_while_chain_moves(std::uint64_t cl_id) {
+        return wait([&] {
+            ex.chain_ms += 20;
+            const auto all = statuses(cl_id);
+            return !all.empty() && all.back() == OrderStatus::Canceled;
+        });
+    }
     // 让网关再走几圈，确认没有多余的回报：等它再答一次快照，此前的都处理完了
     [[nodiscard]] bool settle(std::uint32_t account = 1) {
         const std::uint64_t id = ++fence_;
@@ -222,6 +238,42 @@ protected:
             return std::ranges::any_of(
                 all, [&](const auto& a) { return a.snapshot_id == static_cast<std::int64_t>(id); });
         });
+    }
+    int asked(const std::string& type) const {
+        return static_cast<int>(
+            std::ranges::count_if(ex.infos, [&](const json& q) { return q["type"] == type; }));
+    }
+    // 之后至少又查了 n 次
+    [[nodiscard]] bool wait_asked(const std::string& type, int n) {
+        const int before = asked(type);
+        return wait([&] { return asked(type) >= before + n; });
+    }
+    std::string metrics() const {
+        std::string out;
+        gw->write_metrics(out);
+        return out;
+    }
+    double metric(const std::string& name) const {
+        const std::string text = metrics(),
+                          key = "quant_gateway_" + name + "{venue=\"hyperliquid\"} ";
+        const auto at = text.find(key);
+        return at == text.npos ? -1 : std::stod(text.substr(at + key.size()));
+    }
+    // 直接放进交易所的一张单，不推送
+    json& exchange_order(std::uint64_t cl_id, std::int64_t time_ms, bool reduce_only = false) {
+        ex.users[user].orders.push_back({{"order",
+                                          {{"coin", "BTC"},
+                                           {"side", "B"},
+                                           {"limitPx", "46367.0"},
+                                           {"sz", "0.001"},
+                                           {"oid", 70 + cl_id},
+                                           {"timestamp", time_ms},
+                                           {"origSz", "0.001"},
+                                           {"reduceOnly", reduce_only},
+                                           {"cloid", cloid_of(cl_id)}}},
+                                         {"status", "open"},
+                                         {"statusTimestamp", time_ms}});
+        return ex.users[user].orders.back();
     }
     void expect_contiguous(std::int64_t upto_ms) const {
         const auto bars = sink.get<Kline>();
@@ -259,7 +311,6 @@ TEST_F(HyperliquidGateway, BackfillThenLiveWithoutGapOrDuplicate) {
     const std::size_t before = sink.get<Kline>().size();
     // 过了整点但不到 1 秒：还不算收盘
     ex.chain_ms = minute() + kMinuteMs + 900;
-    ex.push("candle", "BTC", ex.candle("BTC", minute()));
     const std::size_t asked = ex.infos.size();
     ex.bbo();
     ASSERT_TRUE(wait([&] { return sink.get<Bbo>().back().exch_ts == ex.chain_ms * 1'000'000; }));
@@ -308,12 +359,130 @@ TEST_F(HyperliquidGateway, ReconnectFillsMissedBars) {
                sink.get<Kline>().back().open_time_ns == (minute() - kMinuteMs) * 1'000'000;
     }));
     expect_contiguous(minute());
-    std::string metrics;
-    gw->write_metrics(metrics);
-    EXPECT_NE(
-        metrics.find("quant_gateway_reconnects_total{venue=\"hyperliquid\",stream=\"market\"} "),
-        std::string::npos);
-    EXPECT_EQ(metrics.find("stream=\"market\"} 0\n"), std::string::npos);
+    // 断线期间收盘的都算补的，哪怕最后一根才收盘 1.5 秒；连上之后收盘的不算
+    EXPECT_EQ(sink.get<Kline>().back().backfill, 1u);
+    const std::size_t before = sink.get<Kline>().size();
+    ex.chain_ms += kMinuteMs;
+    ASSERT_TRUE(wait([&] { return sink.get<Kline>().size() == before + 1; }));
+    EXPECT_EQ(sink.get<Kline>().back().backfill, 0u);
+    const std::string text = metrics(), name = "quant_gateway_reconnects_total{venue=";
+    EXPECT_NE(text.find(name + "\"hyperliquid\",stream=\"market\"} "), std::string::npos);
+    EXPECT_EQ(text.find("stream=\"market\"} 0\n"), std::string::npos);
+}
+
+// 查询的节点比推送慢：一分钟过完了，它给的这一分钟还是半根。不能当收盘的线发出去。
+TEST_F(HyperliquidGateway, HalfBarFromLaggingNodeIsHeldBack) {
+    ex.chain_ms = minute() + 30'000;
+    start(config(0));
+    ASSERT_TRUE(wait_ok());
+    const std::size_t before = sink.get<Kline>().size();
+    const std::int64_t m = minute();
+    auto expect_real_bar = [&](std::size_t n) {
+        ASSERT_TRUE(wait([&] { return sink.get<Kline>().size() == n; }));
+        EXPECT_EQ(sink.get<Kline>().back().volume, 150'000);
+        EXPECT_FALSE(logged("不一样")) << logs();
+    };
+    // 推送里已经有下一分钟的线，回答里没有
+    ex.rest_ms = m + 59'000;
+    ex.chain_ms = m + kMinuteMs + 4'000;
+    ASSERT_TRUE(wait_asked("candleSnapshot", 2));
+    EXPECT_EQ(sink.get<Kline>().size(), before);
+    EXPECT_TRUE(logged("REST 比推送旧"));
+    ex.rest_ms.reset();
+    expect_real_bar(before + 1);
+
+    // 下一分钟没有成交，但推送里这一分钟的量已经比回答里的大
+    ex.quiet = {m + 2 * kMinuteMs};
+    ex.push("candle", "BTC", ex.candle("BTC", m + kMinuteMs));
+    ex.rest_ms = m + kMinuteMs + 59'000;
+    ex.chain_ms = m + 2 * kMinuteMs + 4'000;
+    ASSERT_TRUE(wait_asked("candleSnapshot", 2));
+    EXPECT_EQ(sink.get<Kline>().size(), before + 1);
+    ex.rest_ms.reset();
+    ex.quiet.clear();
+    expect_real_bar(before + 2);
+    expect_contiguous(m + 2 * kMinuteMs);
+}
+
+// 启动（或重连）时刚好赶上一分钟收盘，查询的节点又慢：最后那半根也不能放
+TEST_F(HyperliquidGateway, HalfBarAtStartIsHeldBack) {
+    const std::int64_t m = minute();
+    ex.chain_ms = m + kMinuteMs + 2'000;
+    ex.quiet = {m + kMinuteMs}; // 新的一分钟还没有成交，推送里看不出节点慢
+    ex.rest_ms = m + 59'000;
+    start(config(0));
+    ASSERT_TRUE(wait_ok());
+    expect_contiguous(m);
+    ex.rest_ms.reset();
+    ex.quiet.clear();
+    ASSERT_TRUE(wait([&] { return sink.get<Kline>().back().open_time_ns == m * 1'000'000; }));
+    EXPECT_EQ(sink.get<Kline>().back().volume, 150'000);
+    expect_contiguous(m + kMinuteMs);
+}
+
+// 哪一边都还没有下一分钟的线：分不出是没有成交还是节点慢，过了收盘 3 秒才认
+TEST_F(HyperliquidGateway, LastBarWithoutNewerOneWaitsThreeSeconds) {
+    ex.chain_ms = minute() + 30'000;
+    start(config(0));
+    ASSERT_TRUE(wait_ok());
+    const std::int64_t m = minute() + kMinuteMs; // 这一分钟推送全程连着
+    ex.chain_ms = m + 1'500;
+    ASSERT_TRUE(
+        wait([&] { return sink.get<Kline>().back().open_time_ns / 1'000'000 == m - kMinuteMs; }));
+    const std::size_t before = sink.get<Kline>().size();
+    ex.quiet = {m + kMinuteMs};
+    ex.hook = [&](const json& q) -> std::optional<FakeExchange::Reply> {
+        if (q["type"] != "candleSnapshot")
+            return {};
+        return FakeExchange::Reply{.body = json::array({ex.candle("BTC", m)}).dump()};
+    };
+    const int before_asked = asked("candleSnapshot");
+    ex.chain_ms = m + kMinuteMs + 2'900;
+    ASSERT_TRUE(wait([&] { return sink.get<Bbo>().back().exch_ts == ex.chain_ms * 1'000'000; }));
+    // 盘口每 20 毫秒推一次，60 次之后早就过了两次拉取之间的 1 秒
+    ASSERT_TRUE(
+        wait([&, seen = sink.get<Bbo>().size()] { return sink.get<Bbo>().size() > seen + 60; }));
+    EXPECT_EQ(sink.get<Kline>().size(), before);
+    EXPECT_EQ(asked("candleSnapshot"), before_asked); // 早去也认定不了，不白费额度
+    ex.chain_ms += 200;
+    ASSERT_TRUE(wait([&] { return sink.get<Kline>().size() == before + 1; }));
+    EXPECT_EQ(sink.get<Kline>().back().volume, 150'000);
+}
+
+// 推送里见过成交的分钟，REST 再怎么慢也不能自己补一根平线：发出去就改不回来了
+TEST_F(HyperliquidGateway, NoInventedFlatBarWhenPushSawTrades) {
+    ex.chain_ms = minute() + 30'000;
+    start(config(0));
+    ASSERT_TRUE(wait_ok());
+    const std::size_t before = sink.get<Kline>().size();
+    const std::int64_t m = minute();
+    ex.hook = [&](const json& q) -> std::optional<FakeExchange::Reply> {
+        if (q["type"] != "candleSnapshot")
+            return {};
+        return FakeExchange::Reply{
+            .body = json::array({ex.candle("BTC", m - kMinuteMs)}).dump()}; // 停在上一分钟
+    };
+    ex.chain_ms = m + kMinuteMs + 20'000; // 下一分钟的推送也来了
+    ASSERT_TRUE(wait_asked("candleSnapshot", 2));
+    EXPECT_EQ(sink.get<Kline>().size(), before);
+    ex.hook = {};
+    ASSERT_TRUE(wait([&] { return sink.get<Kline>().size() == before + 1; }));
+    EXPECT_EQ(sink.get<Kline>().back().volume, 150'000);
+    EXPECT_FALSE(logged("不一样")) << logs();
+}
+
+// 订阅被拒一次（例如这个 IP 订阅的用户满了），名额空出来之后要自己恢复
+TEST_F(HyperliquidGateway, RejectedSubscriptionIsRetried) {
+    std::set<std::string> denied;
+    ex.deny = [&](const std::string& type) {
+        return (type == "orderUpdates" || type == "candle") && denied.insert(type).second;
+    };
+    start(config());
+    ASSERT_TRUE(wait_ok());
+    EXPECT_EQ(denied.size(), 2u);
+    EXPECT_TRUE(logged("Cannot track more than 10"));
+    EXPECT_EQ(ex.subscribed("orderUpdates", user), 1);
+    EXPECT_EQ(ex.subscribed("userFills", user), 1); // 已经确认的不重发，连接也没换
 }
 
 TEST_F(HyperliquidGateway, TwoInstruments) {
@@ -362,15 +531,13 @@ TEST_F(HyperliquidGateway, ChangedBarIsCountedNotReemitted) {
         json a = ex.candle("BTC", minute() - 2 * kMinuteMs),
              b = ex.candle("BTC", minute() - kMinuteMs);
         a["v"] = "9.0";
-        return FakeExchange::Reply{.body = json::array({a, b}).dump()};
+        return FakeExchange::Reply{
+            .body = json::array({a, b, ex.candle("BTC", minute(), "0.3")}).dump()};
     };
     ex.chain_ms = minute() + kMinuteMs + 1'500;
     ASSERT_TRUE(wait([&] { return sink.get<Kline>().size() == before + 1; }));
     ASSERT_TRUE(wait([&] { return logged("不一样"); }));
-    std::string metrics;
-    gw->write_metrics(metrics);
-    EXPECT_NE(metrics.find("quant_gateway_bar_conflicts_total{venue=\"hyperliquid\"} 1\n"),
-              std::string::npos);
+    EXPECT_EQ(metric("bar_conflicts_total"), 1);
 }
 
 TEST_F(HyperliquidGateway, MissingHistoryIsReportedNotHidden) {
@@ -514,14 +681,24 @@ TEST_F(HyperliquidGateway, PostOnlyRestsThenFillsInParts) {
     EXPECT_TRUE(r.is_maker);
     EXPECT_EQ(r.instrument_id, kBtc);
 
-    std::string metrics;
-    gw->write_metrics(metrics);
-    EXPECT_NE(
-        metrics.find("quant_gateway_command_to_wire_seconds_count{venue=\"hyperliquid\"} 1\n"),
-        std::string::npos);
-    EXPECT_NE(
-        metrics.find("quant_gateway_order_round_trip_seconds_count{venue=\"hyperliquid\"} 1\n"),
-        std::string::npos);
+    EXPECT_EQ(metric("command_to_wire_seconds_count"), 1);
+    EXPECT_EQ(metric("order_round_trip_seconds_count"), 1);
+}
+
+// 等死人开关设好的时间也算在「收到命令 → 写出去」里
+TEST_F(HyperliquidGateway, CommandToWireIncludesDeadManWait) {
+    start(config());
+    ASSERT_TRUE(wait_ok());
+    std::int64_t since = 0;
+    ex.hold = [&](const json& q) {
+        if (q["type"] != "scheduleCancel")
+            return false;
+        since = since ? since : now_ms();
+        return now_ms() - since < 300;
+    };
+    send(Cmd::New, request(7));
+    ASSERT_TRUE(wait_status(7, New));
+    EXPECT_GE(metric("command_to_wire_seconds_sum"), 0.29);
 }
 
 TEST_F(HyperliquidGateway, IocFullPartialAndNone) {
@@ -540,19 +717,8 @@ TEST_F(HyperliquidGateway, IocFullPartialAndNone) {
     ex.hook = [&](const json& q) -> std::optional<FakeExchange::Reply> {
         if (q["type"] != "order")
             return {};
-        const std::string cloid = q["orders"][0]["c"];
-        ex.users[user].orders.push_back({{"order",
-                                          {{"coin", "BTC"},
-                                           {"side", "B"},
-                                           {"limitPx", "46367.0"},
-                                           {"sz", "0.001"},
-                                           {"oid", 77},
-                                           {"timestamp", now_ms()},
-                                           {"origSz", "0.001"},
-                                           {"cloid", cloid}}},
-                                         {"status", "open"},
-                                         {"statusTimestamp", now_ms()}});
-        ex.fill(user, cloid, "0.0003", false);
+        exchange_order(2, now_ms());
+        ex.fill(user, cloid_of(2), "0.0003", false);
         ex.finish(user, ex.users[user].orders.back(), "filled");
         return FakeExchange::Reply{
             .body = R"({"status":"ok","response":{"type":"order","data":{"statuses":[)"
@@ -627,7 +793,9 @@ TEST_F(HyperliquidGateway, CancelWaitsForInFlightOrder) {
     start(config());
     ASSERT_TRUE(wait_ok());
     int asked = 0;
-    ex.hold_order = [&] {
+    ex.hold = [&](const json& q) {
+        if (q["type"] != "order")
+            return false;
         if (++asked == 1)
             send(Cmd::Cancel, request(7));
         return asked < 50; // 压得够久：撤单要是抢着发，会先到
@@ -636,6 +804,39 @@ TEST_F(HyperliquidGateway, CancelWaitsForInFlightOrder) {
     ASSERT_TRUE(wait_status(7, Canceled));
     EXPECT_EQ(statuses(7), (Statuses{New, Canceled}));
     EXPECT_EQ(ex.count("cancelByCloid"), 1);
+}
+
+// 撤单成功了，撤销的推送却没来：自己去查
+TEST_F(HyperliquidGateway, CancelWithoutPushIsLookedUp) {
+    start(config());
+    ASSERT_TRUE(wait_ok());
+    send(Cmd::New, request(7));
+    ASSERT_TRUE(wait_status(7, New));
+    ex.push_updates = false;
+    send(Cmd::Cancel, request(7));
+    ASSERT_TRUE(wait([&] { return ex.count("cancelByCloid") == 1; }));
+    ex.push_updates = true; // 只是那一条丢了
+    ASSERT_TRUE(wait_status(7, Canceled));
+    EXPECT_EQ(statuses(7), (Statuses{New, Canceled}));
+    EXPECT_EQ(ex.count("cancelByCloid"), 1);
+}
+
+// 下单结果不明时撤单，交易所说没有这张单：可能还在路上，不能就此认定它不在了
+TEST_F(HyperliquidGateway, CancelOfUnknownOrderKeepsTryingWhileItMayLand) {
+    start(config());
+    ASSERT_TRUE(wait_ok());
+    ex.hook = [&](const json& q) -> std::optional<FakeExchange::Reply> {
+        if (q["type"] != "order")
+            return {};
+        return FakeExchange::Reply{.status = 502, .body = "bad gateway"};
+    };
+    send(Cmd::New, request(7));
+    ASSERT_TRUE(wait([&] { return logged("结果不明 7"); }));
+    send(Cmd::Cancel, request(7));
+    ASSERT_TRUE(wait([&] { return ex.count("cancelByCloid") == 1; }));
+    exchange_order(7, now_ms()); // 这时候才到
+    ASSERT_TRUE(wait_status(7, Canceled));
+    EXPECT_EQ(statuses(7), Statuses{Canceled}); // 中间没有报过「没有这张单」
 }
 
 // 还在排队（等死人开关设好）的时候就撤了：根本不发出去
@@ -718,6 +919,148 @@ TEST_F(HyperliquidGateway, ExchangeRejects) {
     EXPECT_FALSE(logged("signature"));
 }
 
+// 动作额度快用完时只许减仓，留着撤单和平仓
+TEST_F(HyperliquidGateway, LowActionQuotaAllowsOnlyReducing) {
+    ex.hook = [&](const json& q) -> std::optional<FakeExchange::Reply> {
+        if (q["type"] != "userRateLimit")
+            return {};
+        return FakeExchange::Reply{
+            .body = R"({"nRequestsUsed":9900,"nRequestsCap":10005,"nRequestsSurplus":0})"};
+    };
+    start(config());
+    ASSERT_TRUE(wait_ok());
+    ASSERT_TRUE(wait([&] { return logged("动作额度只剩 105 次"); }));
+    send(Cmd::New, request(1, OrderKind::Ioc));
+    ASSERT_TRUE(wait_status(1, Rejected));
+    OrderRequest reduce = request(2, OrderKind::Ioc);
+    reduce.reduce_only = true;
+    send(Cmd::New, reduce);
+    ASSERT_TRUE(wait_status(2, Filled));
+    EXPECT_EQ(ex.count("order"), 1);
+}
+
+// ---- 只减仓的单被交易所缩小 ----
+//
+// 持仓变小时，交易所直接把只减仓单的剩余数量改小，不产生成交。主网的真实例子（12-24 查到）：
+// 单 603966806806，origSz 0.12071、sz 0.04347、reduceOnlyCanceled，一笔成交都没有。
+
+TEST_F(HyperliquidGateway, ShrunkReduceOnlyOrderStillEnds) {
+    start(config());
+    ASSERT_TRUE(wait_ok());
+    OrderRequest r = request(7);
+    r.reduce_only = true;
+    send(Cmd::New, r);
+    ASSERT_TRUE(wait_status(7, New));
+    json& o = *ex.order(user, cloid_of(7));
+    ex.push_updates = false; // 真的成交了 0.0002，推送丢了
+    ex.fill(user, cloid_of(7), "0.0002");
+    ex.push_updates = true;
+    const json fill = ex.users[user].fills.back();
+    ex.users[user].fills.clear(); // 查询的节点也还没有
+    o["order"]["sz"] = "0.0004";  // 另外 0.0004 是被缩掉的
+    ex.chain_ms = now_ms();
+    ex.finish(user, o, "reduceOnlyCanceled");
+    // 交易所的时间还没走过 2 秒：查不到不等于没有，不能就此认定
+    ASSERT_TRUE(wait_asked("userFillsByTime", 2));
+    EXPECT_EQ(statuses(7), Statuses{New});
+    ex.users[user].fills.push_back(fill);
+    ex.chain_ms = now_ms() + 2'100;
+    ASSERT_TRUE(wait_status(7, Canceled));
+    EXPECT_EQ(statuses(7), (Statuses{New, PartiallyFilled, Canceled}));
+    EXPECT_EQ(reports(7)[1].fill_qty, 20);
+}
+
+// 缩小之后还挂着：查实一次就行，不能一直查，会把限频额度占光
+TEST_F(HyperliquidGateway, ShrunkRestingOrderIsCheckedOnce) {
+    start(config());
+    ASSERT_TRUE(wait_ok());
+    OrderRequest r = request(7);
+    r.reduce_only = true;
+    send(Cmd::New, r);
+    ASSERT_TRUE(wait_status(7, New));
+    json& o = *ex.order(user, cloid_of(7));
+    o["order"]["sz"] = "0.0004";
+    ex.push_order(user, o);
+    ASSERT_TRUE(wait_asked("userFillsByTime", 1));
+    ex.chain_ms = now_ms() + 5'000;
+    ASSERT_TRUE(wait([&] { return logged("被交易所缩小了"); }));
+    const int before = asked("userFillsByTime");
+    ex.push_order(user, o); // 再推一遍同样的
+    send(Cmd::Query, {.cl_id = 7, .instrument_id = kBtc});
+    ASSERT_TRUE(wait([&] { return statuses(7).size() == 2; })); // core 问了就答
+    ASSERT_TRUE(settle());
+    EXPECT_EQ(asked("userFillsByTime"), before);
+    ex.fill(user, cloid_of(7), "0.0001");
+    ASSERT_TRUE(wait_status(7, PartiallyFilled));
+    send(Cmd::Cancel, r);
+    ASSERT_TRUE(wait_canceled_while_chain_moves(7));
+    EXPECT_EQ(statuses(7), (Statuses{New, New, PartiallyFilled, Canceled}));
+}
+
+// 挂着的时候认定「是缩掉的」可能认错：成交查得特别慢。结束时要从头再核一遍，不能就少报一笔
+TEST_F(HyperliquidGateway, ShrinkIsCheckedAgainWhenTheOrderEnds) {
+    start(config());
+    ASSERT_TRUE(wait_ok());
+    OrderRequest r = request(7);
+    r.reduce_only = true;
+    send(Cmd::New, r);
+    ASSERT_TRUE(wait_status(7, New));
+    json& o = *ex.order(user, cloid_of(7));
+    auto& fills = ex.users[user].fills;
+    ex.push_updates = false;
+    ex.fill(user, cloid_of(7), "0.0006");
+    ex.push_updates = true;
+    const json late = std::exchange(fills, {});
+    ex.push_order(user, o);
+    ASSERT_TRUE(wait([&] {
+        ex.chain_ms += 20;
+        return logged("被交易所缩小了");
+    }));
+    for (const auto& f : late) // 其实是成交，这时候才到
+        fills.push_back(f);
+    ex.push_fills(user, late);
+    ASSERT_TRUE(wait_status(7, PartiallyFilled));
+    ex.push_updates = false;
+    ex.fill(user, cloid_of(7), "0.0001"); // 这一笔的推送丢了
+    ex.push_updates = true;
+    ex.finish(user, o, "canceled");
+    ASSERT_TRUE(wait_status(7, Canceled));
+    EXPECT_EQ(statuses(7), (Statuses{New, PartiallyFilled, PartiallyFilled, Canceled}));
+    EXPECT_EQ(reports(7)[2].fill_qty, 10);
+}
+
+// 只减仓的吃单比持仓大：官方报 filled、剩余 0，实际只成交了持仓那么多
+TEST_F(HyperliquidGateway, ReduceOnlyIocLargerThanPosition) {
+    start(config());
+    ASSERT_TRUE(wait_ok());
+    bool lost = false;
+    ex.hook = [&](const json& q) -> std::optional<FakeExchange::Reply> {
+        if (q["type"] != "order")
+            return {};
+        const auto id = *cl_id_of(q["orders"][0]["c"].get<std::string>());
+        json& o = exchange_order(id, now_ms(), true);
+        ex.fill(user, cloid_of(id), "0.0003", false);
+        o["order"]["sz"] = "0.0";
+        ex.finish(user, o, "filled"); // 推送比下单的回答先到
+        if (lost)
+            return FakeExchange::Reply{.drop = true};
+        return FakeExchange::Reply{
+            .body = R"({"status":"ok","response":{"type":"order","data":{"statuses":[)"
+                    R"({"filled":{"totalSz":"0.0003","avgPx":"46367.0","oid":77}}]}}})"};
+    };
+    OrderRequest r = request(1, OrderKind::Ioc);
+    r.reduce_only = true;
+    send(Cmd::New, r);
+    ASSERT_TRUE(wait_status(1, Canceled)); // 回答里有准确的成交总数，不用再查
+    EXPECT_EQ(statuses(1), (Statuses{PartiallyFilled, Canceled}));
+    lost = true;
+    r.cl_id = 2;
+    send(Cmd::New, r);
+    ASSERT_TRUE(wait_status(2, PartiallyFilled));
+    ASSERT_TRUE(wait_canceled_while_chain_moves(2));
+    EXPECT_EQ(statuses(2), (Statuses{PartiallyFilled, Canceled}));
+}
+
 // ---- 结果不明 ----
 
 TEST_F(HyperliquidGateway, LostAnswerThenQueryFindsOrder) {
@@ -727,19 +1070,7 @@ TEST_F(HyperliquidGateway, LostAnswerThenQueryFindsOrder) {
     ex.hook = [&](const json& q) -> std::optional<FakeExchange::Reply> {
         if (q["type"] != "order")
             return {};
-        ex.hook = {}; // 只这一次：单子受理了，但回答丢了
-        const std::string cloid = q["orders"][0]["c"];
-        ex.users[user].orders.push_back({{"order",
-                                          {{"coin", "BTC"},
-                                           {"side", "B"},
-                                           {"limitPx", "46367.0"},
-                                           {"sz", "0.001"},
-                                           {"oid", 77},
-                                           {"timestamp", now_ms()},
-                                           {"origSz", "0.001"},
-                                           {"cloid", cloid}}},
-                                         {"status", "open"},
-                                         {"statusTimestamp", now_ms()}});
+        exchange_order(7, now_ms()); // 单子受理了，但回答丢了
         return FakeExchange::Reply{.drop = true};
     };
     send(Cmd::New, request(7));
@@ -772,11 +1103,7 @@ TEST_F(HyperliquidGateway, NotFoundOnlyAfterOrderCanNoLongerLand) {
     ex.chain_ms = expires; // 交易所的时间还没过：可能还在路上，不能说没有
     ASSERT_TRUE(wait([&] { return sink.get<Bbo>().back().exch_ts == expires * 1'000'000; }));
     send(Cmd::Query, request(7));
-    auto asked = [&] {
-        return std::ranges::count_if(ex.infos,
-                                     [](const json& q) { return q["type"] == "orderStatus"; });
-    };
-    ASSERT_TRUE(wait([&] { return asked() >= 2; }));
+    ASSERT_TRUE(wait_asked("orderStatus", 2));
     EXPECT_TRUE(sink.get<NotFound>().empty());
     ex.chain_ms = expires + 2'001;
     ASSERT_TRUE(wait([&] { return !sink.get<NotFound>().empty(); }));
@@ -788,33 +1115,55 @@ TEST_F(HyperliquidGateway, NotFoundOnlyAfterOrderCanNoLongerLand) {
     EXPECT_EQ(ex.count("order"), 1);
 }
 
-// 上一次运行留下的单：网关没见过，查得到就把成交和结果都补出来
+// 上一次运行留下的单：网关没见过，查得到就把成交和结果都补出来。
+// 查单的命令只保证有编号和品种，委托多少要看交易所的回答。
 TEST_F(HyperliquidGateway, QueryOrderFromPreviousRun) {
     Config c = config();
     ex.push_updates = false;
-    ex.users[user].orders.push_back({{"order",
-                                      {{"coin", "BTC"},
-                                       {"side", "B"},
-                                       {"limitPx", "46367.0"},
-                                       {"sz", "0.001"},
-                                       {"oid", 77},
-                                       {"timestamp", now_ms() - 60'000},
-                                       {"origSz", "0.001"},
-                                       {"cloid", cloid_of(3)}}},
-                                     {"status", "open"},
-                                     {"statusTimestamp", now_ms()}});
-    ex.fill(user, cloid_of(3), "0.0004");
-    ex.users[user].fills.back()["time"] = now_ms() - 50'000;
+    auto old_fill = [&](std::uint64_t id) {
+        ex.fill(user, cloid_of(id), "0.0002");
+        ex.users[user].fills.back()["time"] = now_ms() - 50'000;
+    };
+    exchange_order(3, now_ms() - 60'000);
+    old_fill(3);
+    old_fill(3);
     ex.finish(user, ex.users[user].orders.back(), "canceled");
+    exchange_order(4, now_ms() - 60'000, true); // 只减仓，成交 0.0002，又被缩掉 0.0003
+    old_fill(4);
+    ex.users[user].orders.back()["order"]["sz"] = "0.0005";
+    ex.finish(user, ex.users[user].orders.back(), "reduceOnlyCanceled");
+    exchange_order(5, now_ms() - 60'000); // 还挂着
     ex.push_updates = true;
     start(std::move(c));
     ASSERT_TRUE(wait_ok());
     ASSERT_TRUE(settle());
     EXPECT_TRUE(statuses(3).empty()); // 启动之前的成交不主动报
-    send(Cmd::Query, request(3));
+    auto query = [&](std::uint64_t id) { send(Cmd::Query, {.cl_id = id, .instrument_id = kBtc}); };
+    query(3);
+    query(4);
     ASSERT_TRUE(wait_status(3, Canceled));
-    EXPECT_EQ(statuses(3), (Statuses{PartiallyFilled, Canceled}));
-    send(Cmd::Query, request(4));
+    EXPECT_EQ(statuses(3), (Statuses{PartiallyFilled, PartiallyFilled, Canceled}));
+    EXPECT_EQ(reports(3)[0].fill_qty, 20);
+    ASSERT_TRUE(wait_canceled_while_chain_moves(4));
+    EXPECT_EQ(statuses(4), (Statuses{PartiallyFilled, Canceled}));
+
+    // 还没查到委托多少的时候，成交的推送先来了
+    std::int64_t filled_ms = 0;
+    ex.hold = [&](const json& q) {
+        if (q["type"] != "orderStatus")
+            return false;
+        if (filled_ms == 0) {
+            filled_ms = now_ms();
+            ex.fill(user, cloid_of(5), "0.0004");
+        }
+        return now_ms() - filled_ms < 100; // 压住回答，让推送一定先到
+    };
+    query(5);
+    ASSERT_TRUE(wait_status(5, PartiallyFilled));
+    ex.fill(user, cloid_of(5), "0.0006");
+    ASSERT_TRUE(wait_status(5, Filled));
+    EXPECT_EQ(statuses(5), (Statuses{New, PartiallyFilled, Filled}));
+    query(6);
     ASSERT_TRUE(wait([&] { return sink.get<NotFound>().size() == 1; }));
 }
 
@@ -857,17 +1206,20 @@ TEST_F(HyperliquidGateway, FillsDuringDisconnectAreRecovered) {
     EXPECT_EQ(reports(8).back().reason, RejectReason::InsufficientFunds);
 }
 
-// 没有挂着的单，所以没有别的查询顺带把它们补回来
+// 没有挂着的单，所以没有别的查询顺带把它们补回来。
+// 成交的时间比发现断线早：连接死了要过一会儿才知道，所以补的时候要往前多要一段
 TEST_F(HyperliquidGateway, ManualFillsDuringDisconnectAreRecovered) {
     start(config());
     ASSERT_TRUE(wait_ok());
+    const std::int64_t t0 = now_ms();
+    ASSERT_TRUE(wait([&] { return now_ms() > t0 + 500; })); // 这期间网关以为推送是好的
     ex.drop("userFills", user);
     for (int i = 1; i <= 40; ++i)
         ex.users[user].fills.push_back({{"coin", "BTC"},
                                         {"px", "46000.0"},
                                         {"sz", "0.1"},
                                         {"side", "A"},
-                                        {"time", now_ms()},
+                                        {"time", t0},
                                         {"oid", 9},
                                         {"crossed", true},
                                         {"fee", "0.01"},
@@ -907,7 +1259,133 @@ TEST_F(HyperliquidGateway, UnreadablePrivateFrameTriggersResync) {
     ASSERT_TRUE(wait_ok());
 }
 
+// 手工设的仓位止盈止损：数量是 0，状态多一种 triggered（字段照 12-24 主网公开账户的历史订单）。
+// 不归我们管，不能因为它把整帧丢掉，更不能让场所停下来
+TEST_F(HyperliquidGateway, ForeignTriggerOrdersAreIgnored) {
+    start(config());
+    ASSERT_TRUE(wait_ok());
+    send(Cmd::New, request(7));
+    ASSERT_TRUE(wait_status(7, New));
+    const json stop{{"order",
+                     {{"coin", "BTC"},
+                      {"side", "A"},
+                      {"limitPx", "46000.0"},
+                      {"sz", "0.0"},
+                      {"oid", 9},
+                      {"timestamp", now_ms()},
+                      {"origSz", "0.0"},
+                      {"cloid", nullptr}}},
+                    {"status", "triggered"},
+                    {"statusTimestamp", now_ms()}};
+    json ours = *ex.order(user, cloid_of(7));
+    ours["status"] = "canceled";
+    const auto before = venue_reports();
+    ex.push("orderUpdates", user, json::array({stop, ours}));
+    ASSERT_TRUE(wait_status(7, Canceled)); // 同一帧里我们自己的照常处理
+    EXPECT_EQ(venue_reports(), before);
+    EXPECT_EQ(metric("parse_errors_total"), 0);
+}
+
+// 断线期间的成交还没补完：不知道持仓对不对，不接新单
+TEST_F(HyperliquidGateway, NewOrdersAreRejectedUntilResynced) {
+    start(config());
+    ASSERT_TRUE(wait_ok());
+    ex.hold = [](const json& q) { return q["type"] == "userFillsByTime"; };
+    const int before = ex.server.accepted();
+    ex.drop("userFills", user);
+    ASSERT_TRUE(wait([&] { return venue_state() == State::Unavailable; }));
+    ASSERT_TRUE(wait([&] {
+        return ex.server.accepted() > before && ex.subscribed("userFills", user) == 1 &&
+               ex.subscribed("orderUpdates", user) == 1;
+    }));
+    send(Cmd::New, request(1, OrderKind::Ioc));
+    ASSERT_TRUE(wait_status(1, Rejected));
+    EXPECT_EQ(ex.count("order"), 0);
+    ex.hold = {};
+    ASSERT_TRUE(wait_ok());
+    send(Cmd::New, request(2, OrderKind::Ioc));
+    ASSERT_TRUE(wait_status(2, Filled));
+}
+
 // ---- 快照和全撤 ----
+
+// 等回答的时候又来了一次新的请求：旧的那份不能拿去顶替，新的编号一定要有回答
+TEST_F(HyperliquidGateway, NewerSnapshotRequestIsAnswered) {
+    start(config());
+    ASSERT_TRUE(wait_ok());
+    int seen = 0;
+    ex.hold = [&](const json& q) {
+        if (q["type"] != "clearinghouseState")
+            return false;
+        if (++seen == 1)
+            send(Cmd::Snapshot, {.cl_id = 42});
+        return seen < 50;
+    };
+    send(Cmd::Snapshot, {.cl_id = 41});
+    ASSERT_TRUE(wait([&] {
+        const auto a = sink.get<AccountState>();
+        return !a.empty() && a.back().snapshot_id == 42;
+    }));
+    EXPECT_EQ(sink.get<AccountState>().size(), 1u);
+}
+
+// 逐仓的维持保证金不在账户的数字里，照常给快照风控会算错
+TEST_F(HyperliquidGateway, IsolatedPositionBlocksSnapshotAndStart) {
+    start(config());
+    ASSERT_TRUE(wait_ok());
+    ex.users[user].positions = json::array({position("SOL", "3.5", "0.5", "isolated")});
+    send(Cmd::Snapshot, {.cl_id = 42});
+    ASSERT_TRUE(wait([&] { return logged("SOL 的持仓是逐仓"); }));
+    EXPECT_TRUE(sink.get<AccountState>().empty());
+    ex.users[user].positions.clear(); // 人平掉了
+    ASSERT_TRUE(wait([&] { return !sink.get<AccountState>().empty(); }));
+
+    gw->stop();
+    sink.clear();
+    log_text.clear();
+    ex.users[user].positions = json::array({position("SOL", "3.5", "0.5", "isolated")});
+    start(config());
+    ASSERT_TRUE(wait([&] { return logged("SOL 的持仓是逐仓"); }));
+    EXPECT_EQ(venue_state(), State::Unavailable);
+    ex.users[user].positions.clear();
+    ASSERT_TRUE(wait_ok());
+}
+
+// 全撤的时候有一张单还在路上：列挂单时看不见，落到簿上之后也要撤掉
+TEST_F(HyperliquidGateway, CancelAllCatchesOrderStillInFlight) {
+    start(config());
+    ASSERT_TRUE(wait_ok());
+    int lists = 0;
+    bool sent = false;
+    ex.hold = [&](const json& q) {
+        if (q["type"] == "openOrders")
+            ++lists;
+        if (q["type"] != "order")
+            return false;
+        if (!std::exchange(sent, true))
+            send(Cmd::CancelAll, {});
+        return lists == 0;
+    };
+    send(Cmd::New, request(7));
+    ASSERT_TRUE(wait_status(7, Canceled));
+    EXPECT_EQ((*ex.order(user, cloid_of(7)))["status"], "canceled");
+}
+
+// 没有失败，只是慢：core 等 2 秒没动静会以为撤完了，所以先报不可用
+TEST_F(HyperliquidGateway, SlowCancelAllReportsUnavailable) {
+    start(config());
+    ASSERT_TRUE(wait_ok());
+    send(Cmd::New, request(7));
+    ASSERT_TRUE(wait_status(7, New));
+    ex.hold = [&](const json& q) { return q["type"] == "openOrders"; };
+    send(Cmd::CancelAll, {});
+    ASSERT_TRUE(wait([&] { return venue_state() == State::Unavailable; }));
+    EXPECT_FALSE(logged("全撤没成功")); // 是因为慢，不是等到超时失败才报的
+    EXPECT_EQ(statuses(7), Statuses{New});
+    ex.hold = {};
+    ASSERT_TRUE(wait_status(7, Canceled));
+    ASSERT_TRUE(wait_ok());
+}
 
 TEST_F(HyperliquidGateway, SnapshotKeepsRequestIdAndRetries) {
     Config c = config();
@@ -989,6 +1467,30 @@ TEST_F(HyperliquidGateway, NoDeadManNoRestingOrders) {
         ASSERT_TRUE(wait_status(id + 1, Filled)); // 吃单不受影响
         EXPECT_TRUE(logged("enough volume traded"));
     }
+}
+
+// 一次限频之类的失败，不等于交易所不让设：不能因此以后都没有死人开关
+TEST_F(HyperliquidGateway, TemporaryDeadManFailureIsNotAWaiver) {
+    Config c = config();
+    c.allow_without_dead_man = true;
+    int tries = 0;
+    ex.hook = [&](const json& q) -> std::optional<FakeExchange::Reply> {
+        if (q["type"] != "scheduleCancel" || ++tries > 2)
+            return {};
+        if (tries == 1)
+            return FakeExchange::Reply{.status = 422, .body = "try again"};
+        return FakeExchange::Reply{.body = R"({"status":"err","response":"Invalid nonce"})"};
+    };
+    start(std::move(c));
+    ASSERT_TRUE(wait_ok());
+    for (const std::uint64_t id : {1, 2}) {
+        send(Cmd::New, request(id));
+        ASSERT_TRUE(wait_status(id, Rejected));
+    }
+    send(Cmd::New, request(3));
+    ASSERT_TRUE(wait_status(3, New));
+    EXPECT_EQ(tries, 3);
+    EXPECT_EQ(metric("accounts_without_dead_man"), 0);
 }
 
 // ---- 多账户 ----

@@ -1,0 +1,1 @@
+{"status":"order","order":{"order":{"coin":"HYPE","side":"A","limitPx":"65.727","sz":"0.04","oid":1,"timestamp":1798040408100,"reduceOnly":true,"origSz":"0.76","cloid":"0x7175616e74000001000000000000002a"},"status":"reduceOnlyCanceled","statusTimestamp":1798040408219}}

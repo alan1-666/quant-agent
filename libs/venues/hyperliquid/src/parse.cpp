@@ -125,7 +125,7 @@ void classify(OrderUpdate& u) {
             u.reason = r.reason;
             return;
         }
-    // 官方的状态还有二十来种，名字都以这两个词结尾
+    // 官方的状态还有二十来种，名字都以这两个词结尾。例外是 triggered，只有条件单才有，我们不下
     if (u.status.ends_with("anceled"))
         u.state = OrderUpdate::State::Canceled;
     else if (u.status.ends_with("ejected"))
@@ -147,17 +147,24 @@ const Coin* coin_of(const Universe& u, std::string_view name) {
     return it == u.end() ? nullptr : &it->second;
 }
 
+// 不带我们编号的返回空，其余字段一概不看：不能因为别人的单长得怪就把整帧丢掉。
 std::optional<OrderUpdate> order_update(const element& e, const Universe& universe) {
     const element o = e["order"];
+    const auto text = cloid(o);
+    const auto cl_id = text ? cl_id_of(*text) : std::nullopt;
+    if (!cl_id)
+        return {};
     OrderUpdate u;
+    u.order.cl_id = *cl_id;
     u.order.coin = str(o, "coin");
     u.status = str(e, "status");
+    u.status_ms = millis(e, "statusTimestamp");
     const Coin* c = coin_of(universe, u.order.coin);
     if (!c)
-        return {};
+        fail("我们的单在一个不认识的品种上");
     u.order.oid = o["oid"].get_uint64();
-    if (auto id = cloid(o))
-        u.order.cl_id = cl_id_of(*id);
+    if (o["reduceOnly"].get(u.order.reduce_only) != simdjson::SUCCESS)
+        u.order.reduce_only = false;
     u.order.side = side_of(str(o, "side"));
     u.order.price = positive(str(o, "limitPx"), kPerpPriceDecimals - c->sz_decimals, "委托价");
     u.order.qty = positive(str(o, "origSz"), c->sz_decimals, "委托数量");
@@ -305,6 +312,8 @@ MarketFrame MarketParser::parse(std::int64_t recv_ts, std::string_view frame) {
             out.msg = k;
         } else if (channel == "subscriptionResponse") {
             out.kind = MarketFrame::Kind::Ack;
+            const element sub = root["data"]["subscription"];
+            out.channel = std::string(str(sub, "type")) + "/" + std::string(str(sub, "coin"));
         } else if (channel == "pong") {
             out.kind = MarketFrame::Kind::Pong;
         } else if (channel == "error") {
@@ -372,6 +381,8 @@ Universe AccountParser::universe(std::string_view body) {
                      .second)
                 fail("品种重名");
         }
+        if (out.empty())
+            fail("品种表是空的");
         return out;
     });
 }
@@ -408,17 +419,23 @@ AccountSnapshot AccountParser::account(std::string_view body, const Universe& un
             rounded(str(root, "crossMaintenanceMarginUsed"), core::kMoneyExp, "维持保证金");
         a.wallet = a.equity;
         for (const element& e : root["assetPositions"].get_array()) {
-            if (str(e, "type") != "oneWay")
-                fail("持仓不是单向模式");
             const element p = e["position"];
             Position out;
             out.coin = str(p, "coin");
+            out.unrealized = rounded(str(p, "unrealizedPnl"), core::kMoneyExp, "未实现盈亏");
+            if (__builtin_sub_overflow(a.wallet, out.unrealized, &a.wallet))
+                fail("金额太大");
             const Coin* c = coin_of(universe, out.coin);
-            if (!c)
-                fail("持仓里有不认识的品种");
+            if (!c) {
+                out.problem = out.coin.substr(0, 40) + " 的持仓不在品种表里";
+                a.positions.push_back(std::move(out));
+                continue;
+            }
+            if (str(e, "type") != "oneWay")
+                out.problem = out.coin + " 的持仓不是单向模式";
             // 逐仓的维持保证金不在上面那个数里，风控会少算
-            if (str(p["leverage"], "type") != "cross")
-                fail(out.coin + " 的持仓是逐仓，只支持全仓");
+            else if (str(p["leverage"], "type") != "cross")
+                out.problem = out.coin + " 的持仓是逐仓，只支持全仓";
             const int price_exp = kPerpPriceDecimals - c->sz_decimals;
             out.qty = fixed(str(p, "szi"), c->sz_decimals, "持仓数量");
             if (out.qty == 0)
@@ -429,13 +446,17 @@ AccountSnapshot AccountParser::account(std::string_view body, const Universe& un
                 liq = str(p, "liquidationPx");
                 out.liq_price = std::max<std::int64_t>(rounded(liq, price_exp, "强平价"), 0);
             }
-            out.unrealized = rounded(str(p, "unrealizedPnl"), core::kMoneyExp, "未实现盈亏");
-            if (__builtin_sub_overflow(a.wallet, out.unrealized, &a.wallet))
-                fail("金额太大");
             a.positions.push_back(std::move(out));
         }
         return a;
     });
+}
+
+std::string AccountSnapshot::problem() const {
+    for (const auto& p : positions)
+        if (!p.problem.empty())
+            return p.problem;
+    return {};
 }
 
 std::optional<OrderUpdate> AccountParser::order_status(std::string_view body,
@@ -448,19 +469,26 @@ std::optional<OrderUpdate> AccountParser::order_status(std::string_view body,
             fail("查单的回答不认识");
         auto u = order_update(root["order"], universe);
         if (!u)
-            fail("查到的单不是主交易区的永续");
+            fail("查到的单不是我们的编号");
         return u;
     });
 }
 
 std::vector<std::pair<std::uint32_t, std::uint64_t>>
-AccountParser::open_orders(std::string_view body, const Universe& universe) {
+AccountParser::open_orders(std::string_view body, const Universe& universe, std::string& unknown) {
     return json_->run(body, [&](const element& root) {
         std::vector<std::pair<std::uint32_t, std::uint64_t>> out;
-        for (const element& e : root.get_array())
-            // 现货挂单也会列在这里，不归我们管
-            if (const Coin* c = coin_of(universe, str(e, "coin")))
+        for (const element& e : root.get_array()) {
+            const std::string_view name = str(e, "coin");
+            if (const Coin* c = coin_of(universe, name))
                 out.emplace_back(c->asset, e["oid"].get_uint64().value());
+            // 现货（@107、PURR/USDC）、其他交易区（xyz:NVDA）、事件合约（#10）的名字里都有符号
+            else if (std::ranges::all_of(name, [](char ch) {
+                         return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'z') ||
+                                (ch >= 'A' && ch <= 'Z');
+                     }))
+                unknown = name.substr(0, 40);
+        }
         return out;
     });
 }
@@ -484,11 +512,14 @@ std::vector<Fill> AccountParser::fills(std::string_view body, const Universe& un
 std::pair<std::int64_t, std::int64_t> AccountParser::top_of_book(std::string_view body,
                                                                  int price_exp) {
     return json_->run(body, [&](const element& root) {
-        auto best = [&](std::size_t side) {
-            return positive(str(root["levels"].at(side).at(0), "px"), price_exp, "盘口价格");
+        auto best = [&](std::size_t side) -> std::int64_t {
+            const auto levels = root["levels"].at(side).get_array().value();
+            if (levels.size() == 0)
+                return 0;
+            return positive(str(levels.at(0), "px"), price_exp, "盘口价格");
         };
         const std::pair<std::int64_t, std::int64_t> out{best(0), best(1)};
-        if (out.first >= out.second)
+        if (out.second != 0 && out.first >= out.second)
             fail("买一不低于卖一");
         return out;
     });

@@ -2,16 +2,21 @@
 
 // 行情：1 分钟线、盘口、资金费。
 //
-// 收盘的线只认 REST 的，WebSocket 的 candle 只用来判断「这一分钟有没有成交」。原因：交易所不标
-// 「已收盘」，推送又是合并的，一分钟里最后几笔成交可能不推，下一分钟的第一条就来了。
-// 12-23 实测 BTC：最后一条推送 582 笔、收 46389，REST 是 585 笔、收 46387。
-// 拿最后一条推送当收盘线，策略看到的收盘价就和历史数据不一样。
+// 收盘的线只认 REST 的。原因：交易所不标「已收盘」，WebSocket 的 candle 又是合并的，一分钟里
+// 最后几笔成交可能不推，下一分钟的第一条就来了。12-23 实测 BTC：最后一条推送 582 笔、收 46389，
+// REST 是 585 笔、收 46387。拿最后一条推送当收盘线，策略看到的收盘价就和历史数据不一样。
 //
-// 一分钟什么时候算过完：交易所的出块时间（bbo 带的）越过这一分钟的结尾 1 秒。
-// 区块按时间顺序产生，之后不会再有属于这一分钟的成交；1 秒是留给查询节点赶上的。
+// REST 给的也不一定收完了：查询的节点可能比推送慢。交易所的出块时间（bbo 带的）过了这一分钟的
+// 结尾，只说明交易所走到了，不说明那个节点也走到了。所以看它的回答本身：
+//   回答里后面还有更新的线 → 收完了。成交按时间排，那个节点已经处理到下一分钟的成交了。
+//   没有更新的线，而推送里已经见过下一分钟的，或者这一分钟推送过更大的成交量 → 节点落后，
+//     1 秒后再拉。推送在这里只当反证用。
+//   两边都没有更新的线（下一分钟还没有成交）→ 等到过了收盘 3 秒才认。
 
 #include <cstdint>
+#include <map>
 #include <memory>
+#include <set>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -36,8 +41,12 @@ private:
         const core::Instrument& info;
         md::BarSequence bars;
         bool fetching = false, first = true;
-        std::int64_t fetch_at = 0;     // 单调钟
-        std::int64_t ws_open_ms = 0;   // 推送里见过的最新一根线的开盘时间
+        std::int64_t fetch_at = 0; // 单调钟
+        // 推送里见过的：开盘时间（毫秒）→ 当时的成交量。已经放出去的分钟就清掉。
+        std::map<std::int64_t, std::int64_t> seen{};
+        bool seen_from(std::int64_t open_ms) const { // 这一分钟，或者更后面的
+            return !seen.empty() && seen.rbegin()->first >= open_ms;
+        }
         std::int64_t last_close = 0;   // 最近放出的一根的收盘价
         core::Funding funding{};       // 最新的预测值
         core::Funding at_settlement{}; // 结算那一刻之前的最后一次
@@ -51,6 +60,8 @@ private:
     void fetch_bars(Instrument& i);
     void on_bars(Instrument& i, std::int64_t chain_ms, const std::vector<core::Kline>& got);
     void push(Instrument& i, core::Kline bar, std::int64_t chain_ms);
+    std::int64_t quiet_ms(std::int64_t open_ms) const;
+    void subscribe_pending();
     void fetch_funding(Instrument& i);
     Instrument& at(std::uint32_t id);
     void flush();
@@ -61,9 +72,9 @@ private:
     MarketParser parser_;
     std::unique_ptr<net::WsClient> ws_;
     std::uint32_t conn_ = 0;
-    std::size_t acks_ = 0;
-    std::int64_t conn_ms_ = 0; // 这条连接订阅好的时候，交易所的时间
-    std::int64_t ping_at_ = 0, load_at_ = 0, check_at_ = 0;
+    std::set<std::string> pending_; // 还没确认的订阅，例如 "bbo/BTC"
+    std::int64_t conn_ms_ = 0;      // 这条连接订阅好的时候，交易所的时间
+    std::int64_t ping_at_ = 0, load_at_ = 0, check_at_ = 0, subscribe_at_ = 0;
     bool loading_ = false, loaded_ = false, accounts_ready_ = false;
     std::vector<Instrument> instruments_;
     md::Staleness staleness_;
