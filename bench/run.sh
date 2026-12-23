@@ -85,7 +85,7 @@ for book in map vector ladder; do $m depth --book $book --json "$dir/depth.rec" 
 $m depth --parse-only --json "$dir/depth.rec" >"$out/mdbench-depth-只解析.json"
 $m depth --parse-only --parser nlohmann --json "$dir/depth.rec" >"$out/mdbench-depth-只解析-nlohmann.json"
 # 合成的全市场。同一段录制不复制也跑一遍，两边差的才是品种多了的影响。
-# 按下标的盘口不跑：八百多个品种要占十几 GB，见 docs/perf/x3-book.md
+# 按下标的盘口不跑：八百多个品种要占几十 GB，见 docs/perf/x3-book.md
 symbols=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["notes"][0].split()[0])' \
     "$out/mdbench-depth-map.json")
 for copies in 1 $((834 / symbols)); do

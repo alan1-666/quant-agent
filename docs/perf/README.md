@@ -7,17 +7,30 @@
 | [0001](0001-backtest-baseline.md)、[0002](0002-backtest-call-overhead.md) | 回测多快 | 三年 1 分钟线约 0.28 秒 |
 | [x1-spsc](x1-spsc.md) | 线程之间传消息用什么队列 | 自己写的无锁环形队列，单跳约 65 纳秒；加锁的会睡过去，几微秒到一百多微秒 |
 | [x2-idle](x2-idle.md) | 没消息时干等还是睡 | 退避：空闲几乎不占 CPU，代价是晚零点几到 1.5 毫秒 |
-| [x3-book](x3-book.md) | 盘口用什么数据结构 | 取前几十档用有序数组；真实行情里它更新比 `std::map` 慢 |
-| [x4-json](x4-json.md) | JSON 解析库 | simdjson 快 7 到 17 倍，主要差在内存分配 |
+| [x3-book](x3-book.md) | 盘口用什么数据结构 | 取前几十档用有序数组；真实行情里它更新比 `std::map` 慢。按下标的数组会被一张离谱的远价单撑爆 |
+| [x4-json](x4-json.md) | JSON 解析库 | simdjson 快 7 到 16 倍，主要差在内存分配 |
 | [x6-order-channel](x6-order-channel.md) | REST 和 WebSocket 下单哪个快 | **没有跑**，要测试网的 Key。只有方案和工具 |
 
 ## 怎么跑
 
 ```
-bench/run.sh                                   # X1–X4 全部，约 5 分钟，结果在 build/bench-results/results.md
-QUANT_BENCH_CPUS=2,3 bench/run.sh out/linux    # Linux：两个线程各绑一个核
+bench/run.sh                                   # X1–X4 全部，约 6 分钟，结果在 build/bench-results/results.md
+QUANT_BENCH_CPUS=2,3 bench/run.sh out/linux    # Linux：绑核
 QUANT_BENCH_DIR=<录制目录> bench/run.sh         # 换成自己录的大文件
 ```
+
+- 用 `clang++` 编，换编译器设 `CXX`，并先删掉 `build/release`。配置或编译失败，原因会整份打出来。
+- 绑核时，X1、X2 的两个线程各绑一个；X3、X4 和 `mdbench` 都是单线程，用 `taskset` 绑在后一个上。
+- 有一项没量成的话，别的照样出表，没量成的单列一节写明原因，退出码是 1。
+- 合成的全市场也在里面：取录制开头 30 秒，把品种复制到 834 个左右。**仓库里的夹具只有 6 秒，三个品种装快照就占了大半，这几行只能证明跑得通。** 要看吞吐，先自己录几分钟：
+
+```
+cp -r apps/mdbench/test/fixtures <录制目录>         # 别的几份先用夹具的
+build/release/apps/mdbench/depth_record --out <录制目录> --symbols BTCUSDT,ETHUSDT,SOLUSDT,DOGEUSDT --minutes 5
+mv <录制目录>/depth-*.rec <录制目录>/depth.rec      # 跨了整点会有两个文件，换个时间录
+```
+
+  三家的原始帧也想换成大的，从 trader 的录制目录拷过来，改成夹具里的名字。Uniswap 那份还要设 `QUANT_BENCH_BARS_FROM`，见脚本开头。
 
 单独看一项：`build/release/bench/spsc_bench --benchmark_filter=RoundTrip`。
 
