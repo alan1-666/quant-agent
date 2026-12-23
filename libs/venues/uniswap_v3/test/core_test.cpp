@@ -9,6 +9,7 @@
 
 #include "fake_chain.hpp"
 #include "quant/oms/oms.hpp"
+#include "quant/risk/risk.hpp"
 
 using namespace quant;
 using core::OrderStatus;
@@ -23,7 +24,8 @@ constexpr std::uint32_t kId = 3;
 
 struct Core {
     core::Instrument info = venues::uniswap_v3::test::weth_usdc();
-    oms::Oms oms{{&info, 1}, config()};
+    risk::OrderWindow venue_orders{10 * kSec}; // 和真的交易进程一样
+    oms::Oms oms{{&info, 1}, config(), nullptr, &venue_orders};
     std::vector<Command> out;
     core::OrderRequest order;
 
@@ -80,7 +82,7 @@ struct Core {
 
 } // namespace
 
-// 报过 New 的单，nonce 却被别的交易占走：核心当场不认 NotFound，但撤单和查单都得到同样的说法之后，
+// 报过 New 的单，nonce 却被别的交易占走：核心当场不认 NotFound，过几秒来查，得到同样的说法之后，
 // 会自己结束它，并且把整个场所切到只许减仓。
 TEST(CoreContract, NotFoundAfterNewIsSettledByTheNextQuery) {
     Core c;
@@ -88,24 +90,34 @@ TEST(CoreContract, NotFoundAfterNewIsSettledByTheNextQuery) {
     EXPECT_EQ(c.oms.live_order_state(kId), State::New);
     EXPECT_EQ(c.oms.state(), risk::CircuitState::Active);
 
-    EXPECT_EQ(c.next_command(1), std::pair(Command::Kind::Cancel, std::int64_t{20}));
-    c.report(OrderStatus::Rejected, 20 * kSec, RejectReason::UnknownOrder);
-    EXPECT_EQ(c.next_command(20), std::pair(Command::Kind::Query, std::int64_t{25}));
-    c.oms.on_not_found(c.order.cl_id, 25 * kSec, c.out);
+    EXPECT_EQ(c.next_command(1), std::pair(Command::Kind::Query, std::int64_t{5}));
+    c.oms.on_not_found(c.order.cl_id, 5 * kSec, c.out);
     EXPECT_EQ(c.oms.live_order_state(kId), std::nullopt);
     EXPECT_EQ(c.oms.state(), risk::CircuitState::ReduceOnly);
     EXPECT_TRUE(c.out.empty());
 }
 
-// 在途的单撤不回来：核心来撤、来查，我们答 UnknownOrder、New，最后上链的成交照样认。
+// 授权加兑换走了半分钟：核心隔几秒查一次，我们答 New，它就接着等，不来撤。
+TEST(CoreContract, ASlowOrderIsQueriedButNeverPulled) {
+    Core c;
+    for (std::int64_t t = 0; t < 60; t += 5) {
+        EXPECT_EQ(c.next_command(t), std::pair(Command::Kind::Query, t + 5));
+        c.report(OrderStatus::New, (t + 5) * kSec);
+    }
+    c.report(OrderStatus::Filled, 61 * kSec);
+    EXPECT_EQ(c.oms.position(kId), c.order.qty);
+}
+
+// 目标变了才来撤。已经上链的撤不回来：我们答 UnknownOrder，来查就答 New，最后上链的成交照样认。
 TEST(CoreContract, FillAfterRefusedCancelIsAccepted) {
     Core c;
-    EXPECT_EQ(c.next_command(0), std::pair(Command::Kind::Cancel, std::int64_t{20}));
-    c.report(OrderStatus::Rejected, 20 * kSec, RejectReason::UnknownOrder);
-    EXPECT_EQ(c.next_command(20), std::pair(Command::Kind::Query, std::int64_t{25}));
-    c.report(OrderStatus::New, 25 * kSec);
-    c.report(OrderStatus::Filled, 26 * kSec);
-    EXPECT_EQ(c.oms.live_order_state(kId), std::nullopt);
+    c.oms.on_target(kId, 0, kSec, c.out);
+    ASSERT_EQ(c.out.size(), 1U);
+    EXPECT_EQ(std::exchange(c.out, {}).at(0).kind, Command::Kind::Cancel);
+    c.report(OrderStatus::Rejected, kSec, RejectReason::UnknownOrder);
+    EXPECT_EQ(c.next_command(1), std::pair(Command::Kind::Query, std::int64_t{6}));
+    c.report(OrderStatus::New, 6 * kSec);
+    c.report(OrderStatus::Filled, 7 * kSec);
     EXPECT_EQ(c.oms.position(kId), c.order.qty);
     EXPECT_EQ(c.oms.state(), risk::CircuitState::Active);
 }

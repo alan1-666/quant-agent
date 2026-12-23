@@ -171,7 +171,7 @@ void FakeGateway::post(std::function<void()> fn) {
     });
 }
 
-// 只收单，从不成交。够测「命令有没有到交易所」。
+// 只收单，从不成交。够测「命令有没有到交易所」。吃单不成交就立刻结束，不留在场上，和真的一样。
 void FakeGateway::handle(const GatewayCmd& cmd) {
     ++commands_;
     {
@@ -200,11 +200,22 @@ void FakeGateway::handle(const GatewayCmd& cmd) {
     };
     std::lock_guard lock(m_);
     if (cmd.kind == GatewayCmd::Kind::New) {
-        open_[cmd.order.cl_id] = cmd;
         report(cmd.order, OrderStatus::New);
+        if (cmd.order.kind == OrderKind::Ioc)
+            report(cmd.order, OrderStatus::Canceled);
+        else
+            open_[cmd.order.cl_id] = cmd;
     } else if (cmd.kind == GatewayCmd::Kind::Cancel) {
         open_.erase(cmd.order.cl_id);
         report(cmd.order, OrderStatus::Canceled);
+    } else if (cmd.kind == GatewayCmd::Kind::Query) {
+        if (open_.contains(cmd.order.cl_id))
+            report(cmd.order, OrderStatus::New);
+        else
+            sink_->on_event(NotFound{.recv_ts = now,
+                                     .cl_id = cmd.order.cl_id,
+                                     .account_id = cmd.account_id,
+                                     .instrument_id = cmd.order.instrument_id});
     } else if (cmd.kind == GatewayCmd::Kind::CancelAll) {
         std::erase_if(open_, [&](const auto& o) {
             if (o.second.account_id != cmd.account_id)

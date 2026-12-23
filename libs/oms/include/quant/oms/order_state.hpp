@@ -7,8 +7,9 @@
 //        │            │                      │
 //        │            └──CancelRequested─────┴→ PendingCancel ─CancelAck→ Canceled
 //        └─Reject→ Rejected
-//   PendingNew / PendingCancel ─Timeout→ Unknown ─（查到回报）→ 回到对应的正常状态
-//                                         └─NotFound→ Rejected
+//   没有结束的都可以 ─Timeout→ Unknown ─（查到回报）→ 回到对应的正常状态
+//                                 └─NotFound→ Rejected
+// New 和 PartiallyFilled 只有吃单才会超时：它不该留在场上。挂单等多久都正常，由调用方分清楚。
 
 #include <cstdint>
 #include <optional>
@@ -73,6 +74,8 @@ constexpr std::optional<State> next(State s, Event e) {
             return PendingCancel;
         case Event::CancelAck:
             return Canceled;
+        case Event::Timeout:
+            return Unknown;
         default:
             return {};
         }

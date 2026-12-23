@@ -140,6 +140,9 @@ void Oms::cancel(Leg& l, std::int64_t now_ns, std::vector<Command>& out) {
         return;
     l.live->state = *next(l.live->state, Event::CancelRequested);
     l.live->last_event_ns = now_ns;
+    // 吃单只有在已经不想要它的时候才撤，之后的单算新的一次执行，见 apply
+    if (live() && l.live->order.kind == OrderKind::Ioc)
+        l.executing = false;
     out.push_back({Command::Kind::Cancel, l.live->order});
 }
 
@@ -177,11 +180,13 @@ void Oms::pump(Leg& l, std::int64_t now_ns, std::vector<Command>& out) {
         std::int64_t need = trunc_to_step(std::llabs(delta), l.info.lot);
         bool wanted = l.has_target && (o.order.side == Side::Buy) == (delta > 0) &&
                       (o.sliced ? remaining <= need : remaining == need);
-        bool expired = now_ns - o.placed_ns >= config_.requote_ns || now_ns >= l.deadline_ns;
-        // 正在平仓的那张吃单不能撤：交易所报「已收到」也会走到这里。链上的单从收到到成交要好几秒，
-        // 撤掉就得过 retry_ns 才再试，平仓白白晚一分钟
-        bool halted = circuit == CircuitState::Halted ||
-                      (circuit == CircuitState::Flatten && o.order.kind != OrderKind::Ioc);
+        // 挂单才有「挂太久」和「平仓时改成吃单」。吃单本来就是最急的那一种，撤掉只会更慢：
+        // 链上的单从收到到成交要好几秒，先授权再兑换时更久。一直没有结果的，on_timer 会去查
+        bool rests = o.order.kind != OrderKind::Ioc;
+        bool expired = (rests || !live()) &&
+                       (now_ns - o.placed_ns >= config_.requote_ns || now_ns >= l.deadline_ns);
+        bool halted =
+            circuit == CircuitState::Halted || (rests && circuit == CircuitState::Flatten);
         if (!wanted || expired || halted)
             cancel(l, now_ns, out);
         return;
@@ -218,8 +223,11 @@ void Oms::pump(Leg& l, std::int64_t now_ns, std::vector<Command>& out) {
     order.instrument_id = l.info.id;
     order.side = buy ? Side::Buy : Side::Sell;
     order.qty = qty;
-    // 只切小、不放大，所以按切之前的数量判断就够了。现货没有这个标记，反正也不能做空
-    order.reduce_only = l.info.kind == Kind::Perp && (held > 0) != buy && qty <= std::llabs(held);
+    // 只切小、不放大，所以按切之前的数量判断就够了。现货不能做空，平时不用这个标记，
+    // 只在熔断平仓时带上：池子的冲击上限看到它就不拦
+    order.reduce_only =
+        (l.info.kind == Kind::Perp || (live() && circuit == CircuitState::Flatten)) &&
+        (held > 0) != buy && qty <= std::llabs(held);
     if (passive) {
         order.kind = OrderKind::PostOnly;
         order.price = buy ? l.bid : l.ask;
@@ -329,8 +337,11 @@ void Oms::apply(Leg& l, Event e, std::int64_t now_ns, std::vector<Command>& out)
     if (*to == State::Rejected) {
         ++counters_.venue_rejects;
         l.next_try_ns = now_ns + 1; // 至少等到下一个事件再试，避免在同一时刻反复被拒
-    } else if (*to == State::Canceled && done.order.kind == OrderKind::Ioc) {
-        l.next_try_ns = now_ns + config_.retry_ns; // 吃单没吃到（价格跑出保护价），过一会儿再试
+    } else if (*to == State::Canceled && done.order.kind == OrderKind::Ioc &&
+               (l.executing || !live())) {
+        // 吃单没吃到（价格跑出保护价），过一会儿再试。executing 是假的，说明它结束之前主意就变了
+        // （新目标、开始平仓、我们自己撤的）：接下来的单和它无关，马上发
+        l.next_try_ns = now_ns + config_.retry_ns;
     }
     pump(l, now_ns, out);
 }
@@ -410,7 +421,12 @@ void Oms::on_timer(std::int64_t now_ns, std::vector<Command>& out) {
             continue;
         }
         if (l.live && now_ns - l.live->last_event_ns >= config_.report_timeout_ns) {
-            bool first = next(l.live->state, Event::Timeout).has_value();
+            // 挂单收到以后就一直在场上，没有下一条回报可等。吃单不会留在场上，收到以后也必须有结果。
+            // 回测不查：成交模型要等下一根 K 线才撮合
+            const bool resting =
+                (l.live->state == State::New || l.live->state == State::PartiallyFilled) &&
+                (l.live->order.kind != OrderKind::Ioc || !live());
+            bool first = !resting && next(l.live->state, Event::Timeout).has_value();
             if (first) {
                 l.live->state = State::Unknown;
                 l.live->unknown_ns = now_ns;
