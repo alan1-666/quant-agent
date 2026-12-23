@@ -631,17 +631,44 @@ TEST_F(ClientTest, CancelWorksOnlyBeforeSigning) {
     EXPECT_EQ(result().status, OrderStatus::Filled);
 }
 
-// 回执和订单对不上：不编一个成交出来。
+// 回执和订单对不上（没有兑换，或者数量不对）：不编一个成交出来。
 TEST_F(ClientTest, MismatchedReceiptIsNotReported) {
     chain.wallet(me).allowance[kUsdc] = 1'000'000'000;
+    bool drop_logs = true;
     a.before = [&](const std::string&) {
-        for (auto& [hash, receipt] : chain.receipts)
-            receipt["logs"] = json::array();
+        for (auto& [hash, receipt] : chain.receipts) {
+            if (drop_logs) {
+                receipt["logs"] = json::array();
+            } else if (!receipt["logs"].empty()) {
+                std::string data = receipt["logs"][0]["data"];
+                data[65] = data[65] == '1' ? '2' : '1'; // 基础币数量的最后一位
+                receipt["logs"][0]["data"] = data;
+            }
+        }
     };
-    const OrderRequest o = order(Side::Buy);
-    execute(o);
-    ASSERT_EQ(got.size(), 1U); // 只有 New
-    EXPECT_FALSE(c().lookup(o));
+    for (bool drop : {true, false}) {
+        drop_logs = drop;
+        const OrderRequest o = order(Side::Buy);
+        execute(o);
+        ASSERT_EQ(got.size(), 1U); // 只有 New
+        EXPECT_EQ(std::get<core::Exec>(got[0]).report.status, OrderStatus::New);
+        EXPECT_FALSE(c().lookup(o));
+        got.clear();
+    }
+}
+
+// nonce 已经往前走了，回执却晚一点才查得到：等一等，不能急着说「没有这张单」。
+TEST_F(ClientTest, LateReceiptIsStillAFill) {
+    chain.wallet(me).allowance[kUsdc] = 1'000'000'000;
+    a.hide_receipts = true;
+    int polls = 0;
+    a.before = [&](const std::string& method) {
+        if (method == "eth_getTransactionReceipt" && chain.wallet(me).nonce > 7 && ++polls == 10)
+            a.hide_receipts = false;
+    };
+    execute(order(Side::Buy));
+    EXPECT_EQ(result().status, OrderStatus::Filled);
+    EXPECT_GE(polls, 10);
 }
 
 // 流水写不进去，就绝不能发。

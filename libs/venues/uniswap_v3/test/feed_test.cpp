@@ -95,6 +95,7 @@ TEST_F(FeedTest, MatchesResearchBarsOnRealEvents) {
     for (std::int64_t chunk : {60, 300, 1'000, 20'000}) {
         for (bool times : {false, true}) {
             chain.log_times = times;
+            chain.reverse_logs = times;
             out.clear();
             Feed f(config(from, chunk));
             catch_up(f);

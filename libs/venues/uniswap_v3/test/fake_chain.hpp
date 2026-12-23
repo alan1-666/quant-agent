@@ -194,6 +194,7 @@ struct FakeChain {
     std::uint64_t gas_used = 150'000;
     std::size_t max_logs = 10'000;
     bool log_times = false;
+    bool reverse_logs = false;     // 规范没有保证日志的顺序
     std::string force_revert;      // 上链执行时强行回滚
     std::uint64_t min_tip = 0;     // 低于它的一直不打包
     std::optional<Address> frozen; // 这个地址的交易一直不打包
@@ -559,6 +560,8 @@ struct FakeNode {
             if (out.size() > chain.max_logs)
                 throw std::runtime_error("logs matched by query exceeds limit of " +
                                          std::to_string(chain.max_logs));
+            if (chain.reverse_logs)
+                std::reverse(out.begin(), out.end());
             return out;
         }
         if (method == "eth_sendRawTransaction") {
