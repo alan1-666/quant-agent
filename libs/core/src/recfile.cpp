@@ -45,6 +45,10 @@ template <class T> T load(const char* from) {
     return out;
 }
 
+bool all_zero(const char* from, const char* to) {
+    return std::all_of(from, to, [](char c) { return c == 0; });
+}
+
 // 类型号对应的结构体有多大；不认识就是 0。
 template <class... T> std::size_t size_of(std::uint16_t type, const std::variant<T...>*) {
     std::size_t size = 0;
@@ -123,7 +127,9 @@ void RecWriter::open_file(const RecHeader& header) {
         fail_errno(path_, "截不掉写了一半的尾巴");
     if (keep == 0) {
         append(&header, sizeof header, nullptr, 0);
-        write_out(); // 马上落到文件里，别的程序看到的文件就总有文件头
+        // 马上落到文件里，别的程序看到的文件就总有文件头。顺便落盘：文件头要是断电丢了，
+        // 重启后这个文件会被当成「不是记录文件」，打不开
+        sync();
     }
 }
 
@@ -152,6 +158,8 @@ void RecWriter::write_raw(std::int64_t recv_ts, std::uint32_t conn, std::span<co
         throw std::logic_error("消息文件里不能写原始帧");
     if (frame.size() > kMaxRawFrame)
         throw std::length_error("原始帧超过 16 MB");
+    if (recv_ts <= 0) // 读的时候靠它把断电留下的一段 0 和真的空帧分开
+        throw std::invalid_argument("原始帧的收到时间必须是正数");
     const RawHead head{static_cast<std::uint32_t>(frame.size()), conn, recv_ts};
     append(&head, sizeof head, frame.data(), frame.size());
 }
@@ -249,6 +257,9 @@ std::optional<Msg> RecReader::next() {
     if (left < sizeof(MsgHead))
         return std::nullopt;
     const auto head = load<MsgHead>(data_ + offset_);
+    // 断电后，文件长度可能已经变了、内容却没落盘，末尾就是一段 0。这也是没写完，不是坏了
+    if (head.len == 0 && all_zero(data_ + offset_, data_ + size_))
+        return std::nullopt;
     Msg msg;
     if (head.len == 0 || head.len != size_of(head.type, &msg))
         corrupt("类型号 " + std::to_string(head.type) + "，长度 " + std::to_string(head.len));
@@ -274,6 +285,12 @@ std::optional<RawFrame> RecReader::next_raw() {
     const auto head = load<RawHead>(data_ + offset_);
     if (head.len > kMaxRawFrame)
         corrupt("长度 " + std::to_string(head.len));
+    if (head.recv_ts <= 0) {
+        // 同上，末尾是一段 0。原始帧不对齐，0 可能从这个头的中间开始，所以只看收到时间往后的
+        if (all_zero(data_ + offset_ + offsetof(RawHead, recv_ts), data_ + size_))
+            return std::nullopt;
+        corrupt("收到时间 " + std::to_string(head.recv_ts));
+    }
     if (left - sizeof head < head.len)
         return std::nullopt;
     const RawFrame frame{head.recv_ts, head.conn, {data_ + offset_ + sizeof head, head.len}};

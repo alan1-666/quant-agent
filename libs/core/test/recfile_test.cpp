@@ -1,5 +1,6 @@
 #include "quant/core/recfile.hpp"
 
+#include <csignal>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -9,6 +10,7 @@
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <sys/resource.h>
 #include <tuple>
 #include <unistd.h>
 #include <utility>
@@ -112,6 +114,7 @@ TEST_F(RecFile, RoundTripsRawFrames) {
         w.write_raw(12, 2, {});
         w.write_raw(13, 3, big);
         EXPECT_THROW(w.write(Tick{1}), std::logic_error);
+        EXPECT_THROW(w.write_raw(0, 0, {}), std::invalid_argument);
         EXPECT_THROW(w.write_raw(14, 4, std::vector<char>(kMaxRawFrame + 1)), std::length_error);
     }
     RecReader r(file);
@@ -178,6 +181,103 @@ TEST_F(RecFile, RawFileRecoversFromATornTail) {
     }
 }
 
+// 断电：文件长度已经变了，内容没落盘，末尾是一段 0。当作断尾，重启后要能接着写。
+TEST_F(RecFile, ZerosAtTheEndAreATornTail) {
+    write_samples();
+    const std::string msgs = slurp(file);
+    for (std::size_t zeros : {1, 8, 100, 4096}) {
+        spit(file, msgs + std::string(zeros, '\0'));
+        ASSERT_EQ(read_all().size(), kSamples.size());
+        {
+            RecWriter(file, RecKind::CoreInput, "abc123").write(Tick{777});
+        }
+        ASSERT_EQ(slurp(file).size(), msgs.size() + 16);
+        ASSERT_EQ(read_all().size(), kSamples.size() + 1);
+    }
+    // 0 后面还有东西就不是断尾
+    spit(file, msgs + std::string(100, '\0') + "x");
+    EXPECT_THROW(read_all(), std::runtime_error);
+    EXPECT_THROW(RecWriter(file, RecKind::CoreInput, "abc123"), std::runtime_error);
+
+    fs::remove(file);
+    {
+        RecWriter w(file, RecKind::Raw, "b");
+        w.write_raw(1, 2, std::string("hello"));
+        w.write_raw(2, 0, {}); // 真的空帧要留着
+    }
+    const std::string raw = slurp(file);
+    // 后两种：0 从下一条的头中间开始，长度和连接号已经写进去了
+    for (const std::string& tail : {std::string(4, '\0'), std::string(4096, '\0'),
+                                    std::string("\5\0\0\0", 4) + std::string(60, '\0'),
+                                    std::string("\5\0\0\0\2\0\0\0", 8) + std::string(60, '\0')}) {
+        spit(file, raw + tail);
+        {
+            RecReader r(file);
+            ASSERT_TRUE(r.next_raw());
+            ASSERT_TRUE(r.next_raw());
+            ASSERT_FALSE(r.next_raw());
+            ASSERT_EQ(r.offset(), raw.size());
+        }
+        {
+            RecWriter(file, RecKind::Raw, "b");
+        }
+        ASSERT_TRUE(slurp(file) == raw);
+    }
+    spit(file, raw + std::string(64, '\0') + "x");
+    EXPECT_THROW(RecWriter(file, RecKind::Raw, "b"), std::runtime_error);
+}
+
+// 用文件大小上限模拟磁盘满：写不进去要抛异常；腾出空间后接着写，一条不少、不重复、没有半条。
+TEST_F(RecFile, WritesResumeAfterTheDiskWasFull) {
+    struct Limit {
+        rlimit old{};
+        void (*handler)(int) = std::signal(SIGXFSZ, SIG_IGN); // 默认会杀掉进程
+        explicit Limit(rlim_t bytes) {
+            EXPECT_EQ(::getrlimit(RLIMIT_FSIZE, &old), 0);
+            rlimit now = old;
+            now.rlim_cur = bytes;
+            EXPECT_EQ(::setrlimit(RLIMIT_FSIZE, &now), 0);
+        }
+        void lift() const { EXPECT_EQ(::setrlimit(RLIMIT_FSIZE, &old), 0); }
+        ~Limit() {
+            lift();
+            std::signal(SIGXFSZ, handler);
+        }
+    };
+    constexpr std::int64_t kCount = 20'000;
+    int failures = 0;
+    {
+        RecWriter w(file, RecKind::CoreInput, "abc123");
+        const Limit limit(100'000); // 正好卡在一条的中间
+        for (std::int64_t i = 0; i < kCount;) {
+            try {
+                w.write(Tick{i});
+                ++i;
+            } catch (const std::runtime_error&) {
+                if (++failures < 3)
+                    continue;
+                ASSERT_EQ(failures, 3); // 放开以后不该再失败
+                EXPECT_THROW(w.flush(), std::runtime_error);
+                RecReader r(file);
+                while (r.next()) {
+                }
+                EXPECT_LT(r.offset(), r.size()); // 这时文件里确实有半条
+                limit.lift();
+            }
+        }
+        w.flush();
+    }
+    EXPECT_EQ(failures, 3);
+    RecReader r(file);
+    for (std::int64_t i = 0; i < kCount; ++i) {
+        const auto m = r.next();
+        ASSERT_TRUE(m);
+        ASSERT_EQ(std::get<Tick>(*m).now_ns, i);
+    }
+    EXPECT_FALSE(r.next());
+    EXPECT_EQ(r.offset(), r.size());
+}
+
 TEST_F(RecFile, RefusesToAppendToADifferentFile) {
     write_samples();
     const std::string before = slurp(file);
@@ -228,7 +328,7 @@ TEST_F(RecFile, RandomDamageNeverReadsOutOfBounds) {
     {
         RecWriter w(dir / "raw.rec", RecKind::Raw, "b");
         for (int i = 0; i < 20; ++i)
-            w.write_raw(i, 1, std::string(static_cast<std::size_t>(i), 'x'));
+            w.write_raw(i + 1, 1, std::string(static_cast<std::size_t>(i), 'x'));
     }
     const std::string raw = slurp(dir / "raw.rec");
     std::mt19937 rng(9);

@@ -83,6 +83,25 @@ def test_stops_at_the_last_whole_record(tmp_path, fixture, reader):
         assert [f.recv_ts for f in got] == [1, 2]
 
 
+@pytest.mark.parametrize("fixture, reader", [(MSGS, read), (RAW, read_raw)])
+def test_zeros_at_the_end_are_a_torn_tail(tmp_path, fixture, reader):
+    """断电：长度变了、内容没落盘。规则和 C++ 测试 ZerosAtTheEndAreATornTail 一致。"""
+    good, torn = fixture.read_bytes(), tmp_path / "torn.rec"
+    # 第二种：原始帧的头写了前 8 字节，后面是 0。对消息文件来说它是坏了
+    tails = [bytes(4096)] + ([b"\5\0\0\0\2\0\0\0" + bytes(60)] if reader is read_raw else [])
+    for tail in tails:
+        torn.write_bytes(good + tail)
+        with pytest.warns(UserWarning, match="没写完"):
+            got = reader(torn)
+        if reader is read:
+            assert got["Tick"]["now_ns"].tolist() == [1101, 1102]
+        else:
+            assert got == read_raw(RAW)
+    torn.write_bytes(good + bytes(100) + b"x")
+    with pytest.raises(ValueError, match="坏了"):
+        reader(torn)
+
+
 def _lake(lake: Path) -> dict[str, pl.DataFrame]:
     return {
         p.relative_to(lake).as_posix(): pl.read_parquet(p) for p in sorted(lake.rglob("*.parquet"))

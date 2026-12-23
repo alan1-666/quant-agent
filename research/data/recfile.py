@@ -102,9 +102,14 @@ def _open(path: Path) -> tuple[str, bytes]:
 
 
 def _warn_torn(path: Path, extra: int) -> None:
-    """文件还在写，或者进程被杀，最后一条就可能不完整。这是正常情况，但要让人看见。"""
+    """文件还在写，或者进程被杀、断电，末尾就可能不完整。这是正常情况，但要让人看见。"""
     if extra:
-        warnings.warn(f"{path}：末尾 {extra} 字节是没写完的一条，没有读", stacklevel=3)
+        warnings.warn(f"{path}：末尾 {extra} 字节没写完，没有读", stacklevel=3)
+
+
+def _zero_from(data: bytes, at: int) -> bool:
+    """从 at 到末尾全是 0：断电时文件长度变了、内容没落盘。和 C++ 那边一样当作没写完。"""
+    return data.count(0, at) == len(data) - at
 
 
 def _scan(path: Path) -> tuple[str, dict[str, tuple[np.ndarray, np.ndarray]]]:
@@ -119,6 +124,8 @@ def _scan(path: Path) -> tuple[str, dict[str, tuple[np.ndarray, np.ndarray]]]:
     sizes = {number: dtype.itemsize for number, (_, dtype) in _TYPES.items()}
     while at + head.size <= len(data):
         length, number, _ = head.unpack_from(data, at)
+        if length == 0 and _zero_from(data, at):
+            break
         if sizes.get(number) != length:
             raise ValueError(f"{path}：第 {at} 字节处坏了：类型号 {number}，长度 {length}")
         end = at + head.size + length
@@ -150,6 +157,10 @@ def read_raw(path: Path) -> list[RawFrame]:
         length, conn, recv_ts = head.unpack_from(data, at)
         if length > MAX_RAW_FRAME:
             raise ValueError(f"{path}：第 {at} 字节处坏了：长度 {length}")
+        if recv_ts <= 0:
+            if _zero_from(data, at + 8):  # 0 可能从这个头的中间开始，只看收到时间往后的
+                break
+            raise ValueError(f"{path}：第 {at} 字节处坏了：收到时间 {recv_ts}")
         end = at + head.size + length
         if end > len(data):
             break

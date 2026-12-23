@@ -9,8 +9,12 @@
 //   原始帧：u32 长度、u32 连接号、i64 收到时间，然后是帧的原始字节
 //   长度都只算头后面的部分。全部小端。
 //
-// 进程被杀时最后一条可能只写了一半。读到那里就停；再次打开追加时先把这半条截掉。
+// 进程被杀时最后一条可能只写了一半；断电时末尾还可能是一段 0（长度变了，内容没落盘）。
+// 两种都算断尾：读到那里就停，再次打开追加时先截掉。
 // 其他任何对不上的地方（类型号不认识、长度不对）都是文件坏了，抛 std::runtime_error，不跳过。
+//
+// 没有校验和，所以断电时只有最后一次 sync 之前的内容有保证。之后的可能停在断尾，也可能认不出来：
+// 一条记录的头落盘了、内容后半截是 0，会照样读出来；中间缺了一块，会当成文件坏了。
 
 #include <cstddef>
 #include <cstdint>
@@ -59,7 +63,7 @@ class RecWriter {
 public:
     // 文件不存在就新建。已存在就接着追加：先从头核对一遍，截掉写了一半的尾巴，前面的内容不动。
     // 已有文件的种类、版本、构建哈希有一项和现在的不同就抛异常，一个文件里不混两个构建的内容；
-    // 所以调用方应当把构建哈希的前几位放进文件名。
+    // 所以调用方应当把构建哈希的前几位放进文件名。新建时会 fsync 一次文件头。
     RecWriter(std::filesystem::path path, RecKind kind, std::string_view build);
     // 把缓冲写出去。析构函数不能抛异常，这时写失败只能打到 stderr；在意的话先调 flush。
     ~RecWriter();
@@ -68,6 +72,7 @@ public:
 
     // 写进缓冲，攒够 64 KB 才真正写一次。抛异常时这一条没有收下，缓冲里已有的还在，可以再试。
     void write(const Msg& msg);
+    // recv_ts 必须是正数，否则抛 std::invalid_argument。
     void write_raw(std::int64_t recv_ts, std::uint32_t conn, std::span<const char> frame);
 
     void flush(); // 交给操作系统：进程崩溃不会丢，断电可能丢
@@ -95,11 +100,11 @@ public:
 
     const RecHeader& header() const { return header_; }
 
-    // 下一条；读完（或者只剩写了一半的）返回空。种类和文件对不上抛 std::logic_error。
+    // 下一条；读完（或者只剩断尾）返回空。种类和文件对不上抛 std::logic_error。
     std::optional<Msg> next();
     std::optional<RawFrame> next_raw();
 
-    // 已经读过的完整内容到哪个字节为止。读完之后，它小于 size() 就说明末尾有写了一半的记录。
+    // 已经读过的完整内容到哪个字节为止。读完之后，它小于 size() 就说明有断尾。
     std::size_t offset() const { return offset_; }
     std::size_t size() const { return size_; }
 
