@@ -749,9 +749,9 @@ struct Client::Impl {
             return Refused{RejectReason::None, "这个地址有别人发的交易在途"};
         if (need > (buy ? s.quote : s.base))
             return Refused{RejectReason::InsufficientFunds, "余额不够"};
-        // 紧急平仓只靠最少收款兜底，由接下来的模拟按真实的池子判断。冲击上限不能拦它：
-        // 流动性变差、最该平掉的时候，正好是冲击最大的时候
-        if (compete)
+        // 平仓的卖单（熔断平仓、紧急平仓）只靠最少收款兜底，由接下来的模拟按真实的池子判断。
+        // 冲击上限不能拦它：流动性变差、最该平掉的时候，正好是冲击最大的时候
+        if (o.reduce_only && !buy)
             return std::nullopt;
         const Quote q = quote_order(instrument, o, s.slot0.sqrt_price, s.liquidity);
         if (q.too_far)
@@ -764,7 +764,7 @@ struct Client::Impl {
         return std::nullopt;
     }
 
-    // compete：地址上有别人发的交易在途也照发，抢同一个 nonce；也不管冲击多大。只有紧急平仓才这样。
+    // compete：地址上有别人发的交易在途也照发，抢同一个 nonce。只有紧急平仓才这样。
     asio::awaitable<void> execute(OrderRequest o, const Report& report, bool compete = false) {
         if (working)
             throw std::logic_error("上一张单还没做完");

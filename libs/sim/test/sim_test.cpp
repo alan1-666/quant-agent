@@ -545,6 +545,22 @@ TEST(Pool, RefusesOrdersThatMoveThePriceTooFar) {
     EXPECT_EQ(r.reason, RejectReason::ImpactTooLarge);
     EXPECT_EQ(f.sim.impact_rejects(), 1u);
     EXPECT_EQ(f.sim.position(3), 36'000);
+    // 熔断平仓的单不拦，只看保护价
+    f.trade(Side::Buy, 30'150'000, 10'000, f.flat(2));
+    EXPECT_EQ(f.trade(Side::Sell, 29'850'000, 46'000, f.flat(2)).reason,
+              RejectReason::ImpactTooLarge);
+    f.out.clear();
+    f.sim.submit({.cl_id = 99,
+                  .instrument_id = 3,
+                  .side = Side::Sell,
+                  .kind = OrderKind::Ioc,
+                  .price = 29'850'000,
+                  .qty = 46'000,
+                  .reduce_only = true},
+                 2 * kMin, f.out);
+    f.sim.on_bar(3, f.flat(2), f.out);
+    EXPECT_EQ(f.out.back().status, OrderStatus::Filled);
+    EXPECT_EQ(f.sim.position(3), 0);
     // 大到区间里的流动性都不够，也是拒绝，不是崩溃
     EXPECT_EQ(f.trade(Side::Buy, 30'150'000, 3'000'000, f.flat(3)).reason,
               RejectReason::ImpactTooLarge);

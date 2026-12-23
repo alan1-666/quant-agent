@@ -30,6 +30,16 @@
 
 namespace quant::trader {
 
+// 本机认哪些公钥、有哪些账户。
+approval::Policy policy_of(const Config& config);
+// 按清单要什么样的账户。K 线周期写在模块里，加载以后由 confirm 填。
+AccountSpec spec_of(const approval::Strategy& manifest);
+// 模块加载以后再核一遍：声明的品种要和清单一样，账户要配得出来。不行就抛异常。
+void confirm(const Config& config, AccountSpec& spec, const backtest::StrategyHost& host);
+
+// loaded.json：上次退出时还在用的账户。没有这个文件是空的，读不懂就抛 std::runtime_error。
+std::vector<AccountSpec> load_orphans(const std::string& state_dir);
+
 class Strategies {
 public:
     using Send = std::function<void(const FromStrategy&)>;
@@ -94,7 +104,6 @@ private:
                 const AccountSpec* spec = nullptr);
     void save_loaded() const;
     void reject(const std::string& name, std::int64_t now, const std::string& why);
-    std::string loaded_path() const { return config_.state_dir + "/loaded.json"; }
 
     const Config& config_;
     Events& events_;

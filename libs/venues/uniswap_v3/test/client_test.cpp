@@ -1009,7 +1009,16 @@ TEST_F(ClientTest, FlattenIgnoresTheImpactCap) {
     execute(order(Side::Sell, 125'000));
     EXPECT_EQ(result().reason, RejectReason::ImpactTooLarge); // 平时的单照样拦
     EXPECT_TRUE(run(c().flatten(500'000, 77, report())));
-    const core::ExecReport r = result();
+    core::ExecReport r = result();
+    EXPECT_EQ(r.status, OrderStatus::Filled);
+    EXPECT_EQ(r.fill_qty, 125'000);
+
+    // 交易进程熔断时的平仓走普通的下单，靠 reduce_only 认出来
+    chain.wallet(me).weth = Int("12500000000000000000");
+    core::OrderRequest close = order(Side::Sell, 125'000);
+    close.reduce_only = true;
+    execute(close);
+    r = result();
     EXPECT_EQ(r.status, OrderStatus::Filled);
     EXPECT_EQ(r.fill_qty, 125'000);
 

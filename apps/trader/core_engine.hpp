@@ -10,7 +10,6 @@
 //   core-<启动时刻>.out             输出。每条命令、每个熔断事件一行文字。正常退出时最后一行是 end
 
 #include <cstdint>
-#include <deque>
 #include <optional>
 #include <string>
 #include <utility>
@@ -33,8 +32,8 @@ public:
     void on(const core::Msg& msg, const AccountSpec* spec);
     const std::vector<core::GatewayCmd>& commands() const { return commands_; }
     const std::vector<risk::CircuitEvent>& events() const { return events_; }
-    // 这一条产生的输出，已经写成文字。
-    std::string output() const;
+    // 这一条产生的输出写成文字，接在 out 后面。
+    void output(std::string& out) const;
     oms::Desk& desk() { return desk_; }
 
 private:
@@ -52,6 +51,7 @@ public:
     LineWriter(const LineWriter&) = delete;
     LineWriter& operator=(const LineWriter&) = delete;
     void append(const std::string& text) { buffer_ += text; }
+    std::string& buffer() { return buffer_; } // 直接往里写，省一次拼接
     void flush();
 
 private:
@@ -66,7 +66,7 @@ public:
             const Config& config, const SavedState& saved);
     void input(const core::Msg& msg) { input_.write(msg); }
     void account(const AccountSpec& spec); // 马上写盘
-    void output(const std::string& text) { output_.append(text); }
+    void output(const CoreEngine& engine) { engine.output(output_.buffer()); }
     void flush();
     void finish(); // 正常退出时：写上结束标记，断电也不丢
 

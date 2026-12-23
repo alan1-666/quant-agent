@@ -1,0 +1,50 @@
+{
+  "refdata": "/etc/quant/refdata.json",
+  "strategies_dir": "/var/lib/quant/strategies",
+  "state_dir": "/var/lib/quant/state",
+  "record_dir": "/var/lib/quant/record",
+  "results_dir": "/var/lib/quant/results",
+  "public_keys": [],
+  "admin_port": 8088,
+  "history_minutes": 10200,
+  "record_raw": false,
+  "idle_strategy": "backoff",
+  "cpu": {"core": -1, "strategy": -1, "recorder": -1, "admin": -1},
+  "venues": [
+    {"name": "binance_um", "gateway": "binance", "options": {"network": "mainnet"}, "cpu": -1},
+    {"name": "hyperliquid", "gateway": "hyperliquid", "options": {"network": "mainnet"}, "history_minutes": 4900, "cpu": -1},
+    {
+      "name": "uniswap_v3_arb",
+      "gateway": "uniswap_v3",
+      "options": {"nodes_file": "/etc/quant/secrets/arbitrum-nodes.json", "journal_dir": "/var/lib/quant/journal", "max_funds": "500"},
+      "history_minutes": 60,
+      "cpu": -1
+    }
+  ],
+  "accounts": [
+    {
+      "account_id": 101,
+      "venue": "binance_um",
+      "mode": "live",
+      "gateway": {"credentials_file": "/etc/quant/secrets/binance-101.json", "leverage": 3},
+      "day_loss": "0.03",
+      "drawdown": "0.1"
+    },
+    {
+      "account_id": 201,
+      "venue": "hyperliquid",
+      "mode": "live",
+      "gateway": {
+        "credentials_file": "/etc/quant/secrets/hyperliquid-201.json",
+        "master": "0x0000000000000000000000000000000000000000",
+        "leverage": 3
+      }
+    },
+    {
+      "account_id": 301,
+      "venue": "uniswap_v3_arb",
+      "mode": "live",
+      "gateway": {"credentials_file": "/etc/quant/secrets/uniswap-301.json"}
+    }
+  ]
+}

@@ -22,6 +22,7 @@
 
 #include "common.hpp"
 #include "quant/venues/gateway.hpp"
+#include "quant/venues/post.hpp"
 
 namespace quant::trader {
 
@@ -73,6 +74,7 @@ private:
     core::Venue venue_;
     venues::MarketConfig market_;
     Options options_;
+    venues::Poster poster_;
     boost::asio::io_context io_;
     boost::asio::steady_timer timer_;
     std::thread thread_;

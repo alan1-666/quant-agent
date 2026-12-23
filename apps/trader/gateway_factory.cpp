@@ -1,13 +1,48 @@
 #include "gateway_factory.hpp"
 
+#include <filesystem>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
 
 #include "fake_gateway.hpp"
+#include "json_object.hpp"
+#include "quant/evm/sign.hpp"
 
 namespace quant::trader {
+
+std::vector<LiveAccount> live_accounts(const Config& config, core::Venue venue) {
+    std::vector<LiveAccount> out;
+    for (const auto& [id, a] : config.accounts)
+        if (a.venue == venue && a.mode == approval::Mode::Live)
+            out.push_back({id, a.gateway});
+    return out;
+}
+
+void check_gateway(const VenueSettings& settings, venues::MarketConfig market,
+                   const std::vector<LiveAccount>& live) {
+    if (settings.gateway != "uniswap_v3") {
+        make_gateway(settings, std::move(market), live, core::utc_now_ns);
+        return;
+    }
+    // Uniswap 的网关一构造就锁住流水文件，会和正在跑的进程抢。所以账户单独查，再造一个不带账户的
+    const auto c = app::uniswap_config(settings.options, market, live);
+    for (const auto& a : c.accounts)
+        try {
+            (void)evm::PrivateKey::from_hex(a.private_key);
+        } catch (const std::exception& e) {
+            app::bad_config("账户 " + std::to_string(a.account_id) + " 的凭证文件", e.what());
+        }
+    if (!c.accounts.empty()) {
+        if (!std::filesystem::is_directory(c.journal_dir))
+            app::bad_config("journal_dir", c.journal_dir + " 不是目录，要先建好");
+        need_writable_dir(c.journal_dir);
+        for (const auto& f : std::filesystem::directory_iterator(c.journal_dir))
+            need_writable_file(f.path().string());
+    }
+    make_gateway(settings, std::move(market), {}, core::utc_now_ns);
+}
 
 std::unique_ptr<venues::Gateway> make_gateway(const VenueSettings& settings,
                                               venues::MarketConfig market,

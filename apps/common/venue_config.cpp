@@ -124,7 +124,7 @@ venues::hyperliquid::Config hyperliquid_config(const json& options, venues::Mark
         c.client.api.host = "api.hyperliquid-testnet.xyz";
     }
     std::int64_t weight = c.weight_per_minute;
-    o.integer("weight_per_minute", weight, 100, 1200);
+    o.integer("weight_per_minute", weight, 250, 1200); // 再低，一次对账要等一分钟以上
     c.weight_per_minute = static_cast<int>(weight);
     o.boolean("allow_without_dead_man", c.allow_without_dead_man);
     o.done();

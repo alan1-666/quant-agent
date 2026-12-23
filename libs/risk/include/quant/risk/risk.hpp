@@ -4,8 +4,8 @@
 // check 是纯函数：结果只取决于传进来的限额、当时的事实和订单本身，不读时间、不改状态。
 
 #include <cstdint>
-#include <deque>
 #include <unordered_map>
+#include <vector>
 
 #include "quant/core/order.hpp"
 #include "quant/core/refdata.hpp"
@@ -90,8 +90,10 @@ public:
     explicit OrderWindow(std::int64_t length_ns) : length_ns_(length_ns) {}
     void add(std::int64_t now_ns) { sent_.push_back(now_ns); }
     int count(std::int64_t now_ns) {
-        while (!sent_.empty() && now_ns - sent_.front() >= length_ns_)
-            sent_.pop_front();
+        auto alive = sent_.begin();
+        while (alive != sent_.end() && now_ns - *alive >= length_ns_)
+            ++alive;
+        sent_.erase(sent_.begin(), alive);
         return static_cast<int>(sent_.size());
     }
     // 最早什么时候能腾出一个名额。先调过 count，过期的已经清掉。
@@ -102,7 +104,8 @@ public:
 
 private:
     std::int64_t length_ns_;
-    std::deque<std::int64_t> sent_;
+    // 不用 deque：它边走边分配新块。窗口里最多几百张单，从头上删也就是挪几百个数
+    std::vector<std::int64_t> sent_;
 };
 
 Verdict check(const Limits& limits, const Context& ctx, const core::OrderRequest& order);

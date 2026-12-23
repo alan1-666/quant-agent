@@ -95,9 +95,10 @@ void Sim::submit(const OrderRequest& o, std::int64_t now_ns, std::vector<ExecRep
                 ? notional(o.price, b->info.price_exp, o.qty, b->info.qty_exp) > cash_
                 : o.qty > b->position)
             return reject(RejectReason::InsufficientFunds);
-        // 池子的状态没人交易就不变，所以现在算出的冲击就是成交时的冲击
+        // 池子的状态没人交易就不变，所以现在算出的冲击就是成交时的冲击。熔断平仓的单不受上限管，
+        // 和真网关一样，只靠保护价兜底
         auto q = pool_quote(*b, o);
-        if (!q || q->too_far) {
+        if (!q || (q->too_far && !(o.reduce_only && o.side == Side::Sell))) {
             ++impact_rejects_;
             return reject(RejectReason::ImpactTooLarge);
         }

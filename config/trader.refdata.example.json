@@ -1,0 +1,82 @@
+{
+  "instruments": [
+    {
+      "id": 1,
+      "venue": "binance_um",
+      "kind": "perp",
+      "symbol": "BTCUSDT",
+      "price_exp": 2,
+      "qty_exp": 3,
+      "tick": "0.10",
+      "lot": "0.001",
+      "min_notional": "50",
+      "maker_fee": "0.0002",
+      "taker_fee": "0.0005",
+      "slippage": "0.0002"
+    },
+    {
+      "id": 2,
+      "venue": "binance_um",
+      "kind": "perp",
+      "symbol": "ETHUSDT",
+      "price_exp": 2,
+      "qty_exp": 3,
+      "tick": "0.01",
+      "lot": "0.001",
+      "min_notional": "20",
+      "maker_fee": "0.0002",
+      "taker_fee": "0.0005",
+      "slippage": "0.0002"
+    },
+    {
+      "id": 3,
+      "venue": "uniswap_v3_arb",
+      "kind": "spot",
+      "symbol": "WETHUSDC_500",
+      "price_exp": 4,
+      "qty_exp": 4,
+      "tick": "0.0001",
+      "lot": "0.0001",
+      "min_notional": "1",
+      "maker_fee": "0",
+      "taker_fee": "0.0005",
+      "slippage": "0",
+      "pool": {
+        "base_decimals": 18,
+        "quote_decimals": 6,
+        "gas_units": 300000,
+        "max_impact": "0.001"
+      }
+    },
+    {
+      "id": 4,
+      "venue": "hyperliquid",
+      "kind": "perp",
+      "symbol": "BTC",
+      "price_exp": 1,
+      "qty_exp": 5,
+      "tick": "1",
+      "lot": "0.00001",
+      "min_notional": "10",
+      "maker_fee": "0.00015",
+      "taker_fee": "0.00045",
+      "slippage": "0.0002",
+      "price_from": "binance_um/BTCUSDT"
+    },
+    {
+      "id": 5,
+      "venue": "hyperliquid",
+      "kind": "perp",
+      "symbol": "ETH",
+      "price_exp": 2,
+      "qty_exp": 4,
+      "tick": "0.1",
+      "lot": "0.0001",
+      "min_notional": "10",
+      "maker_fee": "0.00015",
+      "taker_fee": "0.00045",
+      "slippage": "0.0002",
+      "price_from": "binance_um/ETHUSDT"
+    }
+  ]
+}

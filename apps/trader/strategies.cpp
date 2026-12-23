@@ -22,25 +22,60 @@ constexpr std::int64_t kFundingWaitNs = 45 * kSecondNs;
 std::string scope_of(std::uint32_t strategy) {
     return scope_name(AdminCmd::Scope::Strategy, strategy);
 }
+std::string loaded_path(const std::string& state_dir) {
+    return state_dir + "/loaded.json";
+}
 } // namespace
+
+approval::Policy policy_of(const Config& config) {
+    approval::Policy p;
+    p.public_keys = config.public_keys;
+    for (const auto& [id, a] : config.accounts)
+        p.accounts[id] = a.mode;
+    return p;
+}
+
+AccountSpec spec_of(const approval::Strategy& m) {
+    return {.strategy_id = m.strategy_id,
+            .account_id = m.account_id,
+            .capital = m.capital,
+            .leverage_bp = m.leverage_bp,
+            .bar_minutes = 0,
+            .instruments = m.instruments};
+}
+
+void confirm(const Config& config, AccountSpec& spec, const backtest::StrategyHost& host) {
+    auto listed = spec.instruments, declared = host.spec().instruments;
+    std::ranges::sort(listed);
+    std::ranges::sort(declared);
+    if (listed != declared)
+        throw std::invalid_argument("清单里的品种和模块自己声明的不一致");
+    spec.bar_minutes = host.spec().bar_minutes;
+    spec.instruments = host.spec().instruments;
+    // 在这里先配一遍：配不出来的，不能等到核心线程上才发现
+    oms::Desk({make_account(config, spec)});
+}
+
+std::vector<AccountSpec> load_orphans(const std::string& state_dir) {
+    const std::string path = loaded_path(state_dir);
+    std::vector<AccountSpec> out;
+    if (!std::filesystem::exists(path))
+        return out;
+    try {
+        for (const auto& j : json::parse(read_all(path)))
+            out.push_back(spec_from_json(j));
+    } catch (const std::exception& e) {
+        throw std::runtime_error(path + " 读不懂。它记着哪些账户可能还有持仓，先人工检查：" +
+                                 e.what());
+    }
+    return out;
+}
 
 Strategies::Strategies(const Config& config, Events& events, std::set<std::uint32_t> disabled,
                        Send send, std::function<void()> alive)
-    : config_(config), events_(events), disabled_(std::move(disabled)), send_(std::move(send)),
-      alive_(std::move(alive)) {
-    policy_.public_keys = config.public_keys;
-    for (const auto& [id, a] : config.accounts)
-        policy_.accounts[id] = a.mode;
+    : config_(config), events_(events), policy_(policy_of(config)), disabled_(std::move(disabled)),
+      send_(std::move(send)), alive_(std::move(alive)), orphans_(load_orphans(config_.state_dir)) {
     std::filesystem::create_directories(config_.state_dir + "/inputs");
-    if (std::filesystem::exists(loaded_path())) {
-        try {
-            for (const auto& j : json::parse(read_all(loaded_path())))
-                orphans_.push_back(spec_from_json(j));
-        } catch (const std::exception& e) {
-            throw std::runtime_error(
-                loaded_path() + " 读不懂。它记着哪些账户可能还有持仓，先人工检查：" + e.what());
-        }
-    }
 }
 
 Strategies::~Strategies() = default;
@@ -62,7 +97,7 @@ void Strategies::save_loaded() const {
     for (const auto& s : orphans_)
         list.push_back(to_json(s));
     try {
-        write_atomically(loaded_path(), list.dump(2) + "\n");
+        write_atomically(loaded_path(config_.state_dir), list.dump(2) + "\n");
     } catch (const std::exception& e) {
         fatal(kThread, e.what()); // 记不下来就不能开新账户：万一这时死了，仓位没人管
     }
@@ -165,12 +200,7 @@ void Strategies::adopt_orphan(const AccountSpec& spec, std::int64_t now) {
 void Strategies::consider(const std::string& name, std::int64_t now) {
     try {
         approval::Strategy m = approval::load(config_.strategies_dir, name, policy_, now);
-        AccountSpec spec{.strategy_id = m.strategy_id,
-                         .account_id = m.account_id,
-                         .capital = m.capital,
-                         .leverage_bp = m.leverage_bp,
-                         .bar_minutes = 0,
-                         .instruments = m.instruments};
+        AccountSpec spec = spec_of(m);
         // 不用比模式：一个账户是模拟还是实盘由本机配置定死，清单和它对不上，上面 load 就不收
         if (auto it = running_.find(m.strategy_id); it != running_.end()) {
             Instance& s = it->second;
@@ -207,15 +237,7 @@ void Strategies::consider(const std::string& name, std::int64_t now) {
         s.wasm = std::move(m.wasm);
         s.expires_at_ns = m.expires_at_ns;
         open_module(s, now);
-        auto listed = s.spec.instruments, declared = s.host->spec().instruments;
-        std::ranges::sort(listed);
-        std::ranges::sort(declared);
-        if (listed != declared)
-            throw std::invalid_argument("清单里的品种和模块自己声明的不一致");
-        s.spec.bar_minutes = s.host->spec().bar_minutes;
-        s.spec.instruments = s.host->spec().instruments;
-        // 在这里先配一遍：配不出来的，不能等到核心线程上才发现
-        oms::Desk({make_account(config_, s.spec)});
+        confirm(config_, s.spec, *s.host);
         if (disabled_.contains(m.strategy_id)) { // 上次退出时就是停用的
             close_module(s);
             s.state = State::Stopped;
@@ -365,8 +387,9 @@ void Strategies::on_market(const Stamped& m, std::int64_t now) {
         Series& s = series_[f->instrument_id];
         if (f->next_ns > 0 && f->next_ns != s.next_ns) {
             // 一到点，预测值就换成再下一次的，而这一次的结果还没来，要记着等。
-            // 没到点就变了，是交易所改了时间
-            if (s.next_ns > 0 && f->recv_ts >= s.next_ns - kSecondNs)
+            // 没到点就变了，是交易所改了时间。到没到点要看交易所的钟，本机的可能慢几秒；
+            // 有的场所不给时间，只能看本机的
+            if (s.next_ns > 0 && std::max(f->exch_ts, f->recv_ts) >= s.next_ns - kSecondNs)
                 s.due_ns = s.next_ns;
             s.next_ns = f->next_ns;
         }

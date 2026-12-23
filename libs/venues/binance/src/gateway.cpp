@@ -26,6 +26,7 @@
 #include "quant/md/staleness.hpp"
 #include "quant/net/ws_client.hpp"
 #include "quant/venues/binance/parser.hpp"
+#include "quant/venues/post.hpp"
 
 namespace quant::venues::binance {
 namespace {
@@ -236,12 +237,16 @@ public:
         });
         if (it == accounts_.end())
             throw std::invalid_argument("账户没配在币安网关里：" + std::to_string(cmd.account_id));
-        post([this, a = it->get(), cmd, received = mono_now_ns()] { on_cmd(*a, cmd, received); });
+        if (!stopping_)
+            poster_(io_, [this, a = it->get(), cmd, received = mono_now_ns()] {
+                if (!stopped_)
+                    on_cmd(*a, cmd, received);
+            });
     }
 
     void post(std::function<void()> fn) override {
         if (!stopping_)
-            boost::asio::post(io_, [this, fn = std::move(fn)] {
+            poster_(io_, [this, fn = std::move(fn)] {
                 if (!stopped_)
                     fn();
             });
@@ -1386,7 +1391,8 @@ private:
         bar_conflicts_{0}, unknown_orders_{0}, deadman_failures_{0};
     core::Histogram parse_;
 
-    // 声明的顺序就是反着析构的顺序：连接先拆，io_context 最后拆
+    // 声明的顺序就是反着析构的顺序：连接先拆，io_context 和它用的池子最后拆
+    Poster poster_;
     boost::asio::io_context io_{1};
     boost::asio::ssl::context tls_ = net::make_tls_context();
     FrameParser parser_;

@@ -58,7 +58,8 @@ def test_targets_match_an_offline_replay(session):
     assert align(["targets", "--replay", str(out), str(core)]) == 0
 
 
-def test_the_real_program_stops_on_sigterm_and_replays(tmp_path):
+def write_config(tmp_path):
+    """样例配置，路径换到临时目录，场所换成假网关：测试不连外网。"""
     config = json.loads((REPO / "config/trader.example.json").read_text())
     refdata = {"id": 1, "venue": "binance_um", "kind": "perp", "symbol": "BTCUSDT", "price_exp": 2, "qty_exp": 3,
                "tick": "0.10", "lot": "0.001", "min_notional": "50", "maker_fee": "0.0002", "taker_fee": "0.0005",
@@ -68,10 +69,16 @@ def test_the_real_program_stops_on_sigterm_and_replays(tmp_path):
         k: str(tmp_path / k) for k in ("strategies_dir", "state_dir", "record_dir", "results_dir")
     }
     config |= {"refdata": str(tmp_path / "refdata.json"), "admin_port": 0, "min_free_gb": 0}
+    config["venues"] = [{"name": "binance_um", "gateway": "fake", "options": {"poll_ms": 200}}]
+    config["accounts"] = config["accounts"][:1]
     (tmp_path / "strategies_dir/strategies.d").mkdir(parents=True)
     path = tmp_path / "trader.json"
     path.write_text(json.dumps(config))
+    return path
 
+
+def test_the_real_program_stops_on_sigterm_and_replays(tmp_path):
+    path = write_config(tmp_path)
     with subprocess.Popen([TRADER, "--config", path], stderr=subprocess.PIPE, text=True) as p:
         try:
             port = next(line for line in p.stderr if "127.0.0.1:" in line).rsplit(":", 1)[1].strip()
@@ -92,3 +99,42 @@ def test_the_real_program_stops_on_sigterm_and_replays(tmp_path):
         [TRADER, "--config", path, "--replay-core", rec], capture_output=True, text=True, timeout=60
     )
     assert replay.returncode == 0, replay.stderr
+
+
+def test_the_example_needs_nothing_outside_the_repository(tmp_path):
+    """刚克隆下来的仓库里没有 data/ 和 runs/，样例也要能用。"""
+    names = subprocess.run(
+        ["git", "ls-files", "config"], cwd=REPO, capture_output=True, text=True, check=True
+    ).stdout.split()
+    (tmp_path / "config").mkdir()
+    for name in names:
+        (tmp_path / name).write_bytes((REPO / name).read_bytes())
+    r = subprocess.run(
+        [TRADER, "--config", "config/trader.example.json", "--check"],
+        cwd=tmp_path, capture_output=True, text=True, timeout=60,
+    )  # fmt: skip
+    assert r.returncode == 0, r.stderr
+    assert r.stdout.count("，模拟，") == 3 and "实盘" not in r.stdout
+    assert [p.name for p in tmp_path.iterdir()] == ["config"]
+
+
+def test_check_and_exit_codes(tmp_path):
+    """2 = 再起一次还是一样，systemd 靠它决定不反复拉起。"""
+    path = write_config(tmp_path)
+
+    def run(*args):
+        return subprocess.run(
+            [TRADER, "--config", path, *args], capture_output=True, text=True, timeout=60
+        )
+
+    good = run("--check")
+    assert good.returncode == 0 and "账户 101：binance_um，模拟" in good.stdout, good.stderr
+    assert not (tmp_path / "state_dir").exists()  # 只看，不留东西
+    config = json.loads(path.read_text())
+    path.write_text(json.dumps(config | {"state_dir": str(path)}))
+    for args in (["--check"], []):
+        bad = run(*args)
+        assert bad.returncode == 2 and bad.stderr, args
+    path.write_text("{")
+    for args in (["--check"], []):
+        assert run(*args).returncode == 2, args

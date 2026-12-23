@@ -45,11 +45,12 @@ struct Config {
     std::int64_t leverage_bp = 10'000; // 杠杆上限，万分之一。weight = 1 对应 capital × 杠杆 的名义
     Money rebalance_threshold{};       // 目标和现状差得比这还少就不动（默认取资金的 0.5%）
     Algo algo = Algo::PassiveThenCross;
-    std::int64_t requote_ns = 20'000'000'000;       // 挂单这么久没成交就撤掉重挂
-    std::int64_t deadline_ns = 120'000'000'000;     // 一次执行最多挂这么久，之后吃单
-    std::int64_t cross_band = 500'000;              // 吃单的保护价离盘口多远，10^-8（0.005 = 0.5%）
-    std::int64_t report_timeout_ns = 5'000'000'000; // 发单或撤单后这么久没回报就去查单
-    std::int64_t retry_ns = 60'000'000'000;         // 被风控拒绝或吃单没成交后，隔这么久再试
+    std::int64_t requote_ns = 20'000'000'000;   // 挂单这么久没成交就撤掉重挂
+    std::int64_t deadline_ns = 120'000'000'000; // 一次执行最多挂这么久，之后吃单
+    std::int64_t cross_band = 500'000;          // 吃单的保护价离盘口多远，10^-8（0.005 = 0.5%）
+    // 发单或撤单后这么久没回报就去查单；实盘里吃单收到以后这么久没结果，也去查
+    std::int64_t report_timeout_ns = 5'000'000'000;
+    std::int64_t retry_ns = 60'000'000'000; // 被风控拒绝或吃单没成交后，隔这么久再试
     std::int64_t rate_window_ns = 10'000'000'000;
     // 只许减仓时（熔断，或者行情陈旧）怎么对待一个会加仓的目标。
     //   false：加仓的单被风控拒掉，已经挂着的不管。
@@ -174,6 +175,9 @@ private:
     void apply(Leg& l, Event e, std::int64_t now_ns, std::vector<Command>& out);
     Money gross_except(const Leg& skip) const;
     std::uint64_t next_id();
+    // 交易进程里才是真的。吃单在途时怎么办，只改了实盘这一边：回测照老规矩走，
+    // 已有的回测结果逐字节不变（同 clamp_to_reduce）。
+    bool live() const { return venue_orders_ != nullptr; }
     core::MdStatus::State md_state(const Leg& l) const { return std::max(l.md, venue_md_); }
     risk::Circuits& circuits() { return shared_circuits_ ? *shared_circuits_ : own_circuits_; }
     const risk::Circuits& circuits() const {
@@ -185,7 +189,7 @@ private:
     risk::Circuits own_circuits_;
     risk::Circuits* shared_circuits_;
     risk::OrderWindow own_orders_;
-    risk::OrderWindow* venue_orders_; // 空表示场所上只有自己
+    risk::OrderWindow* venue_orders_; // 空表示场所上只有自己，只有回测这样
     core::MdStatus::State venue_md_{};
     Money equity_ = 0;
     std::uint32_t seq_ = 0;

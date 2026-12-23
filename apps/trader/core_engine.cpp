@@ -21,7 +21,7 @@ namespace {
 
 constexpr const char* kEnd = "end\n";
 
-std::string line(const GatewayCmd& c) {
+void line(std::string& out, const GatewayCmd& c) {
     char buf[256];
     const OrderRequest& o = c.order;
     std::snprintf(buf, sizeof buf,
@@ -31,10 +31,10 @@ std::string line(const GatewayCmd& c) {
                   static_cast<unsigned long long>(o.cl_id), o.instrument_id,
                   static_cast<unsigned>(o.side), static_cast<unsigned>(o.kind),
                   static_cast<long long>(o.price), static_cast<long long>(o.qty), o.reduce_only);
-    return buf;
+    out += buf;
 }
 
-std::string line(const risk::CircuitEvent& e) {
+void line(std::string& out, const risk::CircuitEvent& e) {
     char buf[256];
     std::snprintf(buf, sizeof buf,
                   "event t=%lld scope=%u id=%u from=%u to=%u reason=%u value=%lld limit=%lld "
@@ -43,7 +43,7 @@ std::string line(const risk::CircuitEvent& e) {
                   static_cast<unsigned>(e.from), static_cast<unsigned>(e.to),
                   static_cast<unsigned>(e.cause.reason), static_cast<long long>(e.cause.value),
                   static_cast<long long>(e.cause.limit), e.cause.instrument_id);
-    return buf;
+    out += buf;
 }
 
 std::string stem(const std::string& rec) {
@@ -59,6 +59,7 @@ CoreEngine::CoreEngine(const Config& config, const SavedState& saved, std::int64
     for (const auto& [key, cause] : saved.circuits)
         desk_.circuits().escalate(key.second, cause, boot_ns);
     desk_.circuits().take_events(); // 上次就报过了
+    commands_.reserve(64);          // 几个账户碰巧同时出命令时也不用再要内存
 }
 
 void CoreEngine::on(const Msg& msg, const AccountSpec* spec) {
@@ -73,19 +74,18 @@ void CoreEngine::on(const Msg& msg, const AccountSpec* spec) {
     events_ = desk_.circuits().take_events();
 }
 
-std::string CoreEngine::output() const {
-    std::string out;
+void CoreEngine::output(std::string& out) const {
     for (const auto& e : events_)
-        out += line(e);
+        line(out, e);
     for (const auto& c : commands_)
-        out += line(c);
-    return out;
+        line(out, c);
 }
 
 LineWriter::LineWriter(const std::string& path)
     : path_(path), fd_(::open(path.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600)) {
     if (fd_ < 0)
         throw std::runtime_error("打不开 " + path + "：" + std::system_category().message(errno));
+    buffer_.reserve(16 * 1024); // 一个 Tick 之内的几十行
 }
 
 LineWriter::~LineWriter() {
@@ -173,9 +173,10 @@ ReplayResult replay_core(const Config& config, const std::string& rec, const std
         engine.on(*msg, spec ? &*spec : nullptr);
         engine.desk().take_unloaded();
         r.commands += engine.commands().size();
-        const std::string output = engine.output();
-        lines += std::ranges::count(output, '\n');
-        r.output += output;
+        const std::size_t before = r.output.size();
+        engine.output(r.output);
+        lines += std::count(r.output.begin() + static_cast<std::ptrdiff_t>(before), r.output.end(),
+                            '\n');
     }
     r.tail_bytes = reader.size() - reader.offset();
 

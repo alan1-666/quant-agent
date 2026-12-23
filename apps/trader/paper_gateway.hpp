@@ -44,6 +44,11 @@ public:
                  const std::vector<PaperAccount>& paper, std::set<std::uint32_t> live,
                  std::string dir, Clock clock, Events& events);
 
+    // 这个账户存在哪个文件里。
+    static std::string path_of(const std::string& dir, std::uint32_t account_id) {
+        return dir + "/paper-" + std::to_string(account_id) + ".json";
+    }
+
     core::Venue venue() const override { return inner_->venue(); }
     void start(venues::EventSink& sink) override;
     void stop() override { inner_->stop(); }
@@ -83,6 +88,8 @@ private:
     void load(Account& a);
     void save(const Account& a) const;
 
+    // 命令走队列，投递出去的函数只带一个指针：把命令装进函数里，每条都要向系统要一次内存
+    Queue<core::GatewayCmd, 1024> commands_{"core→paper"};
     std::unique_ptr<venues::Gateway> inner_;
     std::vector<core::Instrument> instruments_;
     std::set<std::uint32_t> live_;
@@ -91,6 +98,7 @@ private:
     venues::EventSink* sink_ = nullptr;
     std::map<std::uint32_t, Account> accounts_;
     std::set<std::uint32_t> marked_; // 这次启动以来收到过价格的品种
+    std::int64_t venue_ns_ = 0;      // 最近一条行情里交易所的时间
 };
 
 } // namespace quant::trader

@@ -57,15 +57,26 @@ Config config() {
 // 行情：买一 49999.9、卖一 50000.1、标记 50000.0。0.001 个 = 50 美元，资金 1 万，所以 weight 0.5 =
 // 0.1 个。
 struct Fixture {
-    Instrument info = btc();
+    Instrument info;
+    quant::risk::OrderWindow window{10 * kSec};
     Oms oms;
     std::vector<Command> out;
 
-    explicit Fixture(Config c = config()) : oms({&info, 1}, std::move(c)) {
+    // live：和交易进程一样，几个策略共用一个场所的频率。不给就是回测。
+    explicit Fixture(Config c = config(), bool live = false, Instrument i = btc())
+        : info(std::move(i)), oms({&info, 1}, std::move(c), nullptr, live ? &window : nullptr) {
         oms.on_market(1, 499'999, 500'001, 500'000, 0);
         oms.on_equity(10'000 * kUsd);
     }
     std::vector<Command> take() { return std::exchange(out, {}); }
+    // 定时器走到这一刻。实盘会来查单，都答「还在走」；返回其余的命令。
+    std::vector<Command> tick(const OrderRequest& o, std::int64_t now) {
+        oms.on_timer(now, out);
+        auto c = take();
+        if (std::erase_if(c, [](const Command& x) { return x.kind == Command::Kind::Query; }))
+            report(o, OrderStatus::New, now);
+        return c;
+    }
     Command only() {
         auto c = take();
         EXPECT_EQ(c.size(), 1u);
@@ -553,11 +564,130 @@ TEST(Circuit, FlattenClosesThePositionImmediatelyAndIgnoresNewTargets) {
     EXPECT_EQ(close.kind, OrderKind::Ioc); // 不挂单，直接吃
     EXPECT_EQ(close.side, Side::Sell);
     EXPECT_EQ(close.qty, 100);
-    f.report(close, OrderStatus::Filled, 1 * kSec, 100);
+    f.report(close, OrderStatus::New, 1 * kSec); // 交易所说收到了：等它成交，不能撤自己的平仓单
+    f.oms.on_timer(2 * kSec, f.out);
+    EXPECT_TRUE(f.take().empty());
+    f.report(close, OrderStatus::Filled, 2 * kSec, 100);
     EXPECT_EQ(f.oms.position(1), 0);
     f.oms.on_target(1, 0.5, 2 * kSec, f.out);
     f.oms.on_timer(10 * kMin, f.out);
     EXPECT_TRUE(f.take().empty());
+}
+
+// 平仓时，方向和数量都对、但还在挂着等的单也要撤，换成马上吃的。
+TEST(Circuit, FlattenReplacesARestingCloseWithAnAggressiveOne) {
+    Fixture f;
+    f.oms.on_target(1, 0.5, 0, f.out);
+    f.report(f.only().order, OrderStatus::Filled, 0, 100);
+    f.oms.on_target(1, 0.0, 1 * kSec, f.out);
+    const auto resting = f.only().order;
+    EXPECT_EQ(resting.kind, OrderKind::PostOnly);
+    f.report(resting, OrderStatus::New, 1 * kSec);
+    f.oms.escalate(CircuitState::Flatten, 2 * kSec, f.out);
+    EXPECT_EQ(f.only().kind, Command::Kind::Cancel);
+    f.report(resting, OrderStatus::Canceled, 2 * kSec);
+    EXPECT_EQ(f.only().order.kind, OrderKind::Ioc);
+}
+
+// 吃单不会「挂太久」。链上先授权再兑换，二十秒没结果很正常；撤掉的话兑换就不发了，还要再等一轮冷却。
+TEST(Circuit, AnAggressiveOrderIsNeverPulledForBeingOld) {
+    Fixture f(config(), true);
+    f.oms.adopt(1, 100);
+    f.oms.escalate(CircuitState::Flatten, 1 * kSec, f.out);
+    auto close = f.only().order;
+    f.report(close, OrderStatus::New, 1 * kSec);
+    EXPECT_TRUE(f.tick(close, 1 * kSec + config().requote_ns).empty());
+    EXPECT_TRUE(f.tick(close, 50 * kSec).empty());
+    // 前两张都没吃到，各等一分钟。第三张发出时，离开始平仓已经超过一次执行的截止时间
+    f.report(close, OrderStatus::Canceled, 60 * kSec);
+    f.oms.on_timer(120 * kSec, f.out);
+    close = f.only().order;
+    f.report(close, OrderStatus::Canceled, 121 * kSec);
+    f.oms.on_timer(181 * kSec, f.out);
+    close = f.only().order;
+    f.report(close, OrderStatus::New, 181 * kSec);
+    EXPECT_TRUE(f.tick(close, 182 * kSec).empty());
+
+    // 没有熔断也一样：到了截止时间改成吃单的那一张
+    Fixture g(config(), true);
+    g.oms.on_target(1, 0.5, 0, g.out);
+    const auto resting = g.only().order;
+    g.report(resting, OrderStatus::New, 0);
+    g.oms.on_timer(120 * kSec, g.out);
+    EXPECT_EQ(g.only().kind, Command::Kind::Cancel);
+    g.report(resting, OrderStatus::Canceled, 120 * kSec);
+    const auto cross = g.only().order;
+    ASSERT_EQ(cross.kind, OrderKind::Ioc);
+    g.report(cross, OrderStatus::New, 120 * kSec);
+    EXPECT_TRUE(g.tick(cross, 121 * kSec).empty());
+    EXPECT_TRUE(g.tick(cross, 150 * kSec).empty());
+}
+
+// 上面这些只改实盘。回测照老规矩：不查单；二十秒没结果就撤；撤掉以后不管为什么都等一分钟。
+// 改了的话，已有的回测结果全都会变，而入库的基准只有一小段，不一定碰得到。
+TEST(Circuit, TheBacktestKeepsItsOldRulesForAggressiveOrders) {
+    auto cfg = config();
+    cfg.algo = Algo::Immediate;
+    Fixture f(cfg);
+    f.oms.on_target(1, 0.5, 0, f.out);
+    auto o = f.only().order;
+    f.report(o, OrderStatus::New, 0);
+    f.oms.on_timer(19 * kSec, f.out);
+    EXPECT_TRUE(f.take().empty());
+    f.oms.on_timer(20 * kSec, f.out);
+    EXPECT_EQ(f.only().kind, Command::Kind::Cancel);
+    f.report(o, OrderStatus::Canceled, 20 * kSec);
+    f.oms.on_timer(80 * kSec - 1, f.out);
+    EXPECT_TRUE(f.take().empty());
+    f.oms.on_timer(80 * kSec, f.out);
+    o = f.only().order;
+
+    f.report(o, OrderStatus::New, 80 * kSec);
+    f.oms.on_target(1, 0.6, 81 * kSec, f.out); // 主意变了
+    EXPECT_EQ(f.only().kind, Command::Kind::Cancel);
+    f.report(o, OrderStatus::Canceled, 82 * kSec);
+    f.oms.on_timer(142 * kSec - 1, f.out);
+    EXPECT_TRUE(f.take().empty());
+    f.oms.on_timer(142 * kSec, f.out);
+    EXPECT_EQ(f.only().order.qty, 120);
+}
+
+// 开始平仓时有一张加仓的吃单在途。它没成交不是因为价格，平仓不能替它等那一分钟。
+TEST(Circuit, FlattenDoesNotWaitOutTheCooldownOfTheOrderBeforeIt) {
+    Instrument info = btc();
+    info.kind = Kind::Spot;
+    info.pool = {
+        .base_decimals = 18, .quote_decimals = 6, .gas_units = 1, .max_impact = kMoneyOne / 1000};
+    for (const bool pulled : {true, false}) {
+        Fixture f(config(), true, info);
+        f.oms.adopt(1, 50);
+        f.oms.on_target(1, 0.5, 0, f.out);
+        const auto add = f.only().order;
+        EXPECT_FALSE(add.reduce_only);
+        if (pulled)
+            f.report(add, OrderStatus::New, 0);
+        f.oms.escalate(CircuitState::Flatten, 1 * kSec, f.out);
+        if (pulled) // 交易所收到了：我们撤
+            EXPECT_EQ(f.only().kind, Command::Kind::Cancel);
+        else // 还没有回音：等它，结果它自己没成交
+            EXPECT_TRUE(f.take().empty());
+        f.report(add, OrderStatus::Canceled, 2 * kSec);
+        const auto close = f.only().order; // 马上
+        EXPECT_EQ(close.side, Side::Sell);
+        EXPECT_EQ(close.qty, 50);
+        EXPECT_TRUE(close.reduce_only); // 平仓的现货单带着它，池子的冲击上限就不拦
+        // 平仓单自己没吃到，还是隔一分钟再试
+        f.report(close, OrderStatus::Canceled, 3 * kSec);
+        f.oms.on_timer(62 * kSec, f.out);
+        EXPECT_TRUE(f.take().empty());
+        f.oms.on_timer(63 * kSec, f.out);
+        EXPECT_EQ(f.only().order.qty, 50);
+    }
+    // 平时的卖出不带
+    Fixture f(config(), true, info);
+    f.oms.adopt(1, 50);
+    f.oms.on_target(1, 0.0, 0, f.out);
+    EXPECT_FALSE(f.only().order.reduce_only);
 }
 
 TEST(Circuit, ReduceOnlyStillAllowsClosing) {
@@ -719,6 +849,25 @@ TEST(Clamp, AFlipOnlyGoesToFlat) {
     }
 }
 
+// 翻仓的吃单在途时切到只许减仓：撤掉换成只平到零的那一张，不用替旧单等冷却。
+TEST(Clamp, AnIocThatWouldFlipIsReplacedAtOnce) {
+    auto cfg = clamped();
+    cfg.algo = Algo::Immediate;
+    Fixture f(cfg, true);
+    f.oms.adopt(1, 100);
+    f.oms.on_target(1, -0.5, 0, f.out);
+    const auto flip = f.only().order;
+    EXPECT_EQ(flip.qty, 200);
+    f.report(flip, OrderStatus::New, 1);
+    f.oms.escalate(CircuitState::ReduceOnly, 2, f.out);
+    f.oms.on_timer(2, f.out);
+    EXPECT_EQ(f.only().kind, Command::Kind::Cancel);
+    f.report(flip, OrderStatus::Canceled, 3);
+    const auto close = f.only().order;
+    EXPECT_EQ(close.side, Side::Sell);
+    EXPECT_EQ(close.qty, 100);
+}
+
 TEST(Clamp, StaleMarketDataBehavesLikeReduceOnlyAndClearsByItself) {
     Fixture f(clamped());
     f.oms.on_target(1, 0.5, 0, f.out);
@@ -861,6 +1010,35 @@ TEST(Timeout, TheQueryIsRepeatedUntilSomethingComesBack) {
     EXPECT_EQ(f.oms.oldest_unknown(15 * kSec).instrument_id, 1u);
     f.report(o, OrderStatus::Filled, 16 * kSec, 100);
     EXPECT_EQ(f.oms.oldest_unknown(17 * kSec).instrument_id, 0u);
+}
+
+// 吃单收到以后一直没有结果，就是结果丢了：去查。不撤，撤不回答我们「到底成交了没有」。
+TEST(Timeout, AnAcknowledgedIocWithoutAResultIsQueried) {
+    auto cfg = config();
+    cfg.algo = Algo::Immediate;
+    Fixture f(cfg, true);
+    f.oms.on_target(1, 0.5, 0, f.out);
+    const auto o = f.only().order;
+    f.report(o, OrderStatus::New, 1 * kSec);
+    f.oms.on_timer(6 * kSec - 1, f.out);
+    EXPECT_TRUE(f.take().empty());
+    f.oms.on_timer(6 * kSec, f.out);
+    EXPECT_EQ(f.only().kind, Command::Kind::Query);
+    f.report(o, OrderStatus::New, 7 * kSec); // 还在走
+    EXPECT_EQ(f.oms.live_order_state(1), State::New);
+    f.oms.on_timer(12 * kSec, f.out);
+    EXPECT_EQ(f.only().kind, Command::Kind::Query);
+    // 一直没有回答：算查不到状态的单，上层的风控会管
+    f.oms.on_timer(40 * kSec, f.out);
+    EXPECT_EQ(f.oms.oldest_unknown(40 * kSec).age_ns, 28 * kSec);
+
+    // 挂单在场上待着是正常的，不查
+    cfg.algo = Algo::PassiveThenCross;
+    Fixture g(cfg, true);
+    g.oms.on_target(1, 0.5, 0, g.out);
+    g.report(g.only().order, OrderStatus::New, 0);
+    g.oms.on_timer(19 * kSec, g.out);
+    EXPECT_TRUE(g.take().empty());
 }
 
 TEST(Circuit, FlattenIgnoresTheRebalanceThreshold) {

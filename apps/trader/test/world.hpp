@@ -27,8 +27,12 @@
 #include <gtest/gtest.h>
 #include <openssl/evp.h>
 #include <openssl/pem.h>
+#include <spawn.h>
 #include <unistd.h>
 #include <wasmtime.hh>
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#endif
 
 #include <boost/asio/connect.hpp>
 #include <boost/asio/io_context.hpp>
@@ -42,6 +46,8 @@
 #include "quant/wasm/abi.hpp"
 #include "quant/wasm/input_log.hpp"
 #include "trader.hpp"
+
+extern char** environ;
 
 namespace quant::trader::test {
 
@@ -95,6 +101,25 @@ inline std::vector<std::uint8_t> constant_strategy(double weight, std::uint32_t 
             i32.const 512)))",
                   instrument, instrument, static_cast<long long>(trap_from),
                   static_cast<long long>(trap_from), weight);
+    return wasmtime::wat2wasm(wat).unwrap();
+}
+
+// 1 分钟线。双数分钟给 weight，单数分钟给 -weight：每分钟都要换仓。
+inline std::vector<std::uint8_t> flip_strategy(double weight) {
+    char wat[4096];
+    std::snprintf(wat, sizeof wat, R"((module (memory (export "memory") 1)
+        (data (i32.const 0) "\02\00\00\00\01\00\00\00\01\00\00\00\01\00\00\00\00\00\00\00\01\00\00\00")
+        (data (i32.const 512) "\01\00\00\00\00\00\00\00\01\00\00\00\00\00\00\00")
+        (func (export "qs_spec") (result i32) i32.const 0)
+        (func (export "qs_input") (param i32) (result i32) i32.const 128)
+        (func (export "qs_panic_buf") (result i32) i32.const 64)
+        (func (export "qs_on_bar") (param i32) (result i32)
+            (f64.store (i32.const 528)
+                (select (f64.const %.17g) (f64.const %.17g)
+                        (i64.eqz (i64.and (i64.const 1)
+                            (i64.div_s (i64.load (i32.const 128)) (i64.const 60000000000))))))
+            i32.const 512)))",
+                  weight, -weight);
     return wasmtime::wat2wasm(wat).unwrap();
 }
 
@@ -198,6 +223,8 @@ struct World {
     std::vector<FakeGateway*> fakes; // 每个场所一个，trader 活着的时候有效
     FakeGateway* fake = nullptr;     // 第一个
     std::function<void(FakeGateway&)> before_start;
+    // 在假网关外面再包一层
+    std::function<std::unique_ptr<venues::Gateway>(std::unique_ptr<FakeGateway>)> wrap;
     std::int64_t step_ns = 5 * kSecondNs;
 
     explicit World(std::int64_t start = kNoon, fs::path where = {})
@@ -309,7 +336,8 @@ struct World {
         trader = std::make_unique<Trader>(
             load(), clock(),
             [this](const VenueSettings& v, venues::MarketConfig m,
-                   const std::vector<LiveAccount>& live, Clock c) {
+                   const std::vector<LiveAccount>& live,
+                   Clock c) -> std::unique_ptr<venues::Gateway> {
                 FakeGateway::Options o{.poll_ns = 200'000, .accounts = {}, .clock = std::move(c)};
                 for (const auto& a : live)
                     o.accounts.insert(a.account_id);
@@ -317,6 +345,8 @@ struct World {
                 fakes.push_back(g.get());
                 if (before_start)
                     before_start(*g);
+                if (wrap)
+                    return wrap(std::move(g));
                 return g;
             });
         fake = fakes.at(0);
@@ -499,6 +529,40 @@ inline std::vector<Msg> read_log(const std::string& path) {
     while (auto m = r.next())
         out.push_back(*m);
     return out;
+}
+
+inline std::string self_path() {
+#ifdef __APPLE__
+    char buf[4096];
+    std::uint32_t size = sizeof buf;
+    return ::_NSGetExecutablePath(buf, &size) == 0 ? buf : "";
+#else
+    return fs::read_symlink("/proc/self/exe");
+#endif
+}
+
+// 在另一个进程里跑一条测试。那条测试平时跳过，只有给了 QUANT_TRADER_CHILD_DIR 才干活。
+inline pid_t start_child(const std::string& test, const fs::path& dir) {
+    ::setenv("QUANT_TRADER_CHILD_DIR", dir.c_str(), 1);
+    std::string path = self_path(), filter = "--gtest_filter=" + test;
+    char* argv[] = {path.data(), filter.data(), nullptr};
+    pid_t pid = 0;
+    EXPECT_EQ(::posix_spawn(&pid, path.c_str(), nullptr, nullptr, argv, environ), 0);
+    ::unsetenv("QUANT_TRADER_CHILD_DIR");
+    return pid;
+}
+
+inline fs::path child_dir(const char* name) {
+    const fs::path dir = fs::temp_directory_path() /
+                         ("quant_trader_" + std::string(name) + "_" + std::to_string(::getpid()));
+    fs::remove_all(dir);
+    return dir;
+}
+
+// /metrics 里某一行的值。没有这一行就是 -1。
+inline double metric(const std::string& page, const std::string& name) {
+    const auto at = page.find("\n" + name + " ");
+    return at == std::string::npos ? -1 : std::stod(page.substr(at + name.size() + 2));
 }
 
 } // namespace quant::trader::test

@@ -473,6 +473,18 @@ TEST(Targets, LateOnesAreDroppedAndCounted) {
     EXPECT_EQ(r.rt().counters().late_targets, 3u);
 }
 
+// 目标只在给出来的那一刻换算成数量。价格变了不跟着重算，否则每一笔行情都会引出小单。
+TEST(Targets, AreAppliedOnceNotOnEveryPriceMove) {
+    Rig r;
+    r.boot();
+    r.target(0.5);
+    const auto o = r.new_order();
+    r.report(o, OrderStatus::Filled, o.qty);
+    r.market(600'000);
+    r.tick(kSec);
+    EXPECT_EQ(r.count(CmdKind::New), 0u);
+}
+
 TEST(Targets, OlderThanTheOneAlreadyExecutedAreDropped) {
     Rig r;
     r.boot();

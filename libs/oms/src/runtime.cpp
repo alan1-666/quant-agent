@@ -216,8 +216,7 @@ void AccountRuntime::on_exec(const Exec& m, std::vector<GatewayCmd>& out) {
 void AccountRuntime::set_offline(bool& flag, bool on) {
     flag = on;
     missed_.clear();
-    pending_.reset();
-    assembling_.reset();
+    pending_.open = assembling_.open = false;
     circuits_.set_automatic(Scope::Strategy, config_.oms.strategy_id,
                             disabled_ || retiring_ ? CircuitState::Flatten : CircuitState::Active,
                             Reason::StrategyOffline, now_);
@@ -262,13 +261,12 @@ void AccountRuntime::on_target(const TargetWeight& t) {
     const Book* b = book(t.instrument_id);
     bool valid = b && t.n > 0 && t.n <= books_.size() && std::isfinite(t.weight) &&
                  std::abs(t.weight) <= 1.0 && (b->info.kind == Kind::Perp || t.weight >= 0.0);
-    if (t.index == 0 || !assembling_ || t.bar_close_ns != assembling_->bar_close_ns) {
-        if (assembling_ && !assembling_->bad)
+    TargetGroup& g = assembling_;
+    if (t.index == 0 || !g.open || t.bar_close_ns != g.bar_close_ns) {
+        if (g.open && !g.bad)
             ++counters_.bad_targets; // 上一组没收齐
-        assembling_ =
-            TargetGroup{.bar_close_ns = t.bar_close_ns, .n = t.n, .bad = false, .items = {}};
+        g.start(t.bar_close_ns, t.n);
     }
-    TargetGroup& g = *assembling_;
     if (g.bad)
         return;
     bool repeated = std::any_of(g.items.begin(), g.items.end(), [&](const TargetWeight& x) {
@@ -283,34 +281,33 @@ void AccountRuntime::on_target(const TargetWeight& t) {
     g.items.push_back(t);
     if (g.items.size() < g.n)
         return;
-    TargetGroup done = std::move(g);
-    assembling_.reset();
-    if (done.bar_close_ns < last_bar_ns_) {
+    g.open = false; // 收齐了
+    if (g.bar_close_ns < last_bar_ns_) {
         ++counters_.late_targets;
         return;
     }
-    last_bar_ns_ = done.bar_close_ns;
-    if (pending_) { // 还没执行的上一组被替换，但这一组没提到的品种要留着
-        miss(*pending_);
-        pending_.reset();
-    }
-    repay(done);
-    pending_ = std::move(done); // 太晚了的，apply_target 不会执行
+    last_bar_ns_ = g.bar_close_ns;
+    if (pending_.open) // 还没执行的上一组被替换，但这一组没提到的品种要留着
+        miss(pending_);
+    repay(g);
+    std::swap(pending_, g); // 太晚了的，apply_target 不会执行
+    pending_.open = true;
+    g.open = false;
 }
 
 // 收齐的目标在这里才交给 Oms。恢复没做完，或者有品种还没有行情（Oms 没法换算数量），就先放着，
 // 放过一根 K 线的周期就作废。
 void AccountRuntime::apply_target() {
-    if (!pending_ || phase_ == Phase::Reconciling)
+    if (!pending_.open || phase_ == Phase::Reconciling)
         return;
-    if (now_ - pending_->bar_close_ns > config_.bar_ns) {
+    if (now_ - pending_.bar_close_ns > config_.bar_ns) {
         // 不按它下单：断线刚恢复时，策略可能还有更新的话没说完。记下来，等它追上
         ++counters_.late_targets;
-        miss(*pending_);
-        pending_.reset();
+        miss(pending_);
+        pending_.open = false;
         return;
     }
-    for (const auto& t : pending_->items)
+    for (const auto& t : pending_.items)
         if (!book(t.instrument_id)->ready())
             return;
     if (phase_ == Phase::WaitingTarget) {
@@ -318,9 +315,9 @@ void AccountRuntime::apply_target() {
         circuits_.set_automatic(Scope::Account, config_.oms.account_id, CircuitState::Active,
                                 Reason::Recovering, now_);
     }
-    for (const auto& t : pending_->items)
+    for (const auto& t : pending_.items)
         oms_.on_target(t.instrument_id, t.weight, now_, cmds_);
-    pending_.reset();
+    pending_.open = false;
 }
 
 // ---- 快照和对账 ----
@@ -331,9 +328,9 @@ void AccountRuntime::on_snapshot(const Snapshot& s) {
         ++counters_.late_snapshots;
         return;
     }
-    std::set<std::uint32_t> seen;
-    for (const auto& p : s.positions)
-        if (!seen.insert(p.instrument_id).second) {
+    for (auto p = s.positions.begin(); p != s.positions.end(); ++p)
+        if (std::any_of(s.positions.begin(), p,
+                        [&](const auto& q) { return q.instrument_id == p->instrument_id; })) {
             // 双向持仓模式下同一个品种会有两条，加起来不等于我们理解的持仓
             ++counters_.bad_snapshots;
             return;
@@ -520,19 +517,21 @@ void AccountRuntime::on(const Msg& msg, std::vector<GatewayCmd>& out) {
         if (head->account_id != account)
             return;
         advance(head->recv_ts);
-        if (snapshot_)
+        if (snapshot_.open)
             ++counters_.bad_snapshots; // 上一份没收齐
-        snapshot_ = Snapshot{*head, {}};
+        snapshot_.open = true;
+        snapshot_.account = *head;
+        snapshot_.positions.clear();
     } else if (auto* pos = std::get_if<PositionState>(&msg)) {
         if (pos->account_id != account)
             return;
         advance(pos->recv_ts);
-        if (!snapshot_ || pos->snapshot_id != snapshot_->account.snapshot_id) {
+        if (!snapshot_.open || pos->snapshot_id != snapshot_.account.snapshot_id) {
             ++counters_.bad_snapshots;
-            snapshot_.reset();
+            snapshot_.open = false;
             return;
         }
-        snapshot_->positions.push_back(*pos);
+        snapshot_.positions.push_back(*pos);
     } else if (auto* target = std::get_if<TargetWeight>(&msg)) {
         if (target->strategy_id != strategy)
             return;
@@ -548,8 +547,8 @@ void AccountRuntime::on(const Msg& msg, std::vector<GatewayCmd>& out) {
         } else if (st->state == StrategyStatus::State::Loaded) {
             trapped_ = false;
             if (!missed_.empty()) { // 断线补回来的线跑完了，它最后要的样子就是现在要的
-                pending_ = TargetGroup{.bar_close_ns = now_, .n = 0, .bad = false, .items = {}};
-                repay(*pending_);
+                pending_.start(now_, 0);
+                repay(pending_);
             }
         } else if (st->state == StrategyStatus::State::Unloaded) {
             set_offline(retiring_, true);
@@ -567,10 +566,9 @@ void AccountRuntime::on(const Msg& msg, std::vector<GatewayCmd>& out) {
     } else {
         return;
     }
-    if (snapshot_ && snapshot_->positions.size() >= snapshot_->account.n_positions) {
-        Snapshot s = std::move(*snapshot_);
-        snapshot_.reset();
-        on_snapshot(s);
+    if (snapshot_.open && snapshot_.positions.size() >= snapshot_.account.n_positions) {
+        snapshot_.open = false;
+        on_snapshot(snapshot_);
     }
     settle(out);
 }

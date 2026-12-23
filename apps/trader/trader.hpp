@@ -24,7 +24,6 @@
 #include <memory>
 #include <string>
 #include <thread>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -73,6 +72,7 @@ private:
     void publish(const core::Msg& msg);
     void publish_accounts(std::int64_t now, bool all);
     void publish_fill(const core::Exec& e);
+    void forget(std::uint64_t cl_id); // 这张单结束了
     void shut_down_orders();
     venues::Gateway& gateway_of(std::uint32_t account);
 
@@ -101,8 +101,12 @@ private:
     std::unique_ptr<CoreLog> core_log_;
     std::uint32_t last_start_sec_ = 0;
     std::int64_t last_tick_ = 0, next_publish_ = 0, last_minute_ = 0;
-    std::unordered_map<std::uint64_t, std::uint32_t> live_orders_; // 发出去还没结束的单 → 账户
-    std::map<std::uint32_t, std::uint32_t> strategy_of_;           // 账户 → 最近用它的策略
+    struct LiveOrder {
+        std::uint64_t cl_id{};
+        std::uint32_t account_id{};
+    };
+    std::vector<LiveOrder> live_orders_; // 发出去还没结束的单。每个品种最多一张，挨个找就行
+    std::map<std::uint32_t, std::uint32_t> strategy_of_; // 账户 → 最近用它的策略
     std::map<std::pair<std::uint32_t, std::uint32_t>, double> sent_weights_;
 
     core::Histogram frame_to_core_, core_to_gateway_, exec_to_gateway_, bar_to_gateway_;

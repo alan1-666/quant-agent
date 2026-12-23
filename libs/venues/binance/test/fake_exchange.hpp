@@ -128,6 +128,8 @@ public:
         json positions = json::array();
         std::string wallet = "1000.00000000", equity = "1010.50000000", maint = "3.20000000";
         std::set<std::string> live_streams{}; // 收得到推送的 listenKey
+        // 给了就按成交现算持仓和权益，不用上面写死的那几项：品种 → 一开始的持仓
+        std::optional<std::map<std::string, std::int64_t>> book{};
     };
     std::vector<User> users{{.key = "keyAAAA1111", .secret = "secretAAAA1111"},
                             {.key = "keyBBBB2222", .secret = "secretBBBB2222"}};
@@ -241,6 +243,28 @@ public:
         for (const auto& s : sessions_)
             if (users[at(account)].live_streams.contains(tail(s->target)))
                 write(s, event.dump());
+    }
+
+    // ---- 记账 ----
+    static constexpr std::int64_t kMark = 100'010; // 和下面推的标记价格差不多
+    std::int64_t position(int account, const std::string& symbol) const {
+        const auto& start = *users[at(account)].book;
+        const auto it = start.find(symbol);
+        std::int64_t n = it == start.end() ? 0 : it->second;
+        for (const auto& t : trades)
+            if (t.account == account && t.symbol == symbol)
+                n += t.side == "BUY" ? t.qty : -t.qty;
+        return n;
+    }
+    // 一开始的钱是 wallet，之后每笔成交按标记价格算盈亏，再减手续费。
+    core::Money money(int account) const {
+        core::Money m = core::parse_fixed(users[at(account)].wallet, core::kMoneyExp).value();
+        for (const auto& t : trades)
+            if (t.account == account)
+                m += (t.side == "BUY" ? kMark - t.price : t.price - kMark) * t.qty *
+                         (core::kMoneyOne / 100'000) -
+                     core::parse_fixed(t.fee, core::kMoneyExp).value();
+        return m;
     }
 
     // ---- 撮合 ----
@@ -533,6 +557,26 @@ private:
             for (const auto& s : symbols)
                 out.push_back({{"symbol", s}, {"marginType", u.margin}, {"leverage", u.leverage}});
             return {.body = out.dump()};
+        }
+        if (u.book && p == "/fapi/v3/positionRisk") {
+            json out = json::array();
+            for (const auto& s : symbols)
+                if (const std::int64_t n = position(r.account, s); n != 0)
+                    out.push_back({{"symbol", s},
+                                   {"positionSide", "BOTH"},
+                                   {"positionAmt", qty(n)},
+                                   {"entryPrice", px(kMark)},
+                                   {"markPrice", px(kMark)},
+                                   {"liquidationPrice", "0"},
+                                   {"notional", "0"}});
+            return {.body = out.dump()};
+        }
+        if (u.book && p == "/fapi/v3/account") {
+            const std::string m = core::format_fixed(money(r.account), core::kMoneyExp);
+            return {.body = json{{"totalWalletBalance", m},
+                                 {"totalMarginBalance", m},
+                                 {"totalMaintMargin", "0"}}
+                                .dump()};
         }
         if (p == "/fapi/v3/positionRisk")
             return {.body = u.positions.dump()};

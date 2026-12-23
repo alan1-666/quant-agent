@@ -31,7 +31,7 @@ PaperGateway::PaperGateway(std::unique_ptr<venues::Gateway> inner,
                                         " 不能既是模拟又是实盘");
         Account a{.id = p.account_id,
                   .sim = sim::Sim(instruments_, {.initial_cash = p.initial_cash}),
-                  .path = dir + "/paper-" + std::to_string(p.account_id) + ".json",
+                  .path = path_of(dir, p.account_id),
                   .funding = {},
                   .open = {},
                   .done = {}};
@@ -49,9 +49,12 @@ void PaperGateway::start(venues::EventSink& sink) {
 }
 
 void PaperGateway::send(const GatewayCmd& cmd) {
-    if (auto it = accounts_.find(cmd.account_id); it != accounts_.end()) {
-        Account* a = &it->second; // accounts_ 构造之后不再增减，地址一直有效
-        inner_->post([this, a, cmd] { handle(*a, cmd); });
+    if (accounts_.contains(cmd.account_id)) {
+        commands_.push(cmd);
+        inner_->post([this] {
+            if (GatewayCmd c; commands_.try_pop(c))
+                handle(accounts_.at(c.account_id), c);
+        });
         return;
     }
     if (!live_.contains(cmd.account_id))
@@ -66,6 +69,7 @@ void PaperGateway::on_event(const Msg& msg) {
     sink_->on_event(msg); // 先把行情给出去，再给它引起的成交：core 看到的先后和因果一致
     std::vector<ExecReport> reports;
     if (auto* m = std::get_if<Bbo>(&msg)) {
+        venue_ns_ = m->exch_ts;
         for (auto& [id, a] : accounts_) {
             capture_funding(a, m->recv_ts);
             a.sim.on_quote(m->instrument_id, {m->bid, m->ask}, m->recv_ts, reports);
@@ -76,6 +80,8 @@ void PaperGateway::on_event(const Msg& msg) {
             if (i.id == m->instrument_id && i.kind == Kind::Spot)
                 marked_.insert(i.id);
     } else if (auto* f = std::get_if<core::Funding>(&msg)) {
+        if (f->exch_ts > 0) // Hyperliquid 的预测值不带时间，盘口带
+            venue_ns_ = f->exch_ts;
         for (auto& [id, a] : accounts_) {
             capture_funding(a, f->recv_ts);
             if (f->mark > 0 && !f->settled)
@@ -186,7 +192,11 @@ void PaperGateway::snapshot(Account& a, std::int64_t request) {
 
 // 结算消息可能过几分钟才来，那时的持仓已经不是结算时的了。所以一到点就把持仓记下来。
 // 「下一次是什么时候」和记下来的持仓都存盘：进程停着的时候跨过了结算，重启后第一眼就能发现。
+//
+// 到没到点，看本机和交易所的钟里走得快的那个。只看本机的不行：它慢几十毫秒，到点后的第一条消息就已经在说
+// 再下一次了，这一次会悄悄漏掉。
 void PaperGateway::capture_funding(Account& a, std::int64_t now) {
+    now = std::max(now, venue_ns_);
     bool changed = false;
     for (auto& [id, f] : a.funding) {
         if (f.next_ns > 0 && now >= f.next_ns) {
@@ -215,7 +225,7 @@ void PaperGateway::capture_funding(Account& a, std::int64_t now) {
 void PaperGateway::settle_funding(Account& a, const core::Funding& m) {
     Funding& f = a.funding[m.instrument_id];
     if (!m.settled) {
-        if (m.next_ns > m.recv_ts && m.next_ns != f.next_ns) {
+        if (m.next_ns > std::max(m.recv_ts, venue_ns_) && m.next_ns != f.next_ns) {
             f.next_ns = m.next_ns;
             save(a);
         }

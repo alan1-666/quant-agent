@@ -1,7 +1,13 @@
 // trader --config config/trader.json
+// trader --config config/trader.json --check
 // trader --config config/trader.json --replay-core <state_dir>/core-<启动时刻>.rec
 //
 // 收到 SIGTERM 或 SIGINT 干净退出：撤掉全部挂单，不平仓。要平仓先发 flatten 命令。
+// 退出码：0 正常；2 配置或者启动条件不对，再起一次还是一样，systemd 不要反复拉
+//        （RestartPreventExitStatus=2）；3 跑着跑着主动退出，要求重启。
+//
+// --check 只检查配置、凭证文件、存盘和策略目录，不联网，不改文件。没查出问题就打出场所、账户、
+//        策略的清单，返回 0，否则 2。查不到的情况见 check.hpp。
 // --replay-core 用同一个程序、同一份配置重放核心线程的输入日志，把每条命令和熔断事件打到标准输出，
 // 再和当时的输出逐条比。退出码：0 一致，1 不一致，2 重放不了。
 
@@ -11,14 +17,21 @@
 #include <exception>
 #include <string>
 
+#include "check.hpp"
 #include "core_engine.hpp"
+#include "quant/core/clock.hpp"
 #include "trader.hpp"
 
 using namespace quant::trader;
 
 int main(int argc, char** argv) {
     std::string config, rec;
-    for (int i = 1; i < argc; i += 2) {
+    bool check_only = false;
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--check") == 0) {
+            check_only = true;
+            continue;
+        }
         std::string* to = std::strcmp(argv[i], "--config") == 0        ? &config
                           : std::strcmp(argv[i], "--replay-core") == 0 ? &rec
                                                                        : nullptr;
@@ -27,11 +40,20 @@ int main(int argc, char** argv) {
                          argv[i]);
             return 2;
         }
-        *to = argv[i + 1];
+        *to = argv[++i];
     }
     if (config.empty()) {
         std::fprintf(stderr, "缺少 --config\n");
         return 2;
+    }
+    if (check_only) {
+        try {
+            std::fputs(check(load_config(config), quant::core::utc_now_ns()).c_str(), stdout);
+            return 0;
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "检查没通过：%s\n", e.what());
+            return 2;
+        }
     }
     if (!rec.empty()) {
         try {
@@ -74,6 +96,6 @@ int main(int argc, char** argv) {
         return 0;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "启动失败：%s\n", e.what());
-        return 1;
+        return 2;
     }
 }

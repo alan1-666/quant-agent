@@ -18,7 +18,6 @@
 #include <cstdint>
 #include <map>
 #include <memory>
-#include <optional>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -104,13 +103,23 @@ private:
         std::int64_t suspect_diff = 0;
         bool ready() const { return bid > 0 && ask > 0 && mark > 0; }
     };
+    // 这两个每分钟、每次对账都要用，所以不用 optional：清空以后内存留着，下一次不再分配。
     struct TargetGroup {
+        bool open = false; // 有没有内容
         std::int64_t bar_close_ns{};
         std::uint32_t n{};
         bool bad{}; // 已经判定作废，剩下的条目忽略
         std::vector<core::TargetWeight> items;
+        void start(std::int64_t bar_close, std::uint32_t count) {
+            open = true;
+            bar_close_ns = bar_close;
+            n = count;
+            bad = false;
+            items.clear();
+        }
     };
     struct Snapshot {
+        bool open = false;
         core::AccountState account;
         std::vector<core::PositionState> positions;
     };
@@ -154,11 +163,11 @@ private:
     std::int64_t step_ns_ = 0;      // 这一步什么时候开始的
     std::int64_t last_exec_ns_ = 0; // 恢复期间最近一条回报
 
-    std::optional<TargetGroup> assembling_, pending_;
+    TargetGroup assembling_, pending_;       // 正在收的；收齐了、还没执行的
     std::map<std::uint32_t, double> missed_; // 策略说过、还没执行的目标，每个品种只留最后一次
     std::int64_t last_bar_ns_ = 0;
 
-    std::optional<Snapshot> snapshot_;   // 正在收的
+    Snapshot snapshot_;                  // 正在收的
     std::int64_t snapshot_asked_ns_ = 0; // 最近一次要快照的时间，也是这次请求的编号
     bool snapshot_waiting_ = false;
     std::int64_t next_snapshot_ns_ = 0;

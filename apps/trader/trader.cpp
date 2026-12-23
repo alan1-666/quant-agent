@@ -4,9 +4,11 @@
 #include <cerrno>
 #include <chrono>
 #include <filesystem>
+#include <map>
 #include <optional>
 #include <set>
 #include <span>
+#include <sstream>
 #include <stdexcept>
 #include <system_error>
 #include <type_traits>
@@ -96,30 +98,24 @@ Trader::Trader(Config config, Clock clock, Factory factory)
         std::max(saved_.start_sec + 1, static_cast<std::uint32_t>(boot_ns_ / kSecondNs));
     saved_.start_sec = last_start_sec_;
     save_state(config_.state_dir + "/state.json", saved_);
+    live_orders_.reserve(256);
 
     for (const auto& settings : config_.venues) {
         auto v = std::make_unique<Venue>();
         v->id = settings.venue;
         v->cpu = settings.cpu;
         v->clock = clock_;
-        venues::MarketConfig market;
-        market.instruments = config_.instruments_of(settings.venue);
-        market.bars_from_ns = boot_ns_ - boot_ns_ % kMinuteNs - config_.history_minutes * kMinuteNs;
-        market.raw = config_.record_raw;
-        std::vector<LiveAccount> live;
+        venues::MarketConfig market = config_.market_of(settings, boot_ns_);
+        const std::vector<LiveAccount> live = live_accounts(config_, settings.venue);
         std::set<std::uint32_t> live_ids;
-        std::vector<PaperAccount> paper;
-        for (const auto& [id, a] : config_.accounts) {
-            if (a.venue != settings.venue)
-                continue;
-            if (a.mode == approval::Mode::Live) {
-                live.push_back({id, a.gateway});
-                live_ids.insert(id);
-                log("main", "账户 " + std::to_string(id) + " 是实盘，会真的下单");
-            } else {
-                paper.push_back({id, a.paper_cash});
-            }
+        for (const LiveAccount& a : live) {
+            live_ids.insert(a.account_id);
+            log("main", "账户 " + std::to_string(a.account_id) + " 是实盘，会真的下单");
         }
+        std::vector<PaperAccount> paper;
+        for (const auto& [id, a] : config_.accounts)
+            if (a.venue == settings.venue && a.mode == approval::Mode::Paper)
+                paper.push_back({id, a.paper_cash});
         auto instruments = market.instruments;
         auto inner = factory(settings, std::move(market), live, clock_);
         // 不管有没有模拟账户都包一层：没有实盘账户时，命令没有路能走到真网关
@@ -359,7 +355,7 @@ void Trader::process(const FromStrategy& in) {
     for (const auto& c : engine_->commands()) {
         gateway_of(c.account_id).send(c);
         if (c.kind == GatewayCmd::Kind::New)
-            live_orders_[c.order.cl_id] = c.account_id;
+            live_orders_.push_back({c.order.cl_id, c.account_id});
     }
     if (!engine_->commands().empty()) {
         const std::int64_t sent = mono_now_ns();
@@ -372,15 +368,19 @@ void Trader::process(const FromStrategy& in) {
     if (in.mono_ns && !std::holds_alternative<TargetWeight>(in.msg))
         frame_to_core_.record(mono_now_ns() - in.mono_ns);
     if (!engine_->commands().empty() || !engine_->events().empty())
-        core_log_->output(engine_->output());
+        core_log_->output(*engine_);
     publish(in.msg);
+}
+
+void Trader::forget(std::uint64_t cl_id) {
+    std::erase_if(live_orders_, [&](const auto& o) { return o.cl_id == cl_id; });
 }
 
 void Trader::publish_fill(const Exec& e) {
     const OrderStatus s = e.report.status;
     if ((s == OrderStatus::Filled || s == OrderStatus::Canceled || s == OrderStatus::Rejected) &&
         e.report.reason != RejectReason::UnknownOrder)
-        live_orders_.erase(e.report.cl_id);
+        forget(e.report.cl_id);
     if (e.report.fill_qty > 0 || e.report.fee != 0)
         core_to_admin_.push(FillView{strategy_of_[e.account_id], e});
 }
@@ -396,7 +396,7 @@ void Trader::publish(const Msg& msg) {
     if (auto* e = std::get_if<Exec>(&msg)) {
         publish_fill(*e);
     } else if (auto* n = std::get_if<NotFound>(&msg)) {
-        live_orders_.erase(n->cl_id);
+        forget(n->cl_id);
     } else if (auto* f = std::get_if<Funding>(&msg); f && f->settled) {
         const Instrument* i = config_.instrument(f->instrument_id);
         for (const auto& a : desk.accounts())
@@ -518,7 +518,8 @@ void Trader::shut_down_orders() {
         if (venue == risk::CircuitState::Unavailable) {
             log("core", "场所断着，账户 " + std::to_string(c.account_id) +
                             " 的挂单撤不了，靠交易所的超时撤单和下次启动");
-            std::erase_if(live_orders_, [&](const auto& o) { return o.second == c.account_id; });
+            std::erase_if(live_orders_,
+                          [&](const auto& o) { return o.account_id == c.account_id; });
             continue;
         }
         gateway_of(c.account_id)
@@ -620,8 +621,22 @@ void Trader::write_metrics(std::string& out) const {
     core_to_gateway_.write_prometheus(out, kName, "stage=\"core_to_gateway\"");
     exec_to_gateway_.write_prometheus(out, kName, "stage=\"exec_frame_to_gateway\"");
     bar_to_gateway_.write_prometheus(out, kName, "stage=\"bar_frame_to_gateway\"");
-    for (const auto& v : venues_)
-        v->gateway->write_metrics(out);
+    // 各家网关各写各的一页，里面有同名的指标。Prometheus 规定一个指标的 TYPE 只能写一次、
+    // 它的各行要连在一起，否则整页都不收。所以按指标重新归拢。
+    std::map<std::string, std::string> families; // TYPE 那一行 → 后面的各行
+    for (const auto& v : venues_) {
+        std::string page;
+        v->gateway->write_metrics(page);
+        std::string* family = &families[""];
+        std::istringstream lines(page);
+        for (std::string line; std::getline(lines, line);)
+            if (line.starts_with("# TYPE "))
+                family = &families[line];
+            else
+                *family += line + "\n";
+    }
+    for (const auto& [type, lines] : families)
+        out += (type.empty() ? "" : type + "\n") + lines;
 }
 
 } // namespace quant::trader
