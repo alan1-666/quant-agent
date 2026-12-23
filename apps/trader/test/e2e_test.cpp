@@ -449,6 +449,39 @@ TEST(EndToEnd, PositionLeftBehindByAMissingStrategyIsClosed) {
     w.check_replays();
 }
 
+// 零头小于最小名义价值，平不掉。下一个策略不交易这个品种，也不能因此一启动就停机；重启后仍然认得。
+TEST(EndToEnd, LeftoversDoNotLockTheNextStrategy) {
+    World w;
+    w.strategy(3, 101, constant_strategy(0.01)); // 一百美元
+    w.start();
+    ASSERT_TRUE(w.advance_until([&] { return w.holds(101); }));
+    w.stop();
+    const json held = w.saved_paper(101)["positions"];
+    // 交易所把最小名义价值提到了五百美元
+    json ref = json::parse(read_all((w.root / "refdata.json").string()));
+    for (auto& i : ref["instruments"])
+        i["min_notional"] = "500";
+    put(w.root / "refdata.json", ref.dump());
+    w.remove_strategy(3);
+    w.strategy(4, 101, constant_strategy(0.5, 2), {2});
+    w.start();
+    for (int boot = 0; boot < 2; ++boot) {
+        ASSERT_TRUE(w.advance_until([&] {
+            const std::string p = w.position(101, 2);
+            return !p.empty() && std::stod(p) > 0;
+        })) << boot;
+        w.advance(kMinuteNs);
+        EXPECT_EQ(w.account(101)["state"], "active");
+        w.stop();
+        EXPECT_EQ(w.saved_paper(101)["positions"][0], held[0]); // 零头原样留着
+        w.start();
+    }
+    w.stop();
+    const auto told = w.events("leftover_position");
+    ASSERT_EQ(told.size(), 1u);
+    EXPECT_EQ(told[0]["detail"]["instrument_id"], 1);
+}
+
 // ---- 断线 ----
 
 TEST(EndToEnd, OutageStopsOrdersAndMissesNoBar) {
