@@ -3,8 +3,10 @@
 import json
 from datetime import UTC, date, datetime
 
+import numpy as np
 import pytest
 
+from research.data import colfile
 from research.gates import paper as gate
 from research.gates.__main__ import check_paper, start_paper
 from research.mcp_server.server import DAY_NS, Config
@@ -72,10 +74,10 @@ def test_days_that_do_not_count(cfg, conn, running, spoil):
         if d == -5 and spoil == "中间断过":
             continue
         minutes(conn, d, 700 if d == -5 and spoil == "有一天只跑了一半" else 1440, mode="live" if spoil == "是实盘的" else "paper")  # fmt: skip
-    if spoil == "是进模拟盘之前的":
+    if spoil == "是进模拟盘之前的":  # 28 日零点进来，头一天留给建仓，从 29 日算起
         conn.execute("update stage_change set created = '2029-12-28' where to_stage = 'PAPER'")
     out, asked = run(cfg, conn, running)
-    days = {"短一天": 13, "是进模拟盘之前的": 4, "是实盘的": 0}.get(spoil, 4)
+    days = {"短一天": 13, "是进模拟盘之前的": 3, "是实盘的": 0}.get(spoil, 4)
     assert not out["passed"] and asked == [] and out["detail"]["days"] == days
     assert f"只有 {days} 天" in gate.describe(running, out)
 
@@ -126,6 +128,24 @@ def test_one_candidate_that_cannot_be_checked_does_not_stop_the_rest(cfg, conn, 
     with pytest.raises(SystemExit, match=f"候选 {a}：没查成，RuntimeError：没法比"):
         check_paper(cfg, conn, [])
     assert f"候选 {b}：模拟盘连续跑满 0 天" in capsys.readouterr().out
+
+
+def test_a_backtest_shorter_than_the_paper_run_says_which_data_is_missing(cfg, conn, running):
+    """官方行情按月出，跑门 5 时当月的多半还没有。要说清楚差到哪天、怎么补，不能只说某一刻没有权益。"""
+
+    def short(cfg_, wasm, params, out):
+        end = NOW // DAY_NS * DAY_NS - 3 * DAY_NS
+        i64 = lambda *v: np.array(v, dtype="<i8")  # noqa: E731
+        colfile.write_dataset(out / "equity", {"time_ns": i64(end), "equity": i64(10**12)})
+        colfile.write_dataset(out / "fills", {k: i64(1) for k in ("ts_ns", "instrument_id", "side", "is_maker", "price", "qty", "fee")})  # fmt: skip
+        (out / "result.json").write_text(json.dumps({"equity": {"initial": "10000"}, "params": {"leverage_bp": 10_000}}))  # fmt: skip
+        return 0, ""
+
+    cfg.run_backtest = short
+    for d in range(-14, 0):
+        minutes(conn, d)
+    with pytest.raises(RuntimeError, match="行情只到 2029-12-29 00:00，模拟盘要比到 2030-01-01 00:00.*research.align.fetch"):  # fmt: skip
+        gate.run_paper_gate(cfg, conn, running, gate.aligned, NOW)
 
 
 def test_only_for_strategies_in_paper(cfg, conn, running):

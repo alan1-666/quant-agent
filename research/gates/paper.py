@@ -12,6 +12,7 @@ from pathlib import Path
 
 from psycopg.types.json import Jsonb
 
+from research.align import compare, load
 from research.gates.evaluate import START
 from research.gates.gates import fingerprint
 from research.mcp_server.server import DAY_NS, Config
@@ -20,6 +21,13 @@ from research.registry import store
 MIN_DAYS = 14
 MIN_COVER = 0.95  # 一天里至少这么多分钟有权益记录，才算跑满
 EDGE_NS = 5 * 60 * 10**9  # 比对的起点和终点前这么久以内要有权益记录，和 research.align 要求的一样
+# 刚进来的这一天不比。模拟盘从空仓开始，要先按当时的目标建仓；回测早就拿着这个仓位了，没有这一笔。
+# 算进去的话，一个完全照着回测做的模拟盘也会因为建仓的手续费过不了
+SETTLE_NS = DAY_NS
+METRICS = {
+    "unmatched": "落单占比", "price_bp": "成交价差（基点）", "position_gap": "持仓差",
+    "fee_bp": "手续费差（基点）", "return_bp": "收益差（基点）",
+}  # fmt: skip
 
 
 @dataclass(frozen=True)
@@ -41,8 +49,6 @@ Compare = Callable[[Config, object, dict, bytes, int, int], Deviation]
 
 def aligned(cfg: Config, conn, d: dict, wasm: bytes, start_ns: int, end_ns: int) -> Deviation:
     """跑一遍同期回测，交给对齐测试的第三项去比。两边的字段名只在这里对一次。"""
-    from research.align import compare, load  # 另一个模块；合进来之前这里报导入错误
-
     end = datetime.fromtimestamp(end_ns // 10**9, UTC).date()
     params = {"from": START.isoformat(), "to": end.isoformat(), "fee_mult": 1.0, "slip_mult": 1.0, "algo": "passive",
               "capital": d["capital"], "leverage_bp": d["leverage_bp"]}  # fmt: skip
@@ -54,6 +60,9 @@ def aligned(cfg: Config, conn, d: dict, wasm: bytes, start_ns: int, end_ns: int)
             raise RuntimeError(f"回测程序退出码 {code}：{stderr.strip()}")
         book, capital = load.backtest_book(out)
         leverage_bp = json.loads((out / "result.json").read_text())["params"]["leverage_bp"]
+    if (last := int(book.equity["ts_ns"][-1])) < end_ns:
+        raise RuntimeError(f"{cfg.data_dir} 里的行情只到 {_utc(last)}，模拟盘要比到 {_utc(end_ns)}。"
+                           "当月的行情先用 research.align.fetch 取，再把 QUANT_DATA_DIR 指到它写的那份")  # fmt: skip
     if (capital, leverage_bp) != (d["capital"], d["leverage_bp"]):
         raise RuntimeError(f"回测用的资金和杠杆是 {capital}、{leverage_bp}，模拟盘是 {d['capital']}、{d['leverage_bp']}，没法比")  # fmt: skip
     live = load.live_book(conn, d["paper_account_id"], d["strategy_id"])
@@ -62,8 +71,8 @@ def aligned(cfg: Config, conn, d: dict, wasm: bytes, start_ns: int, end_ns: int)
     return Deviation(
         ok=r.ok, paper_return=s["live_return"], backtest_return=s["backtest_return"],
         paper_fills=s["live_fills"], backtest_fills=s["backtest_fills"],
-        breaches=[f"{b['metric']} 是 {b['value']:.4g}，阈值 {b['limit']:g}" for b in r.breaches],
-        metrics={b: s[b] for b in ("unmatched", "price_bp", "position_gap", "fee_bp", "return_bp")},
+        breaches=[f"{METRICS[b['metric']]}是 {b['value']:.4g}，阈值 {b['limit']:g}" for b in r.breaches],
+        metrics={m: s[m] for m in METRICS},
     )  # fmt: skip
 
 
@@ -91,16 +100,42 @@ def full_days(conn, strategy_id: int, account_id: int, since_ns: int, now_ns: in
     return (min(edges) * DAY_NS, max(edges) * DAY_NS) if edges else (0, 0)
 
 
+def _utc(ns: int) -> str:
+    return f"{datetime.fromtimestamp(ns // 10**9, UTC):%Y-%m-%d %H:%M}"
+
+
+def why_short(conn, d: dict, since_ns: int, now_ns: int) -> list[str]:
+    """没跑满，把看得见的原因列出来：账户上写的是别的策略，或者从哪天起断的。"""
+    args = {"id": d["strategy_id"], "account": d["paper_account_id"], "since": since_ns, "now": now_ns,
+            "day": DAY_NS, "need": MIN_COVER * 1440}  # fmt: skip
+    seen = "from live_equity where account_id = %(account)s and ts_ns between %(since)s and %(now)s"
+    out = [
+        f"账户 {d['paper_account_id']} 上还有策略 {r['strategy_id']}（{r['mode']}）的权益记录，登记库里这个账户该跑策略 {d['strategy_id']}（paper）"
+        for r in conn.execute(f"select distinct strategy_id, mode {seen} and (strategy_id, mode) <> (%(id)s, 'paper') order by 1, 2", args)
+    ]  # fmt: skip
+    # 只看过完的整天。一条记录都没有的日子也要列出来，所以从日历出发去连
+    short = conn.execute(
+        "select day, count(distinct e.ts_ns / 60000000000) as n "
+        "from generate_series((%(since)s + %(day)s - 1) / %(day)s, %(now)s / %(day)s - 1) as day "
+        "left join live_equity e on e.account_id = %(account)s and e.strategy_id = %(id)s and e.mode = 'paper' "
+        "and e.ts_ns >= day * %(day)s and e.ts_ns < (day + 1) * %(day)s "
+        "group by day having count(distinct e.ts_ns / 60000000000) < %(need)s order by day desc", args).fetchall()  # fmt: skip
+    if short:
+        r = short[0]
+        out.append(f"有 {len(short)} 天没跑满，最近的是 {_utc(r['day'] * DAY_NS)[:10]}，1440 分钟里只有 {r['n']} 分钟有权益记录")  # fmt: skip
+    return out
+
+
 def run_paper_gate(cfg: Config, conn, candidate_id: int, compare: Compare, now_ns: int) -> dict:
     d = next((d for d in store.deployments(conn) if d["candidate_id"] == candidate_id), None)
     if d is None or d["stage"] != "PAPER":
         raise ValueError(f"候选 {candidate_id} 不在模拟盘")
-    since = store.entered_paper(conn, candidate_id)
+    since = store.entered_paper(conn, candidate_id) + SETTLE_NS
     start, end = full_days(conn, d["strategy_id"], d["paper_account_id"], since, now_ns)
     days = (end - start) // DAY_NS
     detail = {"days": days, "start_ns": start, "end_ns": end}
     if days < MIN_DAYS:
-        detail["failures"] = [f"连续跑满的只有 {days} 天，至少要 {MIN_DAYS} 天"]
+        detail["failures"] = [f"连续跑满的只有 {days} 天，至少要 {MIN_DAYS} 天", *why_short(conn, d, since, now_ns)]  # fmt: skip
     else:
         got = compare(cfg, conn, d, store.wasm(conn, candidate_id), start, end)
         detail |= asdict(got) | {"failures": list(got.breaches)}
@@ -124,6 +159,6 @@ def describe(candidate_id: int, result: dict) -> str:
         text += (
             f"\n  收益 模拟盘 {d['paper_return']:.2%}，回测 {d['backtest_return']:.2%}"
             f"\n  成交 模拟盘 {d['paper_fills']} 笔，回测 {d['backtest_fills']} 笔"
-            f"\n  偏差 {'，'.join(f'{k} {v:.4g}' for k, v in d['metrics'].items())}"
+            f"\n  偏差 {'，'.join(f'{METRICS.get(k, k)} {v:.4g}' for k, v in d['metrics'].items())}"
         )
     return text + ("\n  过了门 5，可以由人批准" if result["passed"] else "\n  没过：" + "；".join(d["failures"]))  # fmt: skip
