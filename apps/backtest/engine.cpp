@@ -12,6 +12,7 @@
 #include "quant/core/colfile.hpp"
 #include "quant/core/refdata.hpp"
 #include "quant/sim/sim.hpp"
+#include "quant/wasm/input_log.hpp"
 #include "quant/wasm/strategy_module.hpp"
 
 namespace quant::backtest {
@@ -66,6 +67,9 @@ Result run(const Params& p) {
         throw std::runtime_error("打不开策略模块 " + p.strategy.string());
     std::vector<std::uint8_t> bytes{std::istreambuf_iterator<char>(in), {}};
     wasm::StrategyModule strategy(bytes);
+    std::optional<wasm::InputLogWriter> input_log;
+    if (!p.input_log.empty())
+        strategy.set_input_log(&input_log.emplace(p.input_log, 0, bytes));
 
     // 策略声明的每个品种都要有品种信息和数据
     auto refdata = load_refdata(p.refdata.string());
