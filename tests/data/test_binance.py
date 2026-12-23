@@ -182,6 +182,9 @@ def write_marks(root, rows):
     path = root / "lake/binance_um/funding_mark/BTCUSDT.parquet"
     path.parent.mkdir(parents=True, exist_ok=True)
     pl.DataFrame(rows, schema=["calc_time_ms", "rate", "mark"], orient="row").write_parquet(path)
+    index = root / "lake/binance_um/index_1h/BTCUSDT.parquet"
+    index.parent.mkdir(parents=True, exist_ok=True)
+    pl.DataFrame({"open_time_ms": [T0], "open": ["1"]}).write_parquet(index)
 
 
 def test_pipeline_from_zip_to_column_files(tmp_path):
@@ -201,6 +204,7 @@ def test_pipeline_from_zip_to_column_files(tmp_path):
     assert bn.convert(tmp_path, "BTCUSDT", "2020-01", "2020-01", price_exp=2) == {
         "bars": 2,
         "funding": 2,
+        "marks_from_index": 0,
     }
     bars = read_dataset(tmp_path / "col/binance_um/BTCUSDT/bars")
     assert list(bars) == ["open_time_ns", "open", "high", "low", "close", "volume"]
@@ -244,6 +248,17 @@ def test_funding_must_match_the_settlement_prices(marks, why):
     df = pl.DataFrame(marks, schema=["calc_time_ms", "rate", "mark"], orient="row")
     with pytest.raises(bn.DataError, match=why):
         bn.build_funding([funding], df, 2, "x")
+
+
+def test_settlements_without_a_mark_price_use_the_index():
+    marks = pl.DataFrame(
+        {"calc_time_ms": [T0 + 3, T0 + 8 * bn.HOUR_MS], "rate": ["0.1", "0.1"], "mark": ["", "5.5"]}
+    )
+    index = pl.DataFrame({"open_time_ms": [T0, T0 + 8 * bn.HOUR_MS], "open": ["7.1", "9"]})
+    got, n = bn.fill_marks(marks, index, "x")
+    assert got["mark"].to_list() == ["7.1", "5.5"] and n == 1  # 有标记价格的不动
+    with pytest.raises(bn.DataError, match="也没有指数价格"):
+        bn.fill_marks(marks, index[1:], "x")
 
 
 def test_settle_prices_page_to_the_end_of_the_range(tmp_path):

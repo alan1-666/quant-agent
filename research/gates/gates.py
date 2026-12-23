@@ -120,7 +120,7 @@ def open_lockbox(cfg: Config, conn, candidate: dict, wasm: bytes, end: date) -> 
         # 连着训练段一起跑，只统计锁箱那几天。单独跑的话，要看 200 天均线的策略光攒 K 线就把锁箱用完了
         run = backtest(cfg, wasm, START, end)
         daily = run.daily[-(end - cfg.lockbox_start).days :]
-        curve = np.concatenate([[1.0], np.cumprod(1 + daily)])
+        curve = 1 + np.concatenate([[0.0], np.cumsum(daily)])
         result = {"sharpe": sharpe(daily), "total_return": float(curve[-1] - 1), "days": len(daily),
                   "max_drawdown": float((curve / np.maximum.accumulate(curve) - 1).min()), "stuck": stuck(run.result), "end": end.isoformat()}  # fmt: skip
     except StrategyFailed as e:

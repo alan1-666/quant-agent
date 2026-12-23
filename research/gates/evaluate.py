@@ -18,7 +18,7 @@ from research.mcp_server.server import DAY_NS, REPO, Config
 from research.registry import store
 
 YEAR_DAYS = 365
-START = date(2024, 1, 1)
+START = date(2020, 1, 1)  # 币安分钟线从这天起；上市晚的品种由回测程序截到共同的时间段
 
 
 class StrategyFailed(Exception):
@@ -28,7 +28,7 @@ class StrategyFailed(Exception):
 @dataclass(frozen=True)
 class Run:
     result: dict
-    daily: np.ndarray  # 每天的收益率
+    daily: np.ndarray  # 每天的盈亏 ÷ 初始资金
     trades: np.ndarray  # 每笔交易的盈亏（美元，含手续费，不含资金费）
 
     @property
@@ -45,7 +45,7 @@ def rules() -> dict:
 
 
 def sharpe(daily: np.ndarray) -> float:
-    """年化夏普，和回测程序的算法相同。"""
+    """年化夏普。"""
     sd = daily.std(ddof=1) if len(daily) > 1 else 0.0
     return float(daily.mean() / sd * np.sqrt(YEAR_DAYS)) if sd > 0 else 0.0
 
@@ -58,10 +58,14 @@ def rolling_sharpe(daily: np.ndarray, window: int) -> np.ndarray:
 
 
 def daily_returns(time_ns: np.ndarray, equity: np.ndarray, initial: float) -> np.ndarray:
+    """每天的盈亏除以初始资金，不是除以当时的权益。
+
+    仓位是按初始资金定的。除以权益的话，早年赚过钱的策略后面几年的盈亏会被稀释，
+    几年的夏普就由头一两年说了算。所以这里的夏普和 result.json 里的不完全一样。
+    """
     at = time_ns % DAY_NS == 0
     at[-1] = True
-    e = np.concatenate([[initial], equity[at] / 1e8])
-    return e[1:] / e[:-1] - 1
+    return np.diff(equity[at] / 1e8, prepend=initial) / initial
 
 
 def trade_pnl(side_qty: np.ndarray, price: np.ndarray, fee: np.ndarray, last: float) -> list[float]:

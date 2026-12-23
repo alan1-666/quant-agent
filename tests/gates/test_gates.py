@@ -48,8 +48,8 @@ def fake_run(cfg, wasm, p, out):
     if k["FRAGILE"] and k["N"] != 50:
         edge[:] = 0.0
     edge -= (float(p["fee_mult"]) - 1) * k["COST"]
-    noise = np.random.default_rng(int(k["SEED"])).normal(0, 0.02, 2000)[:days]
-    equity = 10_000 * np.cumprod(1 + edge + noise)
+    noise = np.random.default_rng(int(k["SEED"])).normal(0, 0.02, 4000)[:days]
+    equity = 10_000 * (1 + np.cumsum(edge + noise))  # 固定本金，和真策略一样
     t0 = (start - date(1970, 1, 1)).days * DAY_NS
     n = int(k["FILLS"])
     # 每两笔是一次「买 1 个、卖 1 个」
@@ -335,7 +335,7 @@ def test_real_run_adds_up():
     cfg = replace(Config.from_env(), database_url="")
     wasm = build.build((REPO / "strategies/seed/src/lib.rs").read_text()).wasm
     run = ev.backtest(cfg, wasm, ev.START, date(2025, 1, 1))
-    assert run.sharpe == pytest.approx(run.result["metrics"]["sharpe"], rel=1e-9)
+    assert run.daily.sum() == pytest.approx(run.total, abs=1e-9)
     e = {k: float(v) for k, v in run.result["equity"].items()}
     assert len(run.trades) > 10
     # funding 是付出去的资金费，正数是成本
