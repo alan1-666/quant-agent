@@ -1,0 +1,11 @@
+# 复制成 /etc/quant/db_tunnel.conf，权限 644。地址不进仓库。
+Host quant-db
+    HostName <采集那台的内网地址>
+    User quant-tunnel
+    IdentityFile /etc/quant/db_tunnel_key
+    IdentitiesOnly yes
+    UserKnownHostsFile /etc/quant/db_tunnel_known_hosts
+    StrictHostKeyChecking yes
+    ExitOnForwardFailure yes
+    ServerAliveInterval 30
+    LocalForward 127.0.0.1:5432 127.0.0.1:5432

@@ -2,11 +2,16 @@
 
 源码放进一个固定的工作区（策略 crate + 固定的外壳 crate），离线编译，再做模块检查。
 工作区路径固定，所以同一台机器上同样的源码得到同样的字节。
-研究机上 cargo 还要换成没有权限的系统用户来跑（A1.1），这里不管。
+
+设了环境变量 QUANT_BUILD_SANDBOX 时，cargo 不在本进程里跑，改由 deploy/research/quant-build 拉起一个受限的
+systemd 单元，用另一个系统用户跑本文件的 main：读不到密钥和数据，连不了网。源码从标准输入进，结果从标准输出出，
+命令行里没有任何参数。讲解见 docs/notes/research-ops.md。
 """
 
+import base64
 import fcntl
 import hashlib
+import json
 import os
 import shutil
 import subprocess
@@ -17,6 +22,8 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[2]
 ROOT = REPO / "target" / "candidates"
 TIMEOUT_S = 300
+SANDBOX = ["sudo", "-n", "/usr/local/sbin/quant-build"]
+SANDBOX_TIMEOUT_S = TIMEOUT_S + 60  # 单元自己 330 秒就会被停掉，这里只防 sudo 或 systemd 卡住
 DETAIL_MAX = 4000
 
 WORKSPACE = """\
@@ -85,10 +92,10 @@ def _write_workspace(work: Path, source: str) -> None:
     shutil.copy(REPO / "strategies/template/src/lib.rs", work / "module/src/lib.rs")
 
 
-def build(source: str) -> Result:
-    """源码的问题（编译不过、模块不合格）返回带 reject_kind 的结果；环境的问题抛异常。"""
-    work = ROOT / "work"
-    ROOT.mkdir(parents=True, exist_ok=True)
+def _compile(source: str, root: Path) -> Result:
+    """在 root 下面编译。只管编出字节，模块合不合格由 build 检查。"""
+    work = root / "work"
+    root.mkdir(parents=True, exist_ok=True)
     home = Path.home()
     cargo_home = Path(os.environ.get("CARGO_HOME", home / ".cargo"))
     rustup_home = Path(os.environ.get("RUSTUP_HOME", home / ".rustup"))
@@ -98,12 +105,12 @@ def build(source: str) -> Result:
         "HOME": str(home),
         "CARGO_HOME": str(cargo_home),
         "RUSTUP_HOME": str(rustup_home),
-        "CARGO_TARGET_DIR": str(ROOT / "target"),
+        "CARGO_TARGET_DIR": str(root / "target"),
         "RUSTFLAGS": f"--remap-path-prefix={work}=. --remap-path-prefix={REPO}=repo "
         f"--remap-path-prefix={cargo_home}=cargo --remap-path-prefix={rustup_home}=rustup",
     }
-    # ponytail: 全局锁，一次只编一个；P1 的循环要并行时改成每个 worker 一个工作区。
-    with open(ROOT / "lock", "w") as lock:
+    # ponytail: 全局锁，一次只编一个。隔离编译每次都是全新的 /tmp，不受这把锁限制。
+    with open(root / "lock", "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         _write_workspace(work, source)
         cmd = ["cargo", "build", "-q", "--release", "--offline", "--color", "never",
@@ -113,14 +120,48 @@ def build(source: str) -> Result:
         except subprocess.TimeoutExpired:
             return Result(reject_kind="compile", detail=f"编译超过 {TIMEOUT_S} 秒")
         if proc.returncode != 0:
-            if "could not compile `strategy`" in proc.stderr:
+            # 外壳 strategy-module 是固定的，它编不过也是源码的问题：没导出 Entry，或者链接时内存超限。
+            if "could not compile `strategy" in proc.stderr:
                 return Result(reject_kind="compile", detail=proc.stderr[:DETAIL_MAX])
             raise RuntimeError(f"编译环境有问题：\n{proc.stderr[-2000:]}")
-        out = ROOT / "target/wasm32-unknown-unknown/release/strategy_module.wasm"
-        wasm = out.read_bytes()
-        check = subprocess.run([sys.executable, REPO / "scripts/check_wasm.py", out], capture_output=True, text=True)  # fmt: skip
-    if check.returncode != 0:
-        return Result(reject_kind="wasm_check", detail=(check.stdout + check.stderr)[:DETAIL_MAX])
-    if str(home).encode() in wasm:
+        wasm = (root / "target/wasm32-unknown-unknown/release/strategy_module.wasm").read_bytes()
+    if any(str(p).encode() in wasm for p in (home, root)):
         raise RuntimeError("模块里带着本机路径，路径改写没生效")
     return Result(wasm=wasm)
+
+
+def _compile_in_sandbox(source: str) -> Result:
+    try:
+        proc = subprocess.run(SANDBOX, input=source.encode(), capture_output=True, timeout=SANDBOX_TIMEOUT_S)  # fmt: skip
+    except subprocess.TimeoutExpired as e:
+        raise RuntimeError(f"隔离编译 {SANDBOX_TIMEOUT_S} 秒没有返回") from e
+    if proc.returncode != 0:
+        raise RuntimeError(f"隔离编译没跑起来，退出码 {proc.returncode}：\n{proc.stderr.decode(errors='replace')[-2000:]}")  # fmt: skip
+    out = json.loads(proc.stdout)
+    if out["fingerprint"] != fingerprint():
+        raise RuntimeError("隔离区里的代码和这边不是同一个版本，重新部署一次")
+    wasm = base64.b64decode(out["wasm"], validate=True) if out["wasm"] is not None else None
+    return Result(wasm, out["reject_kind"], out["detail"])
+
+
+def build(source: str) -> Result:
+    """源码的问题（编译不过、模块不合格）返回带 reject_kind 的结果；环境的问题抛异常。"""
+    res = _compile_in_sandbox(source) if os.environ.get("QUANT_BUILD_SANDBOX") else _compile(source, ROOT)  # fmt: skip
+    if res.wasm is None:
+        return res
+    # 模块检查留在隔离区外面做：里面那个进程万一被攻破，也不能替自己说「合格」。
+    check = subprocess.run([sys.executable, REPO / "scripts/check_wasm.py", "/dev/stdin"], input=res.wasm, capture_output=True)  # fmt: skip
+    if check.returncode != 0:
+        return Result(reject_kind="wasm_check", detail=(check.stdout + check.stderr).decode()[:DETAIL_MAX])  # fmt: skip
+    return res
+
+
+def main() -> None:
+    """隔离区里的入口，由 deploy/research/quant-build 拉起。每次都是空的 /tmp，编完整个丢掉。"""
+    res = _compile(sys.stdin.buffer.read().decode(), Path("/tmp/quant-build"))
+    wasm = base64.b64encode(res.wasm).decode() if res.wasm is not None else None
+    print(json.dumps({"fingerprint": fingerprint(), "wasm": wasm, "reject_kind": res.reject_kind, "detail": res.detail}))  # fmt: skip
+
+
+if __name__ == "__main__":
+    main()

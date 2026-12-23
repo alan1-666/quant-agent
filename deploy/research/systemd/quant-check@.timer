@@ -1,0 +1,9 @@
+[Unit]
+Description=每 15 分钟自检一次（%i）。超过 1 小时没更新，Grafana 会告警
+
+[Timer]
+OnCalendar=*:0/15
+Persistent=true
+
+[Install]
+WantedBy=timers.target

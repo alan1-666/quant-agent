@@ -1,0 +1,16 @@
+# 走本机套接字，按系统用户 grafana 认证，没有密码。这个角色只能读 ops_ 开头的视图（research/ledger/views.sql）。
+apiVersion: 1
+datasources:
+  - name: 登记库
+    uid: quant-pg
+    type: grafana-postgresql-datasource
+    access: proxy
+    url: /run/postgresql
+    user: grafana
+    isDefault: true
+    editable: false
+    jsonData:
+      database: quant
+      sslmode: disable
+      postgresVersion: 1600
+      maxOpenConns: 5

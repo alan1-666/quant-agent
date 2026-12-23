@@ -1,0 +1,145 @@
+"""研究机的定时自检：把「有没有断档、有没有停」写进 ops_check 表，由 Grafana 读表告警。
+
+    python -m research.ops init                       建表、建看板要的视图。可以反复执行
+    python -m research.ops check data  [--root 目录]   采集那台：录制、索引、失败的单元
+    python -m research.ops check agent                跑 agent 那台：进化循环、失败的单元
+
+这里不发通知。检查自己停了、机器整台没了，表里的时间就会变旧，Grafana 看时间也能发现。
+"""
+
+import argparse
+import json
+import subprocess
+import time
+from collections.abc import Callable
+from pathlib import Path
+
+import psycopg
+
+from research.chain import univ3
+from research.data.hyperliquid import STALE_RUN_MS
+from research.registry import store
+
+RESEARCH = Path(__file__).resolve().parents[1]
+STALE_INDEX_S = 26 * 3600  # 定时器每 12 小时一次
+STALE_EVOLVE_S = 2 * 3600  # 循环每轮都要调模型，这么久没有一笔就是卡住了
+Systemctl = Callable[..., str]
+
+
+def init(conn: psycopg.Connection) -> None:
+    for name in ("registry/schema.sql", "ledger/schema.sql", "live/schema.sql", "ledger/views.sql"):
+        conn.execute((RESEARCH / name).read_text())
+
+
+def systemctl(*args: str) -> str:
+    return subprocess.run(["systemctl", *args], capture_output=True, text=True, check=True, timeout=30).stdout  # fmt: skip
+
+
+def failed_units(ctl: Systemctl) -> list[str]:
+    lines = ctl("list-units", "--failed", "--plain", "--no-legend", "quant-*").splitlines()
+    return [line.split()[0] for line in lines if line.strip()]
+
+
+def check_record(root: Path, now_s: float, failed: list[str]) -> list[str]:
+    """Hyperliquid 录制。缺口和单个品种失败由录制服务自己查，查到会以失败结束，这里不重读一遍数据。"""
+    path = root / "lake/hyperliquid/state.json"
+    if not path.exists():
+        return ["还没有录制过"]
+    problems = []
+    age_ms = now_s * 1000 - json.loads(path.read_text())["run_ms"]
+    if age_ms > STALE_RUN_MS:
+        problems.append(f"上次录制是 {age_ms / 3_600_000:.0f} 小时前")
+    if "quant-hl-record.service" in failed:
+        problems.append("上一轮录制有洞或有品种失败，看 journalctl -u quant-hl-record")
+    return problems
+
+
+def check_index(root: Path, now_s: float) -> list[str]:
+    """链上索引。看文件有没有在增加，补历史和追链头都适用。"""
+    lake = root / "lake/uniswap_v3_arb" / univ3.NAME
+    starts = univ3.chunks(lake)
+    if not starts:
+        return ["还没有数据"]
+    problems = []
+    age_s = now_s - max(p.stat().st_mtime for p in lake.glob("*.parquet"))
+    if age_s > STALE_INDEX_S:
+        problems.append(f"最近一段是 {age_s / 3600:.0f} 小时前拉到的")
+    if missing := (starts[-1] - starts[0]) // univ3.CHUNK + 1 - len(starts):
+        problems.append(f"中间缺 {missing} 段")
+    return problems
+
+
+def check_evolve(conn, now_s: float, ctl: Systemctl) -> list[str] | None:
+    """进化循环。返回 None 表示没有启用（人停的），不算问题。
+
+    算「停了」的起点取三者里最晚的：最近一笔模型费用、这次启动的时间、今天零点（UTC）。
+    取零点是因为前一天可能停在预算上，零点额度恢复，要给它时间接着跑。
+    """
+    out = ctl("show", "quant-evolve.service", "--timestamp=unix", "-p", "UnitFileState,ActiveState,ActiveEnterTimestamp")  # fmt: skip
+    unit = dict(line.split("=", 1) for line in out.splitlines() if line)
+    if unit["UnitFileState"] != "enabled":
+        return None
+    if unit["ActiveState"] != "active":
+        return [f"服务没在跑（{unit['ActiveState']}），看 journalctl -u quant-evolve"]
+    row = conn.execute(
+        "select (select extract(epoch from max(created)) from llm_usage where source = 'openevolve') as last, spent_usd >= daily_usd as capped from llm_today"
+    ).fetchone()
+    if row["capped"]:
+        return []  # 今天的预算用完了，停着是对的
+    started = float(unit["ActiveEnterTimestamp"].removeprefix("@"))
+    idle_s = now_s - max(float(row["last"] or 0), started, now_s // 86_400 * 86_400)
+    if idle_s > STALE_EVOLVE_S:
+        return [f"服务在跑，但 {idle_s / 3600:.1f} 小时没有调过模型"]
+    return []
+
+
+def save(conn, name: str, problems: list[str] | None) -> None:
+    if problems is None:
+        conn.execute("delete from ops_check where name = %s", (name,))
+        return
+    detail = "；".join(problems)[:1000] or "正常"
+    conn.execute(
+        "insert into ops_check (name, ok, detail) values (%s, %s, %s) "
+        "on conflict (name) do update set ok = excluded.ok, detail = excluded.detail, at = now()",
+        (name, not problems, detail),
+    )
+    print(f"{name}：{detail}")
+
+
+def check(conn, role: str, root: Path, ctl: Systemctl = systemctl) -> None:
+    now_s = time.time()
+    failed = failed_units(ctl)
+    if role == "data":
+        # 录制失败单独报，不在 units 里再报一遍
+        others = [u for u in failed if u != "quant-hl-record.service"]
+        checks = {"hl-record": lambda: check_record(root, now_s, failed), "chain-index": lambda: check_index(root, now_s)}  # fmt: skip
+    else:
+        others = failed
+        checks = {"evolve": lambda: check_evolve(conn, now_s, ctl)}
+    checks[f"units-{role}"] = lambda: [f"{u} 失败了" for u in others]
+    for name, run in checks.items():
+        try:
+            problems = run()
+        except Exception as e:  # noqa: BLE001 一项查不了不耽误别的；查不了本身就是问题，照样告警
+            problems = [f"查不了：{e!r}"]
+        save(conn, name, problems)
+
+
+def main(argv: list[str] | None = None) -> None:
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)  # fmt: skip
+    sub = p.add_subparsers(dest="command", required=True)
+    sub.add_parser("init")
+    c = sub.add_parser("check")
+    c.add_argument("role", choices=["data", "agent"])
+    c.add_argument("--root", type=Path, default=Path("data"))
+    args = p.parse_args(argv)
+    with store.connect() as conn:
+        if args.command == "init":
+            init(conn)
+            print("表和视图建好了")
+        else:
+            check(conn, args.role, args.root)
+
+
+if __name__ == "__main__":
+    main()

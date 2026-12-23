@@ -1,0 +1,5 @@
+# 装在 /etc/sudoers.d/quant-build，权限 440。
+# quant 只能以 root 执行这一条命令，后面的 "" 表示一个参数都不许带。
+Cmnd_Alias QUANT_BUILD = /usr/local/sbin/quant-build ""
+Defaults!QUANT_BUILD env_reset, !use_pty, !setenv
+quant ALL=(root) NOPASSWD: QUANT_BUILD

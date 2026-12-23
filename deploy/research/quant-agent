@@ -1,0 +1,7 @@
+#!/bin/bash
+# 在研究机上手工跑 agent，环境和定时服务一样。装在 /usr/local/bin/quant-agent，用 root 执行。
+# 例：quant-agent run --skill strategy-research --cap 2 "写一个资金费率策略并回测"
+# 和定时任务抢同一把锁：同一个会话文件同时只能有一个进程打开。
+exec /usr/bin/systemd-run --quiet --pty --wait --collect -p User=quant --working-directory=/opt/quant/app \
+    -p EnvironmentFile=/opt/quant-build/src/deploy/research/agent.env -p EnvironmentFile=/etc/quant/research.env \
+    -- /usr/bin/flock /opt/quant/runs/agent.lock /usr/bin/node agent/src/cli.ts "$@"

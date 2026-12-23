@@ -1,0 +1,56 @@
+#!/bin/bash
+# 在隔离区里编译一份策略。装在 /usr/local/sbin/quant-build，属主 root。
+# 源码从标准输入进，结果（一行 JSON）从标准输出出。不接受任何参数：sudoers 只放行「不带参数的这一条命令」，
+# 所以调用的人改不了用户、目录、网络这些限制。--self-check 只有 root 能用，用同一组限制跑自检。
+set -euo pipefail
+src=/opt/quant-build/src
+case "$#:${1:-}" in
+    0:) run=("$src/research/registry/build.py") ;;
+    1:--self-check) run=("$src/deploy/research/sandbox_check.py" --inside) ;;
+    *) echo "用法：quant-build < 源码" >&2; exit 2 ;;
+esac
+limits=(
+    User=quant-build
+    # 密钥（/etc/quant）、代码运行目录、数据湖和 agent 会话（都在 /opt/quant 下）整个看不见
+    "InaccessiblePaths=/etc/quant /opt/quant"
+    ProtectHome=yes
+    ProtectSystem=strict
+    # 唯一能写的地方：每次都是新的内存盘，编完就没了。占用也算在内存上限里
+    "TemporaryFileSystem=/tmp:size=1G,mode=1777"
+    # 不能联网：没有网卡，连套接字都建不了（留空 = 一种地址族都不放行，systemd-run 不认 none 这个写法）
+    PrivateNetwork=yes
+    RestrictAddressFamilies=
+    # 编译器吃内存时只杀编译器，外面的 Python 还能把「编不过」报回去
+    MemoryMax=2G
+    MemorySwapMax=0
+    OOMPolicy=continue
+    TasksMax=256
+    RuntimeMaxSec=330
+    NoNewPrivileges=yes
+    CapabilityBoundingSet=
+    PrivateDevices=yes
+    PrivateIPC=yes
+    ProtectProc=invisible
+    ProtectControlGroups=yes
+    ProtectKernelTunables=yes
+    ProtectKernelModules=yes
+    ProtectKernelLogs=yes
+    ProtectClock=yes
+    ProtectHostname=yes
+    RestrictNamespaces=yes
+    RestrictSUIDSGID=yes
+    RestrictRealtime=yes
+    LockPersonality=yes
+    SystemCallArchitectures=native
+    SystemCallFilter=@system-service
+    KeyringMode=private
+    UMask=0077
+)
+args=()
+for limit in "${limits[@]}"; do args+=(-p "$limit"); done
+exec /usr/bin/systemd-run --quiet --pipe --wait --collect --working-directory=/tmp \
+    --setenv=HOME=/tmp/home \
+    --setenv=PATH=/usr/bin:/bin \
+    --setenv=CARGO_HOME=/opt/quant-build/cargo \
+    --setenv=RUSTUP_HOME=/opt/quant-build/rustup \
+    "${args[@]}" -- /usr/bin/python3 -I "${run[@]}"
