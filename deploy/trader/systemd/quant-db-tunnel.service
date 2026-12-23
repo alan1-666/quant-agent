@@ -1,0 +1,18 @@
+[Unit]
+Description=到研究机的数据库隧道：本机 5432 → 对方的 127.0.0.1:5432
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=quant-trader
+ExecStart=/usr/bin/ssh -N -F /etc/quant/db_tunnel.conf quant-db
+Restart=always
+RestartSec=10
+InaccessiblePaths=/etc/quant/secrets /var/lib/quant /var/lib/quant-guard
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

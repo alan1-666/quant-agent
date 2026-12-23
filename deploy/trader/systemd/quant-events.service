@@ -1,0 +1,40 @@
+[Unit]
+Description=把最近的事件和锁住的熔断变成指标，给告警用
+
+[Service]
+Type=oneshot
+# 和 trader 同一个用户：它写的文件别的用户读不到。所以另外把凭证目录挡掉，
+# 再单独开一个用户空间，不能从 /proc 里摸到 trader 进程
+User=quant-trader
+WorkingDirectory=/opt/quant/app
+ExecStart=/usr/bin/python3 /opt/quant/app/deploy/trader/events.py /var/lib/quant/results http://127.0.0.1:8088/state /run/quant-events/quant.prom
+InaccessiblePaths=/etc/quant/secrets /var/lib/quant-guard
+PrivateUsers=yes
+TimeoutStartSec=30
+# 只许连本机，也就是只问得到 trader
+RestrictAddressFamilies=AF_INET AF_UNIX
+IPAddressDeny=any
+IPAddressAllow=localhost
+# node exporter 要读它，所以这一个文件别人可读
+RuntimeDirectory=quant-events
+RuntimeDirectoryPreserve=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectClock=yes
+ProtectProc=invisible
+ProtectHostname=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+CapabilityBoundingSet=
+UMask=0022

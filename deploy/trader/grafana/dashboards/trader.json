@@ -1,0 +1,392 @@
+{
+  "uid": "quant-trader",
+  "title": "交易看板",
+  "tags": ["quant"],
+  "timezone": "utc",
+  "schemaVersion": 39,
+  "version": 1,
+  "editable": false,
+  "refresh": "10s",
+  "time": {"from": "now-6h", "to": "now"},
+  "panels": [
+    {"id": 1, "type": "row", "title": "账户", "collapsed": false, "gridPos": {"x": 0, "y": 0, "w": 24, "h": 1}, "panels": []},
+    {
+      "id": 2,
+      "title": "权益",
+      "description": "每个账户自己的权益，美元。",
+      "type": "timeseries",
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "gridPos": {"x": 0, "y": 1, "w": 8, "h": 8},
+      "targets": [{"refId": "A", "datasource": {"type": "prometheus", "uid": "prometheus"}, "editorMode": "code", "expr": "quant_trader_equity", "legendFormat": "账户 {{account}} 策略 {{strategy}}"}],
+      "fieldConfig": {"defaults": {"unit": "currencyUSD", "custom": {"lineWidth": 1, "fillOpacity": 0, "spanNulls": false}}, "overrides": []},
+      "options": {"legend": {"displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "multi"}}
+    },
+    {
+      "id": 3,
+      "title": "比今天开始时",
+      "description": "UTC 一天。默认跌 3% 只许减仓。",
+      "type": "timeseries",
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "gridPos": {"x": 8, "y": 1, "w": 8, "h": 8},
+      "targets": [{"refId": "A", "datasource": {"type": "prometheus", "uid": "prometheus"}, "editorMode": "code", "expr": "quant_trader_equity / (quant_trader_day_start > 0) - 1", "legendFormat": "账户 {{account}} 策略 {{strategy}}"}],
+      "fieldConfig": {"defaults": {"unit": "percentunit", "custom": {"lineWidth": 1, "fillOpacity": 0, "spanNulls": false}}, "overrides": []},
+      "options": {"legend": {"displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "multi"}}
+    },
+    {
+      "id": 4,
+      "title": "离峰值",
+      "description": "默认跌 10% 停机。",
+      "type": "timeseries",
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "gridPos": {"x": 16, "y": 1, "w": 8, "h": 8},
+      "targets": [{"refId": "A", "datasource": {"type": "prometheus", "uid": "prometheus"}, "editorMode": "code", "expr": "quant_trader_equity / (quant_trader_peak > 0) - 1", "legendFormat": "账户 {{account}} 策略 {{strategy}}"}],
+      "fieldConfig": {"defaults": {"unit": "percentunit", "custom": {"lineWidth": 1, "fillOpacity": 0, "spanNulls": false}}, "overrides": []},
+      "options": {"legend": {"displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "multi"}}
+    },
+    {
+      "id": 5,
+      "title": "持仓（占资金的比例）",
+      "description": "正的是多，负的是空。",
+      "type": "timeseries",
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "gridPos": {"x": 0, "y": 9, "w": 8, "h": 8},
+      "targets": [{"refId": "A", "datasource": {"type": "prometheus", "uid": "prometheus"}, "editorMode": "code", "expr": "quant_trader_position_weight", "legendFormat": "账户 {{account}} 品种 {{instrument}}"}],
+      "fieldConfig": {"defaults": {"unit": "percentunit", "custom": {"lineWidth": 1, "fillOpacity": 0, "spanNulls": false}}, "overrides": []},
+      "options": {"legend": {"displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "multi"}}
+    },
+    {
+      "id": 6,
+      "title": "和交易所的差额",
+      "description": "数量的最小单位。应该一直是 0。",
+      "type": "timeseries",
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "gridPos": {"x": 8, "y": 9, "w": 8, "h": 8},
+      "targets": [{"refId": "A", "datasource": {"type": "prometheus", "uid": "prometheus"}, "editorMode": "code", "expr": "quant_trader_position_diff", "legendFormat": "账户 {{account}} 品种 {{instrument}}"}],
+      "fieldConfig": {"defaults": {"unit": "short", "custom": {"lineWidth": 1, "fillOpacity": 0, "spanNulls": false}}, "overrides": []},
+      "options": {"legend": {"displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "multi"}}
+    },
+    {
+      "id": 7,
+      "title": "熔断状态",
+      "description": "四级范围里最严的那个。启动后先是停机、只许减仓，接管完才正常。",
+      "type": "state-timeline",
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "gridPos": {"x": 16, "y": 9, "w": 8, "h": 8},
+      "targets": [{"refId": "A", "datasource": {"type": "prometheus", "uid": "prometheus"}, "editorMode": "code", "expr": "max by (account, strategy) (quant_trader_circuit)", "legendFormat": "账户 {{account}} 策略 {{strategy}}"}],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "mappings": [{"type": "value", "options": {"0": {"text": "正常", "color": "green"}, "1": {"text": "只许减仓", "color": "orange"}, "2": {"text": "停机", "color": "red"}, "3": {"text": "平仓", "color": "purple"}, "4": {"text": "场所不可用", "color": "blue"}}}]
+        },
+        "overrides": []
+      },
+      "options": {"showValue": "auto", "mergeValues": true, "legend": {"displayMode": "list", "placement": "bottom"}}
+    },
+    {"id": 8, "type": "row", "title": "订单", "collapsed": false, "gridPos": {"x": 0, "y": 17, "w": 24, "h": 1}, "panels": []},
+    {
+      "id": 9,
+      "title": "每分钟下单和拒单",
+      "description": "",
+      "type": "timeseries",
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "gridPos": {"x": 0, "y": 18, "w": 8, "h": 8},
+      "targets": [
+        {"refId": "A", "datasource": {"type": "prometheus", "uid": "prometheus"}, "editorMode": "code", "expr": "sum by (account) (rate(quant_trader_orders_total[5m])) * 60", "legendFormat": "下单 {{account}}"},
+        {"refId": "B", "datasource": {"type": "prometheus", "uid": "prometheus"}, "editorMode": "code", "expr": "sum by (account) (rate(quant_trader_venue_rejects_total[5m])) * 60", "legendFormat": "交易所拒 {{account}}"},
+        {"refId": "C", "datasource": {"type": "prometheus", "uid": "prometheus"}, "editorMode": "code", "expr": "sum by (account) (rate(quant_trader_risk_rejects_total[5m])) * 60", "legendFormat": "风控拒 {{account}}"}
+      ],
+      "fieldConfig": {"defaults": {"unit": "short", "min": 0, "custom": {"lineWidth": 1, "fillOpacity": 0, "spanNulls": false}}, "overrides": []},
+      "options": {"legend": {"displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "multi"}}
+    },
+    {
+      "id": 10,
+      "title": "成交笔数（每小时）",
+      "description": "",
+      "type": "timeseries",
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "gridPos": {"x": 8, "y": 18, "w": 8, "h": 8},
+      "targets": [{"refId": "A", "datasource": {"type": "prometheus", "uid": "prometheus"}, "editorMode": "code", "expr": "increase(quant_trader_fills_total[1h])", "legendFormat": "成交"}],
+      "fieldConfig": {"defaults": {"unit": "short", "min": 0, "custom": {"lineWidth": 1, "fillOpacity": 0, "spanNulls": false}}, "overrides": []},
+      "options": {"legend": {"displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "multi"}}
+    },
+    {
+      "id": 11,
+      "title": "异常计数（每小时）",
+      "description": "都应该是 0。",
+      "type": "timeseries",
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "gridPos": {"x": 16, "y": 18, "w": 8, "h": 8},
+      "targets": [
+        {"refId": "A", "datasource": {"type": "prometheus", "uid": "prometheus"}, "editorMode": "code", "expr": "sum by (account) (increase(quant_trader_order_timeouts_total[1h]))", "legendFormat": "没回报 {{account}}"},
+        {"refId": "B", "datasource": {"type": "prometheus", "uid": "prometheus"}, "editorMode": "code", "expr": "sum by (account) (increase(quant_trader_unexpected_reports_total[1h]))", "legendFormat": "不认识的回报 {{account}}"},
+        {"refId": "C", "datasource": {"type": "prometheus", "uid": "prometheus"}, "editorMode": "code", "expr": "sum by (account) (increase(quant_trader_snapshot_timeouts_total[1h]))", "legendFormat": "快照超时 {{account}}"},
+        {"refId": "D", "datasource": {"type": "prometheus", "uid": "prometheus"}, "editorMode": "code", "expr": "sum by (account) (increase(quant_trader_late_targets_total[1h]))", "legendFormat": "目标太晚 {{account}}"},
+        {"refId": "E", "datasource": {"type": "prometheus", "uid": "prometheus"}, "editorMode": "code", "expr": "sum by (account) (increase(quant_trader_bad_targets_total[1h]))", "legendFormat": "目标不对 {{account}}"},
+        {"refId": "F", "datasource": {"type": "prometheus", "uid": "prometheus"}, "editorMode": "code", "expr": "sum by (account) (increase(quant_trader_instrument_pauses_total[1h]))", "legendFormat": "品种暂停 {{account}}"},
+        {"refId": "G", "datasource": {"type": "prometheus", "uid": "prometheus"}, "editorMode": "code", "expr": "sum by (account) (increase(quant_trader_recovery_retries_total[1h]))", "legendFormat": "接管重试 {{account}}"}
+      ],
+      "fieldConfig": {"defaults": {"unit": "short", "min": 0, "custom": {"lineWidth": 1, "fillOpacity": 0, "spanNulls": false}}, "overrides": []},
+      "options": {"legend": {"displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "multi"}}
+    },
+    {"id": 12, "type": "row", "title": "行情和网关", "collapsed": false, "gridPos": {"x": 0, "y": 26, "w": 24, "h": 1}, "panels": []},
+    {
+      "id": 13,
+      "title": "每秒收到的行情",
+      "description": "掉到 0 就是行情停了。",
+      "type": "timeseries",
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "gridPos": {"x": 0, "y": 27, "w": 8, "h": 8},
+      "targets": [{"refId": "A", "datasource": {"type": "prometheus", "uid": "prometheus"}, "editorMode": "code", "expr": "sum by (venue) (rate(quant_trader_latency_seconds_count{stage=\"frame_to_queue\"}[1m]))", "legendFormat": "{{venue}}"}],
+      "fieldConfig": {"defaults": {"unit": "short", "min": 0, "custom": {"lineWidth": 1, "fillOpacity": 0, "spanNulls": false}}, "overrides": []},
+      "options": {"legend": {"displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "multi"}}
+    },
+    {
+      "id": 14,
+      "title": "重连（每小时）",
+      "description": "",
+      "type": "timeseries",
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "gridPos": {"x": 8, "y": 27, "w": 8, "h": 8},
+      "targets": [{"refId": "A", "datasource": {"type": "prometheus", "uid": "prometheus"}, "editorMode": "code", "expr": "sum by (venue, stream) (increase(quant_gateway_reconnects_total[1h]))", "legendFormat": "{{venue}} {{stream}}"}],
+      "fieldConfig": {"defaults": {"unit": "short", "min": 0, "custom": {"lineWidth": 1, "fillOpacity": 0, "spanNulls": false}}, "overrides": []},
+      "options": {"legend": {"displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "multi"}}
+    },
+    {
+      "id": 15,
+      "title": "限频和坏数据（每小时）",
+      "description": "",
+      "type": "timeseries",
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "gridPos": {"x": 16, "y": 27, "w": 8, "h": 8},
+      "targets": [
+        {"refId": "A", "datasource": {"type": "prometheus", "uid": "prometheus"}, "editorMode": "code", "expr": "sum by (venue) (increase(quant_gateway_rate_limited_total[1h]))", "legendFormat": "限频 {{venue}}"},
+        {"refId": "B", "datasource": {"type": "prometheus", "uid": "prometheus"}, "editorMode": "code", "expr": "sum by (venue) (increase(quant_gateway_bad_frames_total[1h]))", "legendFormat": "坏帧 {{venue}}"},
+        {"refId": "C", "datasource": {"type": "prometheus", "uid": "prometheus"}, "editorMode": "code", "expr": "sum by (venue) (increase(quant_gateway_parse_errors_total[1h]))", "legendFormat": "解析失败 {{venue}}"},
+        {"refId": "D", "datasource": {"type": "prometheus", "uid": "prometheus"}, "editorMode": "code", "expr": "sum by (venue) (increase(quant_gateway_bar_conflicts_total[1h]))", "legendFormat": "K 线矛盾 {{venue}}"},
+        {"refId": "E", "datasource": {"type": "prometheus", "uid": "prometheus"}, "editorMode": "code", "expr": "sum by (venue) (increase(quant_gateway_feed_resets_total[1h]))", "legendFormat": "链上重来 {{venue}}"},
+        {"refId": "F", "datasource": {"type": "prometheus", "uid": "prometheus"}, "editorMode": "code", "expr": "sum by (venue) (increase(quant_gateway_unknown_orders_total[1h]))", "legendFormat": "查不到的单 {{venue}}"},
+        {"refId": "G", "datasource": {"type": "prometheus", "uid": "prometheus"}, "editorMode": "code", "expr": "sum by (venue) (increase(quant_gateway_deadman_failures_total[1h]))", "legendFormat": "死人开关没续上 {{venue}}"}
+      ],
+      "fieldConfig": {"defaults": {"unit": "short", "min": 0, "custom": {"lineWidth": 1, "fillOpacity": 0, "spanNulls": false}}, "overrides": []},
+      "options": {"legend": {"displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "multi"}}
+    },
+    {"id": 16, "type": "row", "title": "延迟", "collapsed": false, "gridPos": {"x": 0, "y": 35, "w": 24, "h": 1}, "panels": []},
+    {
+      "id": 17,
+      "title": "进程内（p50、p99）",
+      "description": "桶是二的幂，所以分位数最多偏一倍，只用来看数量级和变化。",
+      "type": "timeseries",
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "gridPos": {"x": 0, "y": 36, "w": 8, "h": 8},
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {"type": "prometheus", "uid": "prometheus"},
+          "editorMode": "code",
+          "expr": "histogram_quantile(0.5, sum by (le, stage) (rate(quant_trader_latency_seconds_bucket{stage=~\"frame_to_queue|frame_to_core_done|core_to_gateway\"}[5m])))",
+          "legendFormat": "p50 {{stage}}"
+        },
+        {
+          "refId": "B",
+          "datasource": {"type": "prometheus", "uid": "prometheus"},
+          "editorMode": "code",
+          "expr": "histogram_quantile(0.99, sum by (le, stage) (rate(quant_trader_latency_seconds_bucket{stage=~\"frame_to_queue|frame_to_core_done|core_to_gateway\"}[5m])))",
+          "legendFormat": "p99 {{stage}}"
+        }
+      ],
+      "fieldConfig": {"defaults": {"unit": "s", "custom": {"lineWidth": 1, "fillOpacity": 0, "spanNulls": false, "scaleDistribution": {"type": "log", "log": 10}}}, "overrides": []},
+      "options": {"legend": {"displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "multi"}}
+    },
+    {
+      "id": 18,
+      "title": "从收到消息到发出命令（p50、p99）",
+      "description": "收 K 线那条包含等别的品种到齐的时间，最多 10 秒。",
+      "type": "timeseries",
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "gridPos": {"x": 8, "y": 36, "w": 8, "h": 8},
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {"type": "prometheus", "uid": "prometheus"},
+          "editorMode": "code",
+          "expr": "histogram_quantile(0.5, sum by (le, stage) (rate(quant_trader_latency_seconds_bucket{stage=~\"exec_frame_to_gateway|bar_frame_to_gateway\"}[5m])))",
+          "legendFormat": "p50 {{stage}}"
+        },
+        {
+          "refId": "B",
+          "datasource": {"type": "prometheus", "uid": "prometheus"},
+          "editorMode": "code",
+          "expr": "histogram_quantile(0.99, sum by (le, stage) (rate(quant_trader_latency_seconds_bucket{stage=~\"exec_frame_to_gateway|bar_frame_to_gateway\"}[5m])))",
+          "legendFormat": "p99 {{stage}}"
+        }
+      ],
+      "fieldConfig": {"defaults": {"unit": "s", "custom": {"lineWidth": 1, "fillOpacity": 0, "spanNulls": false, "scaleDistribution": {"type": "log", "log": 10}}}, "overrides": []},
+      "options": {"legend": {"displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "multi"}}
+    },
+    {
+      "id": 19,
+      "title": "到交易所的往返（p50、p99）",
+      "description": "从发出到应答。Uniswap 是到交易上链。只有真下单才有数。",
+      "type": "timeseries",
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "gridPos": {"x": 16, "y": 36, "w": 8, "h": 8},
+      "targets": [
+        {"refId": "A", "datasource": {"type": "prometheus", "uid": "prometheus"}, "editorMode": "code", "expr": "histogram_quantile(0.5, sum by (le, venue) (rate(quant_gateway_order_rtt_seconds_bucket[5m])))", "legendFormat": "p50 {{venue}}"},
+        {"refId": "B", "datasource": {"type": "prometheus", "uid": "prometheus"}, "editorMode": "code", "expr": "histogram_quantile(0.99, sum by (le, venue) (rate(quant_gateway_order_rtt_seconds_bucket[5m])))", "legendFormat": "p99 {{venue}}"},
+        {"refId": "C", "datasource": {"type": "prometheus", "uid": "prometheus"}, "editorMode": "code", "expr": "histogram_quantile(0.5, sum by (le, venue) (rate(quant_gateway_order_round_trip_seconds_bucket[5m])))", "legendFormat": "p50 {{venue}}"},
+        {"refId": "D", "datasource": {"type": "prometheus", "uid": "prometheus"}, "editorMode": "code", "expr": "histogram_quantile(0.99, sum by (le, venue) (rate(quant_gateway_order_round_trip_seconds_bucket[5m])))", "legendFormat": "p99 {{venue}}"}
+      ],
+      "fieldConfig": {"defaults": {"unit": "s", "custom": {"lineWidth": 1, "fillOpacity": 0, "spanNulls": false, "scaleDistribution": {"type": "log", "log": 10}}}, "overrides": []},
+      "options": {"legend": {"displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "multi"}}
+    },
+    {"id": 20, "type": "row", "title": "线程和队列", "collapsed": false, "gridPos": {"x": 0, "y": 44, "w": 24, "h": 1}, "panels": []},
+    {
+      "id": 21,
+      "title": "线程多久没动静",
+      "description": "超过 5 秒就不再喂狗。",
+      "type": "timeseries",
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "gridPos": {"x": 0, "y": 45, "w": 8, "h": 8},
+      "targets": [{"refId": "A", "datasource": {"type": "prometheus", "uid": "prometheus"}, "editorMode": "code", "expr": "quant_trader_heartbeat_age_seconds", "legendFormat": "{{thread}}"}],
+      "fieldConfig": {"defaults": {"unit": "s", "min": 0, "custom": {"lineWidth": 1, "fillOpacity": 0, "spanNulls": false}}, "overrides": []},
+      "options": {"legend": {"displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "multi"}}
+    },
+    {
+      "id": 22,
+      "title": "队列里压着多少",
+      "description": "",
+      "type": "timeseries",
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "gridPos": {"x": 8, "y": 45, "w": 8, "h": 8},
+      "targets": [{"refId": "A", "datasource": {"type": "prometheus", "uid": "prometheus"}, "editorMode": "code", "expr": "quant_trader_queue_depth", "legendFormat": "{{from}} → {{to}}"}],
+      "fieldConfig": {"defaults": {"unit": "short", "min": 0, "custom": {"lineWidth": 1, "fillOpacity": 0, "spanNulls": false}}, "overrides": []},
+      "options": {"legend": {"displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "multi"}}
+    },
+    {
+      "id": 23,
+      "title": "录制和存盘",
+      "description": "",
+      "type": "state-timeline",
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "gridPos": {"x": 16, "y": 45, "w": 8, "h": 8},
+      "targets": [
+        {"refId": "A", "datasource": {"type": "prometheus", "uid": "prometheus"}, "editorMode": "code", "expr": "quant_trader_recorder_stopped", "legendFormat": "录制停了"},
+        {"refId": "B", "datasource": {"type": "prometheus", "uid": "prometheus"}, "editorMode": "code", "expr": "quant_trader_state_save_failing", "legendFormat": "存不了盘"},
+        {"refId": "C", "datasource": {"type": "prometheus", "uid": "prometheus"}, "editorMode": "code", "expr": "clamp_max(quant_trader_results_pending, 1)", "legendFormat": "结果写不进去"}
+      ],
+      "fieldConfig": {"defaults": {"unit": "short", "mappings": [{"type": "value", "options": {"0": {"text": "否", "color": "green"}, "1": {"text": "是", "color": "red"}}}]}, "overrides": []},
+      "options": {"showValue": "auto", "mergeValues": true, "legend": {"displayMode": "list", "placement": "bottom"}}
+    },
+    {"id": 24, "type": "row", "title": "守护进程（自己直接问交易所，不看 trader）", "collapsed": false, "gridPos": {"x": 0, "y": 53, "w": 24, "h": 1}, "panels": []},
+    {
+      "id": 25,
+      "title": "查得到账户吗",
+      "description": "",
+      "type": "state-timeline",
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "gridPos": {"x": 0, "y": 54, "w": 8, "h": 8},
+      "targets": [{"refId": "A", "datasource": {"type": "prometheus", "uid": "prometheus"}, "editorMode": "code", "expr": "quant_guard_account_ok", "legendFormat": "账户 {{account}}"}],
+      "fieldConfig": {"defaults": {"unit": "short", "mappings": [{"type": "value", "options": {"1": {"text": "查得到", "color": "green"}, "0": {"text": "查不到", "color": "red"}}}]}, "overrides": []},
+      "options": {"showValue": "auto", "mergeValues": true, "legend": {"displayMode": "list", "placement": "bottom"}}
+    },
+    {
+      "id": 26,
+      "title": "触发了吗",
+      "description": "触发以后一直锁着，要人来 reset。",
+      "type": "state-timeline",
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "gridPos": {"x": 8, "y": 54, "w": 8, "h": 8},
+      "targets": [{"refId": "A", "datasource": {"type": "prometheus", "uid": "prometheus"}, "editorMode": "code", "expr": "quant_guard_tripped", "legendFormat": "账户 {{account}}"}],
+      "fieldConfig": {"defaults": {"unit": "short", "mappings": [{"type": "value", "options": {"0": {"text": "否", "color": "green"}, "1": {"text": "是", "color": "red"}}}]}, "overrides": []},
+      "options": {"showValue": "auto", "mergeValues": true, "legend": {"displayMode": "list", "placement": "bottom"}}
+    },
+    {
+      "id": 27,
+      "title": "它看到的当日亏损",
+      "description": "正的是亏。默认到 5% 全部平掉。",
+      "type": "timeseries",
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "gridPos": {"x": 16, "y": 54, "w": 8, "h": 8},
+      "targets": [{"refId": "A", "datasource": {"type": "prometheus", "uid": "prometheus"}, "editorMode": "code", "expr": "quant_guard_day_loss_ratio", "legendFormat": "账户 {{account}}"}],
+      "fieldConfig": {"defaults": {"unit": "percentunit", "custom": {"lineWidth": 1, "fillOpacity": 0, "spanNulls": false}}, "overrides": []},
+      "options": {"legend": {"displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "multi"}}
+    },
+    {
+      "id": 28,
+      "title": "它看到的权益",
+      "description": "和上面 trader 报的应该差不多。差得多，信这个。",
+      "type": "timeseries",
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "gridPos": {"x": 0, "y": 62, "w": 8, "h": 8},
+      "targets": [
+        {"refId": "A", "datasource": {"type": "prometheus", "uid": "prometheus"}, "editorMode": "code", "expr": "quant_guard_equity", "legendFormat": "账户 {{account}}"},
+        {"refId": "B", "datasource": {"type": "prometheus", "uid": "prometheus"}, "editorMode": "code", "expr": "quant_guard_day_start_equity", "legendFormat": "今天开始 {{account}}"}
+      ],
+      "fieldConfig": {"defaults": {"unit": "currencyUSD", "custom": {"lineWidth": 1, "fillOpacity": 0, "spanNulls": false}}, "overrides": []},
+      "options": {"legend": {"displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "multi"}}
+    },
+    {
+      "id": 29,
+      "title": "它看到的持仓个数",
+      "description": "",
+      "type": "timeseries",
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "gridPos": {"x": 8, "y": 62, "w": 8, "h": 8},
+      "targets": [{"refId": "A", "datasource": {"type": "prometheus", "uid": "prometheus"}, "editorMode": "code", "expr": "quant_guard_open_positions", "legendFormat": "账户 {{account}}"}],
+      "fieldConfig": {"defaults": {"unit": "short", "min": 0, "custom": {"lineWidth": 1, "fillOpacity": 0, "spanNulls": false}}, "overrides": []},
+      "options": {"legend": {"displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "multi"}}
+    },
+    {
+      "id": 30,
+      "title": "多久没查成功、失败次数",
+      "description": "",
+      "type": "timeseries",
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "gridPos": {"x": 16, "y": 62, "w": 8, "h": 8},
+      "targets": [
+        {"refId": "A", "datasource": {"type": "prometheus", "uid": "prometheus"}, "editorMode": "code", "expr": "quant_guard_last_ok_age_seconds", "legendFormat": "秒 {{account}}"},
+        {"refId": "B", "datasource": {"type": "prometheus", "uid": "prometheus"}, "editorMode": "code", "expr": "increase(quant_guard_query_failures_total[1h])", "legendFormat": "查询失败/小时 {{account}}"},
+        {"refId": "C", "datasource": {"type": "prometheus", "uid": "prometheus"}, "editorMode": "code", "expr": "increase(quant_guard_flatten_failures_total[1h])", "legendFormat": "平仓失败/小时 {{account}}"}
+      ],
+      "fieldConfig": {"defaults": {"unit": "short", "min": 0, "custom": {"lineWidth": 1, "fillOpacity": 0, "spanNulls": false}}, "overrides": []},
+      "options": {"legend": {"displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "multi"}}
+    },
+    {"id": 31, "type": "row", "title": "机器", "collapsed": false, "gridPos": {"x": 0, "y": 70, "w": 24, "h": 1}, "panels": []},
+    {
+      "id": 32,
+      "title": "磁盘剩余",
+      "description": "低于 20 GB 开始删旧录制，低于 10 GB 停录制，低于 5 GB 响铃。",
+      "type": "timeseries",
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "gridPos": {"x": 0, "y": 71, "w": 8, "h": 8},
+      "targets": [{"refId": "A", "datasource": {"type": "prometheus", "uid": "prometheus"}, "editorMode": "code", "expr": "min by (mountpoint) (node_filesystem_avail_bytes{fstype=~\"ext4|xfs|btrfs\"})", "legendFormat": "{{mountpoint}}"}],
+      "fieldConfig": {"defaults": {"unit": "bytes", "min": 0, "custom": {"lineWidth": 1, "fillOpacity": 0, "spanNulls": false}}, "overrides": []},
+      "options": {"legend": {"displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "multi"}}
+    },
+    {
+      "id": 33,
+      "title": "启动了多久",
+      "description": "掉到 0 就是重启。",
+      "type": "timeseries",
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "gridPos": {"x": 8, "y": 71, "w": 8, "h": 8},
+      "targets": [
+        {"refId": "A", "datasource": {"type": "prometheus", "uid": "prometheus"}, "editorMode": "code", "expr": "time() - quant_trader_boot_seconds", "legendFormat": "trader"},
+        {"refId": "B", "datasource": {"type": "prometheus", "uid": "prometheus"}, "editorMode": "code", "expr": "time() - quant_guard_start_time_seconds", "legendFormat": "守护进程"}
+      ],
+      "fieldConfig": {"defaults": {"unit": "s", "min": 0, "custom": {"lineWidth": 1, "fillOpacity": 0, "spanNulls": false}}, "overrides": []},
+      "options": {"legend": {"displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "multi"}}
+    },
+    {
+      "id": 34,
+      "title": "失败的后台任务",
+      "description": "",
+      "type": "state-timeline",
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "gridPos": {"x": 16, "y": 71, "w": 8, "h": 8},
+      "targets": [{"refId": "A", "datasource": {"type": "prometheus", "uid": "prometheus"}, "editorMode": "code", "expr": "max by (name) (node_systemd_unit_state{state=\"failed\", name=~\"quant-.*\"})", "legendFormat": "{{name}}"}],
+      "fieldConfig": {"defaults": {"unit": "short", "mappings": [{"type": "value", "options": {"0": {"text": "否", "color": "green"}, "1": {"text": "是", "color": "red"}}}]}, "overrides": []},
+      "options": {"showValue": "auto", "mergeValues": true, "legend": {"displayMode": "list", "placement": "bottom"}}
+    }
+  ]
+}

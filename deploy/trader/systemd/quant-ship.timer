@@ -1,0 +1,9 @@
+[Unit]
+Description=把成交、权益、事件灌进库
+
+[Timer]
+OnCalendar=*-*-* *:*:40
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

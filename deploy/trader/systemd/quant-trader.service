@@ -1,0 +1,54 @@
+[Unit]
+Description=交易进程
+# 先对好表再启动：签名带时间戳。守护进程先起来，但不是依赖关系，它挂了交易照跑（有告警）
+After=network-online.target time-sync.target quant-guard.service
+Wants=network-online.target time-sync.target
+# 一直重试，不放弃：停着不管的持仓比反复重启更危险
+StartLimitIntervalSec=0
+
+[Service]
+Type=notify
+User=quant-trader
+ExecStart=/opt/quant/bin/trader --config /etc/quant/trader.json
+WorkingDirectory=/var/lib/quant
+# 任何一个线程卡住 5 秒以上，进程就不再喂狗，10 秒没喂就杀掉重启
+WatchdogSec=10
+Restart=always
+# 2 是配置或启动条件不对，再起一次还是一样，等人来看
+RestartPreventExitStatus=2
+# 头几次很快，之后拉长到一分钟：每次启动都要补历史，太密会被交易所限频
+RestartSec=2
+RestartSteps=5
+RestartMaxDelaySec=60
+# 正常退出要先撤单，最多等 5 秒
+TimeoutStopSec=30
+# 内存不够时先杀 Grafana 那些。内存转储里有私钥，不留
+OOMScoreAdjust=-500
+LimitCORE=0
+ReadWritePaths=/var/lib/quant
+InaccessiblePaths=/var/lib/quant-guard
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+# 没有开 MemoryDenyWriteExecute：wasmtime 把策略编译成机器码，要能写可执行内存
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectClock=yes
+ProtectProc=invisible
+ProtectHostname=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+CapabilityBoundingSet=
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

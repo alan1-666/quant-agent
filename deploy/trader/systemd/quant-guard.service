@@ -1,0 +1,47 @@
+[Unit]
+Description=独立的风控守护：自己查交易所，越线就绕过 trader 撤单平仓
+After=network-online.target time-sync.target
+Wants=network-online.target time-sync.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=notify
+User=quant-guard
+ExecStart=/opt/quant/bin/risk_guard --config /etc/quant/guard.json
+WorkingDirectory=/var/lib/quant-guard
+WatchdogSec=10
+Restart=always
+RestartPreventExitStatus=2
+RestartSec=2
+RestartSteps=5
+RestartMaxDelaySec=60
+TimeoutStopSec=10
+OOMScoreAdjust=-900
+LimitCORE=0
+ReadWritePaths=/var/lib/quant-guard
+InaccessiblePaths=/var/lib/quant
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+MemoryDenyWriteExecute=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectClock=yes
+ProtectProc=invisible
+ProtectHostname=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+CapabilityBoundingSet=
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

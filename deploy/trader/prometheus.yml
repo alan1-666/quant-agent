@@ -1,0 +1,16 @@
+# 装在 /etc/prometheus/quant.yml。只抓本机，告警规则在 Grafana 里（grafana/provisioning/alerting）。
+global:
+  scrape_interval: 5s
+  scrape_timeout: 4s
+scrape_configs:
+  - job_name: trader
+    static_configs:
+      - targets: ['127.0.0.1:8088']
+  # 只有模拟盘时没有守护进程，那时 activate.sh 把这个文件写成空的
+  - job_name: guard
+    file_sd_configs:
+      - files: [/etc/prometheus/quant-guard.json]
+  # 磁盘、时钟、quant-* 服务有没有失败、trader 最近的事件
+  - job_name: node
+    static_configs:
+      - targets: ['127.0.0.1:9100']

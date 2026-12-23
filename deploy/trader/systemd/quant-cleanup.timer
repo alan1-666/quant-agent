@@ -1,0 +1,9 @@
+[Unit]
+Description=删旧的录制和日志，别把磁盘写满
+
+[Timer]
+OnCalendar=hourly
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target
