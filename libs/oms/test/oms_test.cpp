@@ -563,6 +563,21 @@ TEST(Circuit, FlattenClosesThePositionImmediatelyAndIgnoresNewTargets) {
     EXPECT_TRUE(f.take().empty());
 }
 
+// 平仓时，方向和数量都对、但还在挂着等的单也要撤，换成马上吃的。
+TEST(Circuit, FlattenReplacesARestingCloseWithAnAggressiveOne) {
+    Fixture f;
+    f.oms.on_target(1, 0.5, 0, f.out);
+    f.report(f.only().order, OrderStatus::Filled, 0, 100);
+    f.oms.on_target(1, 0.0, 1 * kSec, f.out);
+    const auto resting = f.only().order;
+    EXPECT_EQ(resting.kind, OrderKind::PostOnly);
+    f.report(resting, OrderStatus::New, 1 * kSec);
+    f.oms.escalate(CircuitState::Flatten, 2 * kSec, f.out);
+    EXPECT_EQ(f.only().kind, Command::Kind::Cancel);
+    f.report(resting, OrderStatus::Canceled, 2 * kSec);
+    EXPECT_EQ(f.only().order.kind, OrderKind::Ioc);
+}
+
 TEST(Circuit, ReduceOnlyStillAllowsClosing) {
     Fixture f;
     f.oms.on_target(1, 0.5, 0, f.out);

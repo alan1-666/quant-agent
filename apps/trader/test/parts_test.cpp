@@ -137,6 +137,10 @@ TEST(TraderCheck, LiveExampleAndItsMistakes) {
         [&] { w.config["accounts"][0]["gateway"]["credentials_file"] = w.root / "nothing.json"; });
     bad("journal", [&] { w.config["venues"][2]["options"]["journal_dir"] = w.root / "none"; });
     bad("不是目录", [&] { w.config["state_dir"] = w.root / "hl.json"; });
+    fs::create_directories(w.root / "readonly");
+    fs::permissions(w.root / "readonly", fs::perms::owner_read | fs::perms::owner_exec);
+    if (::geteuid() != 0) // root 哪里都写得进去
+        bad("写不进去", [&] { w.config["record_dir"] = w.root / "readonly/record"; });
     bad("history_minutes", [&] { w.config["venues"][1]["history_minutes"] = 20'000; });
     secret("uni.json", {{"private_key", "12"}});
     bad("uniswap_v3_arb", [] {});
