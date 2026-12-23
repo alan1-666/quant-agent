@@ -17,6 +17,10 @@ def log(line: str) -> None:
         f.write(line + "\n")
 
 
+if "FAKE_KEY" in os.environ:
+    log("拿到了模型的 Key")  # 工具服务不该看到它，测试里核对
+
+
 @mcp.tool()
 def submit_candidate(source: str) -> dict:
     """提交源码。同样的内容只存一条。"""

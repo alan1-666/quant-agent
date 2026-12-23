@@ -5,7 +5,6 @@ import { existsSync, mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
-import pg from "pg";
 import { sandbox, until } from "./helpers.ts";
 
 const RUN = ["run", "--skill", "test-skill", "--run", "r1"];
@@ -72,15 +71,9 @@ test("同样的调用连续失败三次后不再执行", async (t) => {
   assert.match(JSON.stringify(s.llm.requests()[4].messages), /连续失败 3 次/);
 });
 
-test("导出两次，条目和费用都不重复", { skip: !process.env.QUANT_DATABASE_URL && "需要 Postgres：设置 QUANT_DATABASE_URL" }, async (t) => {
-  const base = process.env.QUANT_DATABASE_URL!;
-  const schema = `test_${Math.random().toString(16).slice(2, 14)}`;
-  const admin = new pg.Client({ connectionString: base });
-  await admin.connect();
-  await admin.query(`create schema ${schema}`);
-  t.after(async () => { await admin.query(`drop schema ${schema} cascade`); await admin.end(); });
-  const url = `${base}${base.includes("?") ? "&" : "?"}options=-c%20search_path%3D${schema}`;
-  const s = await sandbox(t, [["list_datasets", {}], ["get_job", { job_id: 7 }], "做完了"], { QUANT_DATABASE_URL: url });
+test("导出两次，条目和费用都不重复", async (t) => {
+  const s = await sandbox(t, [["list_datasets", {}], ["get_job", { job_id: 7 }], "做完了"]);
+  const { admin, schema } = s.db;
   assert.equal((await s.cli(...RUN, "--cap", "100", "研究一下动量")).code, 0);
 
   const first = await s.cli("export", "r1");
@@ -99,12 +92,6 @@ const hasRealStack = !!process.env.QUANT_DATABASE_URL && existsSync(join(REPO, "
   existsSync(join(REPO, "data/col/binance_um/BTCUSDT")) && spawnSync("cargo", ["--version"]).status === 0;
 
 test("接真实的 MCP 服务：正式技能的工具名单对得上，提交种子策略并回测", { skip: !hasRealStack && "需要 Postgres、Rust 工具链、编好的回测程序和本机行情" }, async (t) => {
-  const base = process.env.QUANT_DATABASE_URL!;
-  const schema = `test_${Math.random().toString(16).slice(2, 14)}`;
-  const admin = new pg.Client({ connectionString: base });
-  await admin.connect();
-  await admin.query(`create schema ${schema}`);
-  t.after(async () => { await admin.query(`drop schema ${schema} cascade`); await admin.end(); });
   const seed = readFileSync(join(REPO, "strategies/seed/src/lib.rs"), "utf8");
   const s = await sandbox(t, [
     ["list_datasets", {}],
@@ -113,7 +100,6 @@ test("接真实的 MCP 服务：正式技能的工具名单对得上，提交种
     ["start_backtest", { candidate_id: 1, date_from: "2026-03-01", date_to: "2026-09-01" }],
     "看完了",
   ], {
-    QUANT_DATABASE_URL: `${base}${base.includes("?") ? "&" : "?"}options=-c%20search_path%3D${schema}`,
     AGENT_SKILLS_DIR: join(REPO, "agent/skills"),
     QUANT_RUNS_DIR: join(mkdtempSync(join(tmpdir(), "agent-jobs-"))),
     AGENT_MCP_COMMAND: JSON.stringify(["uv", "run", "--directory", REPO, "python", "-m", "research.mcp_server"]),
@@ -128,5 +114,5 @@ test("接真实的 MCP 服务：正式技能的工具名单对得上，提交种
   assert.match(results[2], /sharpe/);
   assert.match(results[3], /2026-06-01/); // 越过锁箱的那次被服务端拒绝，报错原样到了模型手里
   assert.ok(results.every((x: string) => x.length < 20_000));
-  assert.equal((await admin.query(`select count(*)::int as n from ${schema}.backtest`)).rows[0].n, 1);
+  assert.equal((await s.db.admin.query(`select count(*)::int as n from backtest`)).rows[0].n, 1);
 });

@@ -3,15 +3,18 @@
 //   agent chat <编号>                 在一次运行里接着对话，一行一句
 //   agent resume <编号>               接着跑没跑完的（比如进程被杀过）
 //   agent allow <编号> --limit <美元>  提高预算上限，叫醒等预算的调用并接着跑
+//   agent wake                        把因为当天总额用完停下的运行叫醒接着跑（额度没恢复就什么都不做，给定时任务用）
 //   agent list                        列出所有运行
 //   agent export <编号>               把会话记录导入 Postgres（重复导入不重复计）
-// 退出码：0 跑完；1 出错；3 停在预算上，等 allow。
+// 退出码：0 跑完；1 出错；3 停在预算上（单次上限等 allow，当天总额等 wake）。
+import { spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { readdirSync } from "node:fs";
+import { existsSync, readdirSync } from "node:fs";
 import { createInterface } from "node:readline/promises";
 import { parseArgs } from "node:util";
-import { allow, cx, openRun, readMeta, type Run, settingsFromEnv } from "./agent.ts";
+import { allow, cx, DAY, openRun, readMeta, type Run, settingsFromEnv } from "./agent.ts";
 import { exportRun } from "./export.ts";
+import { dollars, openLedger } from "./ledger.ts";
 
 const s = settingsFromEnv();
 const { values: opt, positionals: [command, ...rest] } = parseArgs({
@@ -46,10 +49,13 @@ async function settle(run: Run, submission?: any): Promise<number> {
     const wake = run.h.wake();
     if (!wake.active && wake.at === undefined && (await run.h.inspect(cx)).tasks.some((t: any) => t.state.kind === "sleeping")) break;
   }
-  const cost = (await run.cost()).toFixed(4);
+  if (!finished && run.budgetError()) throw new Error(`查不了预算，先停下（修好后用 agent resume ${run.id} 接着跑）：${run.budgetError()!.message}`);
+  const cost = dollars(await run.cost());
   if (!finished) {
-    const cap = readMeta(s, run.id).cap;
-    console.log(`停在预算上：已花 ${cost} 美元，上限 ${cap}。继续请运行 agent allow ${run.id} --limit <新上限>`);
+    const meta = readMeta(s, run.id);
+    if (meta.parked.some((p) => p.key !== DAY))
+      console.log(`停在预算上：已花 ${cost} 美元，上限 ${meta.cap}。继续请运行 agent allow ${run.id} --limit <新上限>`);
+    else console.log(`停在预算上：已花 ${cost} 美元，当天的总预算用完了。UTC 零点后 agent wake 会接着跑`);
     return 3;
   }
   if (settled && settled.status !== "done") {
@@ -66,11 +72,32 @@ const ask = (run: Run, text: string) =>
   // requestId 取任务内容的哈希：同一句话重复提交（比如脚本重跑）只算一次。
   run.root.submit({ type: "input", content: text, requestId: createHash("sha1").update(text).digest("hex").slice(0, 16) }, cx);
 
+const runIds = () => (existsSync(s.runsDir) ? readdirSync(s.runsDir) : []).filter((f) => f.endsWith(".json")).map((f) => f.slice(0, -5)).sort();
+
+/** 逐个叫醒停在当天总额上的运行。每个起一个 resume 子进程，一个出错不影响别的。 */
+async function wake(): Promise<number> {
+  const waiting = () => runIds().filter((id) => readMeta(s, id).parked.some((p) => p.key === DAY));
+  const ledger = await openLedger();
+  let failed = 0;
+  try {
+    for (const id of waiting()) {
+      const { today, daily } = await ledger.totals("");
+      if (today >= daily) { console.log(`当天的总预算还没恢复：已花 ${dollars(today)} 美元，上限 ${dollars(daily)}`); break; }
+      if (!waiting().includes(id)) continue; // 前面的跑了很久，这个可能已经被人手动接着跑了
+      console.log(`叫醒 ${id}`);
+      const { status } = spawnSync(process.execPath, [import.meta.filename, "resume", id], { stdio: "inherit" });
+      if (status !== 0 && status !== 3) failed++;
+    }
+  } finally { await ledger.close(); }
+  return failed ? 1 : 0;
+}
+
 async function main(): Promise<number> {
+  if (command === "wake") return await wake();
   if (command === "list") {
-    for (const file of readdirSync(s.runsDir).filter((f) => f.endsWith(".json")).sort()) {
-      const id = file.slice(0, -5), meta = readMeta(s, id);
-      console.log(`${id}\t${meta.skill}\t上限 ${meta.cap}\t${meta.parked.length ? "等预算" : ""}`);
+    for (const id of runIds()) {
+      const meta = readMeta(s, id);
+      console.log(`${id}\t${meta.skill}\t上限 ${meta.cap}\t${meta.parked.some((p) => p.key !== DAY) ? "等预算" : meta.parked.length ? "等明天的额度" : ""}`);
     }
     return 0;
   }
