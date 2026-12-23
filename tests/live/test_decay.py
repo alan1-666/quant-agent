@@ -246,10 +246,8 @@ def test_formulas_match_hand_and_brute_force():
 def test_the_simulation_uses_the_real_rule():
     """decay_sim 为了快，一次算完所有日子。第一次要降的日子要和真的规则一天天查出来的一样。"""
     rng = np.random.default_rng(3)
-    tested, rules = (
-        rng.normal(0.001, 0.01, 600),
-        {n: (decay.QUANTILE, n, "峰值") for n in (1, 3, 5)},
-    )
+    tested = rng.normal(0.001, 0.01, 600)
+    rules = {n: (decay.QUANTILE, n, "峰值") for n in (1, 3, 5)}
     seen = {n: [] for n in rules}
     for mean in np.linspace(-0.004, 0.003, 40):
         live = rng.normal(mean, 0.012, 150)
@@ -263,3 +261,39 @@ def test_the_simulation_uses_the_real_rule():
     # 三种情况都要碰到：满 60 天之前就触了回撤线、之后才降、一直没降。连续几天的要真的更晚
     assert min(filter(None, seen[1])) < 60 < max(filter(None, seen[1])) and None in seen[1]
     assert seen[1] != seen[3] != seen[5]
+
+
+def test_the_simulated_stop_on_capital_matches_a_day_by_day_loop():
+    """建议里的「总回撤除以本金」不是现在的规则，没有真规则可比，拿一个最笨的写法比：从最高点亏掉本金的几成。"""
+
+    def lost(daily):
+        level = peak = worst = 0.0
+        for d in daily:
+            level += d
+            peak = max(peak, level)
+            worst = min(worst, level - peak)
+        return worst
+
+    rng = np.random.default_rng(4)
+    rules, seen = {base: (0.0, 1, base) for base in ("本金", "峰值")}, []
+    for mean in np.linspace(-0.004, 0.003, 40):
+        # 回测涨到本金的两倍多，这时除以峰值和除以本金才差得多
+        tested, live = rng.normal(0.002, 0.01, 600), rng.normal(mean, 0.012, 150)
+        got = decay_sim.alarm_days(live, tested, rules)
+        limit = decay.DRAWDOWN_MULT * lost(tested)
+        assert got["本金"] == next((n for n in range(1, 151) if lost(live[:n]) < limit), None)
+        seen.append((got["本金"], got["峰值"]))
+    capital, peak = zip(*seen, strict=True)
+    assert None in capital and any(capital) and capital != peak
+
+
+def test_the_simulation_really_makes_the_strategy_worse(monkeypatch):
+    """变差以后几天发现：掉得越多发现得越快，没掉的最慢。"""
+    draw = decay_sim.DRAWS["正态分布"]
+    days = {s: decay_sim.detect(draw, 40, s) for s in (-1.0, 0.0, decay_sim.GOOD)}
+    for rule in decay_sim.RULES:
+        bad, flat, good = (np.mean(d[rule]) for d in days.values())
+        assert bad < flat < good, rule
+    # 第 10 天是变差之前误降的，不算；第 61 天是变差后的第 1 天；一直没发现的按看完的天数记
+    monkeypatch.setattr(decay_sim, "simulate", lambda *a, **k: {"规则": [None, 10, 60, 61, 200]})
+    assert decay_sim.detect(draw, 5, 0.0) == {"规则": [decay_sim.HORIZON, 1, 140]}

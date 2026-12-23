@@ -77,6 +77,13 @@ def simulate(draw: Callable, runs: int, live_sharpe: list[tuple[int, float]], se
     return out
 
 
+def detect(draw: Callable, runs: int, sharpe: float) -> dict[str, list[int]]:
+    """实盘正常跑 60 天以后，真实夏普掉到 sharpe。规则 → 每次模拟从掉下来那天数起，第几天发现。"""
+    found = simulate(draw, runs, [(WINDOW, GOOD), (HORIZON, sharpe)], seed=2)
+    # 变差之前就误降的不算「发现」；到最后也没发现的按看完的天数记，只会把平均数压低
+    return {name: [(d or WINDOW + HORIZON) - WINDOW for d in days if not d or d > WINDOW] for name, days in found.items()}  # fmt: skip
+
+
 DRAWS = {
     "正态分布": lambda rng, n: rng.standard_normal(n),
     # 自由度 4 的 t 分布，尾巴厚得多：偶尔一天的涨跌是平时的五六倍。除以 √2 让标准差还是 1
@@ -90,18 +97,13 @@ def main() -> None:
     runs = p.parse_args().runs
     for label, draw in DRAWS.items():
         same = simulate(draw, runs, [(YEAR, GOOD)], seed=1)
-        worse = {
-            s: simulate(draw, runs, [(WINDOW, GOOD), (HORIZON, s)], seed=2) for s in (0.0, -1.0)
-        }
+        worse = [detect(draw, runs, s) for s in (0.0, -1.0)]
         print(f"\n{label}，每格 {runs} 次\n")
         print("| 规则 | 没变差，一年内误降 | 夏普 1.5 → 0：平均 / 中位 | 1.5 → −1：平均 / 中位 |")
         print("|---|---|---|---|")
         for name in RULES:
             cells = [f"{np.mean([d is not None for d in same[name]]):.0%}"]
-            for days in worse.values():
-                # 变差之前就误降的不算「发现」；到最后也没发现的按看完的天数记，只会把平均数压低
-                late = [(d or WINDOW + HORIZON) - WINDOW for d in days[name] if not d or d > WINDOW]
-                cells.append(f"{np.mean(late):.0f} / {np.median(late):.0f} 天")
+            cells += [f"{np.mean(w[name]):.0f} / {np.median(w[name]):.0f} 天" for w in worse]
             print(f"| {name} | {' | '.join(cells)} |")
 
 
