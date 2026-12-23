@@ -150,6 +150,8 @@ TEST(HotPath, CoreThreadDoesNotAllocateAfterWarmUp) {
     const double before = orders();
     const std::int64_t from = *w.now;
 
+    g_count = 0; // --gtest_repeat 时上一遍的不能算进来
+    g_n_sites = 0;
     g_armed = true;
     w.advance(60 * kMinuteNs);
     g_armed = false;
