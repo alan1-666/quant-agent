@@ -2,13 +2,17 @@
 // 交易所的时间（chain_ms）由测试往前拨，所以不用真的等一分钟。
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -622,14 +626,16 @@ TEST_F(HyperliquidGateway, FillWinsRaceWithCancel) {
 TEST_F(HyperliquidGateway, CancelWaitsForInFlightOrder) {
     start(config());
     ASSERT_TRUE(wait_ok());
-    ex.hook = [&](const json& q) -> std::optional<FakeExchange::Reply> {
-        if (q["type"] == "order")
+    int asked = 0;
+    ex.hold_order = [&] {
+        if (++asked == 1)
             send(Cmd::Cancel, request(7));
-        return {};
+        return asked < 50; // 压得够久：撤单要是抢着发，会先到
     };
     send(Cmd::New, request(7));
     ASSERT_TRUE(wait_status(7, Canceled));
     EXPECT_EQ(statuses(7), (Statuses{New, Canceled}));
+    EXPECT_EQ(ex.count("cancelByCloid"), 1);
 }
 
 // 还在排队（等死人开关设好）的时候就撤了：根本不发出去
@@ -849,6 +855,25 @@ TEST_F(HyperliquidGateway, FillsDuringDisconnectAreRecovered) {
     EXPECT_EQ(statuses(7).size(), 41u);
     ASSERT_TRUE(wait_status(8, Canceled));
     EXPECT_EQ(reports(8).back().reason, RejectReason::InsufficientFunds);
+}
+
+// 没有挂着的单，所以没有别的查询顺带把它们补回来
+TEST_F(HyperliquidGateway, ManualFillsDuringDisconnectAreRecovered) {
+    start(config());
+    ASSERT_TRUE(wait_ok());
+    ex.drop("userFills", user);
+    for (int i = 1; i <= 40; ++i)
+        ex.users[user].fills.push_back({{"coin", "BTC"},
+                                        {"px", "46000.0"},
+                                        {"sz", "0.1"},
+                                        {"side", "A"},
+                                        {"time", now_ms()},
+                                        {"oid", 9},
+                                        {"crossed", true},
+                                        {"fee", "0.01"},
+                                        {"tid", i},
+                                        {"feeToken", "USDC"}});
+    ASSERT_TRUE(wait([&] { return reports(0).size() == 40; }));
 }
 
 TEST_F(HyperliquidGateway, ManualTradeHasNoClId) {

@@ -1,6 +1,7 @@
 #include "sign.hpp"
 
 #include <algorithm>
+#include <cstdint>
 
 #include "quant/evm/eip712.hpp"
 #include "quant/evm/keccak.hpp"

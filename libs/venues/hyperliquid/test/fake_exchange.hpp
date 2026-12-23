@@ -6,6 +6,7 @@
 // 每个交易请求都用官方的规则重算哈希、从签名恢复出 API 钱包的地址，认不出来就和真的一样拒绝。
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <deque>
 #include <functional>
@@ -66,6 +67,8 @@ public:
 
     // 测试可以先看一眼请求，返回非空就用它当回答，不走下面的默认逻辑。
     std::function<std::optional<Reply>(const json& request)> hook;
+    // 返回 true 时先压着这个下单请求不处理，过一会儿再问。
+    std::function<bool()> hold_order;
     std::int64_t chain_ms = now_ms();
     std::map<std::string, User> users;         // 按查询地址
     std::map<std::string, std::string> agents; // API 钱包 → 主账户
@@ -220,7 +223,13 @@ private:
                 co_await serve_ws(std::move(s), std::move(req));
                 co_return;
             }
-            const Reply r = answer(std::string(req.target()), json::parse(req.body()));
+            const json body = json::parse(req.body());
+            while (hold_order && body.contains("action") && body["action"]["type"] == "order" &&
+                   hold_order()) {
+                asio::steady_timer pause(io_, std::chrono::milliseconds(1));
+                co_await pause.async_wait(use_awaitable);
+            }
+            const Reply r = answer(std::string(req.target()), body);
             if (r.drop)
                 co_return;
             beast::http::response<beast::http::string_body> res{

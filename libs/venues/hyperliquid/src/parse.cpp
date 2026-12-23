@@ -1,7 +1,14 @@
 #include "quant/venues/hyperliquid/parse.hpp"
 
 #include <algorithm>
+#include <cstdint>
 #include <cstdio>
+#include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
 
 #include <simdjson.h>
 
