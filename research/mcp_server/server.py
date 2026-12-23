@@ -31,7 +31,8 @@ DAY_NS = 86_400_000_000_000
 PAGE_MAX_LINES = 500
 PAGE_MAX_BYTES = 16 * 1024  # 单次返回控制在 20 KB 以内，留出字段名的余量
 RATIONALE_MAX = 4000
-VISIBLE_STAGES = {"CANDIDATE", "ROBUST"}  # 再往后只显示「评审中」，不透露有没有过锁箱
+# 过了稳健性就只显示「评审中」。没过锁箱的会停在 ROBUST，所以 ROBUST 也不能照实显示，否则等于告诉模型结果。
+VISIBLE_STAGES = {"CANDIDATE"}
 
 
 def run_backtest(cfg: "Config", wasm: Path, params: dict, out: Path) -> tuple[int, str]:

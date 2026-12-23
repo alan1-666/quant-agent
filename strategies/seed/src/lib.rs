@@ -13,7 +13,7 @@ pub type Entry = Momentum;
 
 const BTCUSDT: InstrumentId = 1;
 const LOOKBACK: usize = 168; // 一周的小时线
-const BARS_PER_DAY: f64 = 24.0;
+const BARS_PER_DAY: f64 = 24.0; // 固定：一天 24 根小时线
 const TARGET_DAILY_VOL: f64 = 0.02; // 希望每天的波动在 2% 左右
 
 #[derive(Default)]

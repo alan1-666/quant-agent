@@ -44,3 +44,23 @@ create table if not exists proposal (
     rationale text not null,
     created timestamptz not null default now()
 );
+
+-- 晋级门的结果。gate 1 打分，2 稳健性，3 锁箱，4 去重。env_sha256 是引擎、数据和门的规则的指纹。
+-- 这两张表只给人看：MCP 服务没有读它们的工具，agent 看到锁箱结果就会照着调。
+create table if not exists gate_result (
+    candidate_id bigint not null references candidate,
+    gate smallint not null check (gate between 1 and 4),
+    env_sha256 text not null,
+    passed boolean not null,
+    detail jsonb not null,
+    created timestamptz not null default now(),
+    primary key (candidate_id, gate, env_sha256)
+);
+
+-- 锁箱对每份源码只开一次。引擎或数据变了也不重开，永远用第一次的结果。
+create table if not exists lockbox_opening (
+    source_sha256 text primary key,
+    candidate_id bigint not null references candidate,
+    result jsonb not null,
+    opened timestamptz not null default now()
+);

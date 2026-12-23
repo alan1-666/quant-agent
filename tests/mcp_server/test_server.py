@@ -292,7 +292,7 @@ def test_proposal_needs_a_finished_backtest_and_is_one_per_candidate(s):
 def test_stages_past_gate_two_are_shown_as_in_review(s):
     cid = s.ok("submit_candidate", source="fn a() {}")["id"]
     for stage, shown in [
-        ("ROBUST", "ROBUST"),
+        ("ROBUST", "IN_REVIEW"),
         ("LOCKBOX", "IN_REVIEW"),
         ("PAPER", "IN_REVIEW"),
         ("LIVE", "IN_REVIEW"),

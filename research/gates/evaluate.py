@@ -1,0 +1,183 @@
+"""给一份策略源码打分：检查、编译、在训练段上回测、分段算夏普。
+
+训练段是数据开头到锁箱之前。策略的规则是固定的，没有逐段重新拟合这一步，所以「分段」查的是
+它在每一段行情里是不是都行：整段跑一次，用一个五分之一长的窗口逐日滑过去，各算夏普。
+"""
+
+import json
+import tempfile
+from dataclasses import dataclass, field
+from datetime import date
+from pathlib import Path
+
+import numpy as np
+
+from research.data import colfile
+from research.gates import params
+from research.mcp_server.server import DAY_NS, REPO, Config
+from research.registry import store
+
+YEAR_DAYS = 365
+START = date(2024, 1, 1)
+
+
+class StrategyFailed(Exception):
+    """策略自己的问题（panic、死循环、目标仓位超限）。带着原文。"""
+
+
+@dataclass(frozen=True)
+class Run:
+    result: dict
+    daily: np.ndarray  # 每天的收益率
+    trades: np.ndarray  # 每笔交易的盈亏（美元，含手续费，不含资金费）
+
+    @property
+    def sharpe(self) -> float:
+        return sharpe(self.daily)
+
+    @property
+    def total(self) -> float:
+        return self.result["metrics"]["total_return"]
+
+
+def rules() -> dict:
+    return json.loads((REPO / "config/research.json").read_text())["gates"]
+
+
+def sharpe(daily: np.ndarray) -> float:
+    """年化夏普，和回测程序的算法相同。"""
+    sd = daily.std(ddof=1) if len(daily) > 1 else 0.0
+    return float(daily.mean() / sd * np.sqrt(YEAR_DAYS)) if sd > 0 else 0.0
+
+
+def rolling_sharpe(daily: np.ndarray, window: int) -> np.ndarray:
+    """窗口每次挪一天。直接切成五段的话，起点差几十天分数就能变 1，见 docs/notes/gates.md。"""
+    w = np.lib.stride_tricks.sliding_window_view(daily, window)
+    sd = w.std(axis=1, ddof=1)
+    return np.divide(w.mean(axis=1), sd, out=np.zeros(len(w)), where=sd > 0) * np.sqrt(YEAR_DAYS)
+
+
+def daily_returns(time_ns: np.ndarray, equity: np.ndarray, initial: float) -> np.ndarray:
+    at = time_ns % DAY_NS == 0
+    at[-1] = True
+    e = np.concatenate([[initial], equity[at] / 1e8])
+    return e[1:] / e[:-1] - 1
+
+
+def trade_pnl(side_qty: np.ndarray, price: np.ndarray, fee: np.ndarray, last: float) -> list[float]:
+    """一个品种的成交切成一笔笔交易：从空仓（或反手）开始，到空仓（或反手）结束，中间加减仓算同一笔。
+
+    side_qty 是带正负号的整数数量（买为正），price 是每单位数量的美元价格。最后没平的按 last 计价。
+    """
+    out, position, cash = [], 0, 0.0
+    for q, p, f in zip(side_qty.tolist(), price.tolist(), fee.tolist(), strict=True):
+        if position and (position + q) * position < 0:  # 反手：先平掉旧的，剩下的算新的一笔
+            closing = -position / q
+            out.append(cash + position * p - f * closing)
+            position, cash = position + q, -(position + q) * p - f * (1 - closing)
+            continue
+        position += q
+        cash -= q * p + f
+        if position == 0:
+            out.append(cash)
+            cash = 0.0
+    if position:
+        out.append(cash + position * last)
+    return out
+
+
+def backtest(cfg: Config, wasm: bytes, start: date, end: date, cost_mult: float = 1.0) -> Run:
+    p = {"from": start.isoformat(), "to": end.isoformat(), "fee_mult": cost_mult, "slip_mult": cost_mult, "algo": "passive"}  # fmt: skip
+    with tempfile.TemporaryDirectory() as tmp:
+        out = Path(tmp)
+        (out / "strategy.wasm").write_bytes(wasm)
+        code, stderr = cfg.run_backtest(cfg, out / "strategy.wasm", p, out)
+        if code == 4:
+            raise StrategyFailed(stderr.strip())
+        if code not in (0, 3):
+            raise RuntimeError(f"回测程序退出码 {code}：{stderr.strip()}")
+        result = json.loads((out / "result.json").read_text())
+        equity = colfile.read_dataset(out / "equity")
+        fills = colfile.read_dataset(out / "fills")
+    daily = daily_returns(equity["time_ns"], equity["equity"], float(result["equity"]["initial"]))
+    info = {i["id"]: i for i in json.loads(cfg.refdata.read_text())["instruments"]}
+    trades: list[float] = []
+    for i in np.unique(fills["instrument_id"]).tolist():
+        ref, mine = info[i], fills["instrument_id"] == i
+        unit = 10.0 ** -(ref["price_exp"] + ref["qty_exp"])
+        bars = cfg.data_dir / ref["venue"] / ref["symbol"] / "bars"
+        t = np.fromfile(bars / "open_time_ns.bin", dtype="<i8")
+        at = np.searchsorted(t, equity["time_ns"][-1]) - 1
+        last = np.fromfile(bars / "close.bin", dtype="<i8")[at] * unit
+        trades += trade_pnl(
+            (fills["side"] * fills["qty"])[mine], fills["price"][mine] * unit, fills["fee"][mine] / 1e8, last,
+        )  # fmt: skip
+    return Run(result, daily, np.array(trades))
+
+
+@dataclass
+class Evaluation:
+    """score 给搜索循环用：出错和看不出来的是 0，其余在 0 到 1 之间，0.5 对应 raw 为 0。
+    raw 给人看，单位是夏普，可以是负的。"""
+
+    score: float
+    raw: float | None = None
+    reason: str = ""  # 出错或 0 分的原因；编译和运行的报错是原文
+    detail: dict = field(default_factory=dict)
+
+
+def stuck(result: dict) -> str:
+    """策略有没有一段时间动弹不得，那样的绩效不算数。
+
+    换仓时新单先到、旧仓还没平，会被敞口上限拦几次，之后照常成交，不算。
+    """
+    t = result["trading"]
+    if not t["ended_active"] or t["risk_reject_reasons"].get("reduce_only"):
+        return f"中途被风控停成只许减仓，绩效不可信。总收益 {result['metrics']['total_return']:.1%}，拦单原因 {t['risk_reject_reasons']}"  # fmt: skip
+    if n := result.get("pool", {}).get("impact_rejects"):
+        return f"有 {n} 次单子太大，会把池内价格推过上限，被拒绝了"
+    return ""
+
+
+def grade_run(run: Run, source: str, r: dict) -> Evaluation:
+    fills = run.result["trading"]["maker_fills"] + run.result["trading"]["taker_fills"]
+    if why := stuck(run.result):
+        return Evaluation(0.0, reason=why)
+    if len(run.daily) < r["min_days"]:
+        return Evaluation(0.0, reason=f"只有 {len(run.daily)} 天的数据，至少要 {r['min_days']} 天")
+    if fills < r["min_fills"]:
+        return Evaluation(0.0, reason=f"只成交了 {fills} 笔，至少要 {r['min_fills']} 笔")
+    live = run.daily[np.flatnonzero(run.daily)[0] :]  # 攒 K 线的那段没有仓位，不参加分段
+    base = float(np.quantile(rolling_sharpe(live, len(live) // r["folds"]), 0.25))
+    volatility = float(run.daily.std(ddof=1) * np.sqrt(YEAR_DAYS))
+    # 每笔再多付这么多成本，夏普会少多少。换手越高扣得越多。
+    turnover = run.result["trading"]["turnover_per_year"] * r["extra_cost_bp"] * 1e-4 / volatility
+    knobs = len(params.find(source)) + len(params.loose_numbers(source))
+    raw = base - turnover - knobs * r["param_penalty"]
+    return Evaluation(
+        score=float(1 / (1 + np.exp(-raw))), raw=raw,
+        detail={
+            "lower_quartile": round(base, 3),
+            "folds": [round(sharpe(x), 3) for x in np.array_split(live, r["folds"])], "turnover_penalty": round(turnover, 3), "params": knobs,
+            "sharpe": round(run.sharpe, 3), "total_return": run.total,
+            "max_drawdown": run.result["metrics"]["max_drawdown"], "fills": fills, "days": len(run.daily),
+        },
+    )  # fmt: skip
+
+
+def train_range(cfg: Config) -> tuple[date, date]:
+    return START, cfg.lockbox_start
+
+
+def evaluate(cfg: Config, conn, source: str, origin: dict | None = None) -> Evaluation:
+    """入库、编译、回测、打分。候选自己的任何问题都返回 0 分和报错原文，不抛异常；环境的问题照常抛。"""
+    row = store.submit(conn, source, origin, build=cfg.build)
+    if row["status"] == "rejected":
+        return Evaluation(0.0, reason=f"{row['reject_kind']}：{row['reject_detail']}")
+    try:
+        run = backtest(cfg, store.wasm(conn, row["id"]), *train_range(cfg))
+    except StrategyFailed as e:
+        return Evaluation(0.0, reason=str(e))
+    out = grade_run(run, source, rules())
+    out.detail["candidate_id"] = row["id"]
+    return out

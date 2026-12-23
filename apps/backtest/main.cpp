@@ -11,6 +11,7 @@
 #include <string>
 
 #include "engine.hpp"
+#include "quant/wasm/strategy_module.hpp"
 
 using namespace quant;
 
@@ -116,6 +117,12 @@ int main(int argc, char** argv) {
                          static_cast<unsigned long long>(result.impact_rejects));
             return 3;
         }
+    } catch (const wasm::LoadError& e) {
+        std::fprintf(stderr, "回测失败：%s\n", e.what());
+        return 4; // 策略自己的问题；和环境问题分开，批量打分时前者记 0 分，后者要停下来查
+    } catch (const wasm::StrategyError& e) {
+        std::fprintf(stderr, "回测失败：%s\n", e.what());
+        return 4;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "回测失败：%s\n", e.what());
         return 1;

@@ -72,7 +72,7 @@ Result run(const Params& p) {
         auto it = std::find_if(refdata.begin(), refdata.end(),
                                [&](const Instrument& i) { return i.id == id; });
         if (it == refdata.end())
-            throw std::runtime_error("refdata 里没有策略要的品种 " + std::to_string(id));
+            throw wasm::StrategyError("refdata 里没有策略要的品种 " + std::to_string(id));
         feeds.emplace_back(*it, p.data / it->venue / it->symbol);
         instruments.push_back(*it);
     }
@@ -88,12 +88,12 @@ Result run(const Params& p) {
     for (const auto& f : feeds) {
         std::size_t first = row(f.t, p.from_ns), end = row(f.t, p.to_ns);
         if (first >= end)
-            throw std::runtime_error(f.info.symbol + "：指定的时间范围内没有数据");
+            throw wasm::StrategyError(f.info.symbol + "：指定的时间范围内没有数据");
         start = std::max(start, f.t[first]);
         stop = std::min(stop, f.t[end - 1] + kMinuteNs);
     }
     if (start >= stop)
-        throw std::runtime_error("这几个品种没有共同的时间段");
+        throw wasm::StrategyError("这几个品种没有共同的时间段");
     for (auto& f : feeds) {
         f.next = row(f.t, start);
         f.end = row(f.t, stop);

@@ -1,0 +1,335 @@
+"""打分和四道晋级门。回测用假的：策略源码里的常量直接写明它每天赚多少、哪里有毛病。
+
+最后一段用真的回测程序和行情核账，没有行情时跳过。
+"""
+
+import json
+import os
+import re
+import uuid
+from dataclasses import replace
+from datetime import date
+
+import numpy as np
+import pytest
+
+from research.data import colfile
+from research.gates import evaluate as ev
+from research.gates import gates, params
+from research.gates.__main__ import describe
+from research.mcp_server.server import DAY_NS, REPO, Config
+from research.registry import build, store
+
+LOCKBOX, END = date(2026, 6, 1), date(2026, 12, 1)
+RULES = ev.rules()
+needs_db = pytest.mark.skipif("QUANT_DATABASE_URL" not in os.environ, reason="需要 Postgres")
+
+
+def source(**knobs) -> str:
+    """好策略的默认样子；改一个常量就多一种毛病。"""
+    base = {"EDGE": 0.004, "LOCK_EDGE": 0.004, "LAST_YEAR_EDGE": 0.004, "COST": 0.0002, 
+            "FRAGILE": 0.0, "SEED": 1.0, "STUCK": 0.0, "FILLS": 80.0, "PANIC": 0.0} | knobs  # fmt: skip
+    fixed = "\n".join(f"const {k}: f64 = {v}; // 固定" for k, v in base.items())
+    return f"{fixed}\nconst N: usize = 50;\n"
+
+
+def fake_run(cfg, wasm, p, out):
+    k = {
+        m[1]: float(m[2]) for m in re.finditer(r"const (\w+): \w+ = ([\d.e-]+);", wasm.read_text())
+    }
+    if k["PANIC"]:
+        return 4, "回测失败：策略 panic：index out of bounds"
+    start, end = date.fromisoformat(p["from"]), date.fromisoformat(p["to"])
+    assert start == ev.START, "锁箱也要连着训练段跑，否则热身会吃掉锁箱"
+    days, train = (end - start).days, (LOCKBOX - start).days
+    edge = np.full(days, k["EDGE"])
+    edge[train - 365 : train] = k["LAST_YEAR_EDGE"]
+    edge[train:] = k["LOCK_EDGE"]
+    if k["FRAGILE"] and k["N"] != 50:
+        edge[:] = 0.0
+    edge -= (float(p["fee_mult"]) - 1) * k["COST"]
+    noise = np.random.default_rng(int(k["SEED"])).normal(0, 0.02, 2000)[:days]
+    equity = 10_000 * np.cumprod(1 + edge + noise)
+    t0 = (start - date(1970, 1, 1)).days * DAY_NS
+    n = int(k["FILLS"])
+    # 每两笔是一次「买 1 个、卖 1 个」
+    price = np.where(np.arange(n) % 2 == 0, 100.0, 100.0 + (equity[-1] - 10_000) / (n / 2))
+    colfile.write_dataset(out / "equity", {
+        "time_ns": t0 + np.arange(1, days + 1, dtype="<i8") * DAY_NS, "equity": (equity * 1e8).astype("<i8")})  # fmt: skip
+    colfile.write_dataset(out / "fills", {
+        "ts_ns": t0 + np.arange(n, dtype="<i8"), "instrument_id": np.ones(n, dtype="<i8"),
+        "side": np.where(np.arange(n) % 2 == 0, 1, -1).astype("<i8"), "is_maker": np.ones(n, dtype="<i8"),
+        "price": (price * 100).astype("<i8"), "qty": np.full(n, 1000, dtype="<i8"), "fee": np.zeros(n, dtype="<i8")})  # fmt: skip
+    curve = np.concatenate([[10_000], equity])
+    (out / "result.json").write_text(json.dumps({
+        "equity": {"initial": "10000.0"},
+        "metrics": {"total_return": equity[-1] / 10_000 - 1, "max_drawdown": float((curve / np.maximum.accumulate(curve) - 1).min())},
+        "trading": {"maker_fills": n, "taker_fills": 0, "turnover_per_year": 50.0, "ended_active": not k["STUCK"],
+                    "risk_reject_reasons": {"strategy_limit": 13}}}))  # fmt: skip
+    return 3, ""
+
+
+def fake_build(src):
+    if "语法错" in src:
+        return build.Result(reject_kind="compile", detail="error[E0425]: cannot find value `x`")
+    return build.Result(wasm=src.encode())
+
+
+@pytest.fixture
+def world(tmp_path):
+    schema, base = f"test_{uuid.uuid4().hex[:12]}", os.environ["QUANT_DATABASE_URL"]
+    with store.connect(base) as c:
+        c.execute(f"create schema {schema}")
+    refdata = tmp_path / "refdata.json"
+    refdata.write_text(json.dumps({"instruments": [
+        {"id": 1, "venue": "binance_um", "symbol": "BTCUSDT", "price_exp": 2, "qty_exp": 3}]}))  # fmt: skip
+    n = (END - ev.START).days
+    t0 = (ev.START - date(1970, 1, 1)).days * DAY_NS
+    colfile.write_dataset(tmp_path / "data/binance_um/BTCUSDT/bars", {
+        "open_time_ns": t0 + np.arange(n, dtype="<i8") * DAY_NS, "close": np.full(n, 10_000, dtype="<i8")})  # fmt: skip
+    cfg = Config(
+        database_url=base, lockbox_start=LOCKBOX, data_dir=tmp_path / "data", refdata=refdata,
+        runs_dir=tmp_path / "runs", build=fake_build, run_backtest=fake_run,
+    )  # fmt: skip
+    with store.connect(
+        f"{base}{'&' if '?' in base else '?'}options=-csearch_path%3D{schema}"
+    ) as conn:
+        store.init_schema(conn)
+        yield cfg, conn
+    with store.connect(base) as c:
+        c.execute(f"drop schema {schema} cascade")
+
+
+def submit(world, **knobs) -> int:
+    cfg, conn = world
+    return store.submit(conn, source(**knobs), build=cfg.build)["id"]
+
+
+def stopped_at(world, **knobs) -> tuple[int, str, str]:
+    cfg, conn = world
+    i = submit(world, **knobs)
+    out = gates.run_gates(cfg, conn, i)
+    last = out[-1]
+    return last["gate"], "；".join(last["detail"]["failures"]), store.get(conn, i)["stage"]
+
+
+# ---- 四道门
+
+
+@needs_db
+def test_a_good_strategy_passes_all_four(world):
+    assert stopped_at(world) == (4, "", "DEDUP")
+
+
+@needs_db
+@pytest.mark.parametrize(
+    "knobs, gate, why, stage",
+    [
+        ({"EDGE": -0.001, "LAST_YEAR_EDGE": -0.001}, 1, "分数", "CANDIDATE"),
+        ({"STUCK": 1.0}, 1, "只许减仓", "CANDIDATE"),
+        ({"FILLS": 20.0}, 1, "只成交了 20 笔", "CANDIDATE"),
+        ({"PANIC": 1.0}, 1, "index out of bounds", "CANDIDATE"),
+        ({"COST": 0.006}, 2, "成本乘 2", "CANDIDATE"),
+        ({"EDGE": 0.008, "LAST_YEAR_EDGE": 0.002}, 2, "最近一年夏普", "CANDIDATE"),
+        ({"FRAGILE": 1.0}, 2, "N 50 → 40", "CANDIDATE"),
+        ({"LOCK_EDGE": -0.003}, 3, "锁箱段夏普", "ROBUST"),
+    ],
+)
+def test_each_flaw_is_caught_by_its_gate(world, knobs, gate, why, stage):
+    got = stopped_at(world, **knobs)
+    assert (got[0], got[2]) == (gate, stage) and why in got[1], got
+
+
+@needs_db
+def test_profit_from_a_few_trades_is_caught(world):
+    cfg, conn = world
+
+    # 训练段总收益全来自第一笔：其余每笔都亏
+    def lucky(cfg_, wasm, p, out):  # fmt: skip
+        code = fake_run(cfg_, wasm, p, out)
+        fills = colfile.read_dataset(out / "fills")
+        profit = json.loads((out / "result.json").read_text())["metrics"]["total_return"] * 10_000
+        price = np.where(fills["side"] > 0, 10_000, 9_900).astype("<i8")
+        price[1] = int((100 + profit + 39) * 100)
+        colfile.write_dataset(
+            out / "fills", {**{k: np.array(v) for k, v in fills.items()}, "price": price}
+        )
+        return code
+
+    out = gates.run_gates(replace(cfg, run_backtest=lucky), conn, submit(world))
+    assert (
+        out[-1]["gate"] == 2 and "去掉最赚的 2 笔（共 40 笔）" in out[-1]["detail"]["failures"][0]
+    )
+
+
+@needs_db
+def test_loose_numbers_cannot_be_perturbed_so_they_fail(world):
+    cfg, conn = world
+    i = store.submit(conn, source() + "fn f() -> usize { 37 }\n", build=cfg.build)["id"]
+    last = gates.run_gates(cfg, conn, i)[-1]
+    assert last["gate"] == 2 and "的 37" in last["detail"]["failures"][0]
+
+
+@needs_db
+def test_the_lockbox_opens_once_per_source(world):
+    cfg, conn = world
+    opened = []
+
+    def spy(cfg_, wasm, p, out):
+        opened.append(p["to"])
+        return fake_run(cfg_, wasm, p, out)
+
+    cfg = replace(cfg, run_backtest=spy)
+    i = submit(world, LOCK_EDGE=-0.003)
+    first = gates.run_gates(cfg, conn, i)
+    # 换了规则（锁箱起点不变，指纹变了）也不重开
+    (cfg.data_dir / "binance_um/BTCUSDT/bars/extra.bin").write_bytes(b"x" * 8)
+    again = gates.run_gates(cfg, conn, i)
+    assert opened.count(END.isoformat()) == 1
+    assert first[-1]["detail"]["lockbox"] == again[-1]["detail"]["lockbox"]
+
+
+@needs_db
+def test_many_tries_raise_the_bar_and_keep_the_lockbox_shut(world):
+    cfg, conn = world
+    # 夏普两点几，不算突出；种子挑的是能过前两道门的
+    i = submit(world, EDGE=0.0025, LAST_YEAR_EDGE=0.0025, SEED=2.0)
+    few = gates.run_gates(cfg, conn, i)
+    assert few[2]["detail"]["opened"]
+    for n in range(300):
+        submit(world, SEED=float(n + 100))
+    # 另一份一样好的策略，在试过三百个版本以后才来
+    late = gates.run_gates(
+        cfg, conn, submit(world, EDGE=0.0025001, LAST_YEAR_EDGE=0.0025, SEED=2.0)
+    )
+    assert late[-1]["gate"] == 3 and not late[-1]["detail"]["opened"]
+    assert conn.execute("select count(*) as n from lockbox_opening").fetchone()["n"] == 1
+
+
+@needs_db
+def test_the_better_of_two_twins_is_kept(world):
+    cfg, conn = world
+    worse, better = submit(world), submit(world, EDGE=0.0045)
+    out = gates.run_all(cfg, conn)
+    assert out[better][-1]["passed"] and len(out[better]) == 4
+    assert (
+        out[worse][-1]["gate"] == 4 and f"候选 {better}" in out[worse][-1]["detail"]["failures"][0]
+    )
+    assert "停在门 4（去重）" in describe(worse, out[worse])
+
+
+@needs_db
+def test_broken_candidates_score_zero_with_the_original_message(world):
+    cfg, conn = world
+    bad = [
+        ("语法错", "cannot find value `x`"),
+        ('const K: &str = include_str!("/etc/passwd");', "include_str"),
+        (source(PANIC=1.0), "index out of bounds"),
+    ]
+    for src, message in bad:
+        got = ev.evaluate(cfg, conn, src)
+        assert got.score == 0 and message in got.reason
+    assert ev.evaluate(cfg, conn, source()).score > 0.5
+
+
+@needs_db
+def test_a_broken_machine_is_not_blamed_on_the_strategy(world):
+    cfg, conn = world
+    broken = replace(cfg, run_backtest=lambda *a: (1, "打不开 bars/close.bin"))
+    with pytest.raises(RuntimeError, match="打不开"):
+        ev.evaluate(broken, conn, source())
+
+
+# ---- 算法
+
+
+def test_luck_matches_a_simulation():
+    """试 200 个毫无本事的策略，最好的夏普平均有多高：公式和直接模拟差不到 3%。"""
+    rng, years = np.random.default_rng(3), 2.0
+    best = [
+        max(ev.sharpe(d) for d in rng.normal(0, 0.01, (200, int(365 * years)))) for _ in range(150)
+    ]
+    assert gates.luck_sharpe(200, years) == pytest.approx(np.mean(best), rel=0.03)
+
+
+def test_deflated_sharpe_is_a_probability_that_means_what_it_says():
+    """只试一次时：毫无本事的策略，这个概率高过 0.9 的应该正好占一成。"""
+    rng = np.random.default_rng(5)
+    odds = [gates.deflated_sharpe(d, 1) for d in rng.normal(0, 0.01, (4000, 500))]
+    assert np.mean(np.array(odds) > 0.9) == pytest.approx(0.1, abs=0.015)
+
+
+def test_rolling_sharpe_is_the_plain_sharpe_of_each_window():
+    d = np.random.default_rng(1).normal(0.001, 0.01, 60)
+    d[10:35] = 0  # 空仓那段，夏普按 0 算
+    got = ev.rolling_sharpe(d, 20)
+    assert len(got) == 41
+    assert got == pytest.approx([ev.sharpe(d[i : i + 20]) for i in range(41)])
+
+
+def test_trades_are_cut_at_flat_and_at_reversal():
+    # 买 2 个 @10，卖 3 个 @12（平 2 开空 1），买 1 个 @11；每笔手续费 3
+    got = ev.trade_pnl(np.array([2, -3, 1]), np.array([10.0, 12, 11]), np.array([3.0, 3, 3]), 99.0)
+    assert got == pytest.approx([2 * 2 - 3 - 2, 1 - 1 - 3])
+    # 没平掉的按最后价格算
+    assert ev.trade_pnl(np.array([1]), np.array([10.0]), np.array([1.0]), 15.0) == pytest.approx(
+        [4]
+    )
+
+
+def test_params_are_found_and_shifted():
+    src = """const BTC: InstrumentId = 1;
+const N: usize = 50;
+const TINY: usize = 2;
+const K: f64 = -1.5; // 倍数
+const DAY: f64 = 24.0; // 固定
+// const OLD: usize = 9;
+fn f() { let w = [0.5, 1.0]; let bar_minutes: 60; g(N, 33, "77", x1); }
+#[cfg(test)]
+mod tests { const T: usize = 5; fn t() { h(88) } }
+"""
+    assert [(p.name, p.text) for p in params.find(src)] == [
+        ("N", "50"),
+        ("TINY", "2"),
+        ("K", "-1.5"),
+    ]
+    assert params.loose_numbers(src) == ["第 7 行的 33"]
+    assert params.fixed(src) == ["const DAY: f64 = 24.0"]
+    assert params.loose_numbers("fn f() { ma(24, 100) }") == ["第 1 行的 24", "第 1 行的 100"]
+    # 切片里的要算，元组下标不算；写成算式的常量要么拆开，要么标固定
+    assert params.loose_numbers("fn f() { m(&c[..20]) + m(&c[30..]) + pair.3 }") == [
+        "第 1 行的 20",
+        "第 1 行的 30",
+    ]
+    assert params.loose_numbers("const W: usize = 10 * 5;") == ["第 1 行的 10", "第 1 行的 5"]
+    assert params.loose_numbers("const W: usize = 24 * 7; // 固定：一周") == []
+    assert params.loose_numbers("const W: u32 = N as u32 + 1;") == []
+    names = [n for n, _ in params.variants(src, 0.2)]
+    assert names == ["N 50 → 40", "N 50 → 60", "TINY 2 → 1", "TINY 2 → 3", "K -1.5 → -1.2000000000000002", "K -1.5 → -1.7999999999999998"]  # fmt: skip
+    assert "const N: usize = 40;" in params.variants(src, 0.2)[0][1]
+
+
+# ---- 真的回测程序和行情
+
+real = pytest.mark.skipif(
+    not (REPO / "build/release/apps/backtest/backtest").exists()
+    or not (REPO / "data/col/binance_um/BTCUSDT").exists()
+    or not (REPO / "target/wasm32-unknown-unknown/release").exists(),
+    reason="需要编好的回测程序、行情和 wasm 工具链",
+)
+
+
+@needs_db
+@real
+def test_real_run_adds_up():
+    cfg = replace(Config.from_env(), database_url="")
+    wasm = build.build((REPO / "strategies/seed/src/lib.rs").read_text()).wasm
+    run = ev.backtest(cfg, wasm, ev.START, date(2025, 1, 1))
+    assert run.sharpe == pytest.approx(run.result["metrics"]["sharpe"], rel=1e-9)
+    e = {k: float(v) for k, v in run.result["equity"].items()}
+    assert len(run.trades) > 10
+    # funding 是付出去的资金费，正数是成本
+    assert run.trades.sum() - e["funding"] == pytest.approx(e["final"] - e["initial"], abs=0.01)
+    # 接着往后跑，前面那段一天都不会变：锁箱可以连着训练段跑再切出来
+    longer = ev.backtest(cfg, wasm, ev.START, date(2025, 3, 1))
+    assert np.array_equal(longer.daily[: len(run.daily)], run.daily)

@@ -1,4 +1,21 @@
 {
   "comment": "锁箱：从这一天（UTC，含）起的行情，agent 和研究循环都看不到，只在晋级门 3 用一次。换模型时要核对它仍在模型训练截止日之后。",
-  "lockbox_start": "2026-06-01"
+  "lockbox_start": "2026-06-01",
+  "gates": {
+    "comment": "晋级门的阈值，改动要人定。含义见 docs/notes/gates.md。",
+    "folds": 5,
+    "min_days": 365,
+    "min_fills": 30,
+    "extra_cost_bp": 1.0,
+    "param_penalty": 0.02,
+    "min_score": 0.0,
+    "cost_mult": 2,
+    "param_shift": 0.2,
+    "param_keep": 0.5,
+    "top_trades": 0.05,
+    "last_year_keep": 0.5,
+    "deflated_sharpe": 0.9,
+    "lockbox_sharpe": 0.5,
+    "max_correlation": 0.7
+  }
 }
