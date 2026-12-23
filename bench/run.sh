@@ -1,7 +1,7 @@
 #!/bin/bash
 # 把 docs/perf 里 X1–X4 的基准全跑一遍，出一份 Markdown 表格。在 Linux 上跑出来的才作数。
 #
-#   bench/run.sh [输出目录]          默认 build/bench-results，约 6 分钟
+#   bench/run.sh [输出目录]          默认 build/bench-results，约 5 分钟
 #
 # 可以设：
 #   QUANT_BENCH_CPUS=2,3   两个线程各绑在哪个核（只有 Linux 有）。选两个不同的物理核
