@@ -6,6 +6,7 @@
 import hashlib
 import json
 import os
+import re
 import struct
 import subprocess
 import sys
@@ -24,6 +25,7 @@ from pydantic import BaseModel
 
 from research.data import colfile
 from research.data.binance import COMPLETE
+from research.gates import params as source_params
 from research.registry import build as builder
 from research.registry import store
 
@@ -132,6 +134,12 @@ POOL_NOTE = (
 )
 
 
+POOL_REFUSED = (
+    "「多币种名单」里的币（BTC、ETH 除外）只能给声明了 rolling_members 的策略用，"
+    "函数体要直接写 true：fn rolling_members(&self) -> bool { true }"
+)
+
+
 class Candidate(BaseModel):
     id: int
     status: Literal["built", "rejected"]
@@ -203,15 +211,25 @@ def _edges_if_visible(cfg: Config, venue: str, symbol: str) -> tuple[int, int] |
     return (first, last) if _ns_date(first) < cfg.lockbox_start else None
 
 
-def _visible(cfg: Config, out: Path) -> Config:
-    """给 agent 跑回测用的品种信息：去掉锁箱期才有行情的。
+def _declares_rolling(source: str) -> bool:
+    """源码声明了 rolling_members。只认函数体直接写 true 的，别的写法当没声明：宁可误拒。"""
+    body = r"\bfn\s+rolling_members\s*\(\s*&\s*self\s*\)\s*->\s*bool\s*\{\s*true\s*\}"
+    return re.search(body, source_params.code_only(source)) is not None
 
-    留着的话，拿一个没列出来的编号去试，报错不一样，就能数出锁箱期里新进了几个币。
+
+def _visible(cfg: Config, out: Path, rolling: bool) -> Config:
+    """给 agent 跑回测用的品种信息，去掉两种，用了就和用一个不存在的编号一样报错：
+
+    - 锁箱期才有行情的。留着的话，报错不一样，就能数出锁箱期里新进了几个币。
+    - 策略没声明 rolling_members 时，名单里的币（BTC、ETH 除外）。它中途离开名单会被当成停牌，
+      仓位一直拿着，绩效不可信；报错和警告还会写出它哪天到哪天有行情。
     """
+    hidden = frozenset() if rolling else cfg.pool - set(COMPLETE)
     doc = json.loads(cfg.refdata.read_text())
     doc["instruments"] = [
         i for i in doc["instruments"]
         if _edges_if_visible(cfg, i["venue"], i["symbol"])
+        and not (i["venue"] == "binance_um" and i["symbol"] in hidden)
     ]  # fmt: skip
     (out / "refdata.json").write_text(json.dumps(doc))
     return replace(cfg, refdata=out / "refdata.json")
@@ -243,11 +261,6 @@ def _warnings(params: dict, result: dict) -> list[str]:
         out.append(
             f"这段时间里数据有缺：{worst}{more}。缺的时候它不成交、按最近的收盘价计价，策略也可能少被调用几次"
         )
-        if "rolling" not in result and missing[0][1] > 1440:
-            out.append(
-                f"{missing[0][0]} 一缺就是一天以上，多半是这个币中途离开过名单，而策略拿着它的仓位没动。绩效不可信："
-                "名单里的币要用在声明了 rolling_members 的策略里"
-            )
     if result["risk_blocked"]:
         pool = result.get("pool", {})
         out.append(
@@ -312,7 +325,10 @@ def create_server(cfg: Config) -> MCPServer:
             out.mkdir(parents=True, exist_ok=True)
             wasm = out / "strategy.wasm"
             wasm.write_bytes(store.wasm(conn, row["candidate_id"]))
-            code, stderr = cfg.run_backtest(_visible(cfg, out), wasm, row["params"], out)
+            rolling = _declares_rolling(store.get(conn, row["candidate_id"])["source"])
+            code, stderr = cfg.run_backtest(_visible(cfg, out, rolling), wasm, row["params"], out)
+            if not rolling and "refdata 里没有策略要的品种" in stderr:
+                stderr += "\n" + POOL_REFUSED
             if code in (0, 3):  # 3：跑完了，但有订单被风控拦下，或者冲击太大被拒，结果要打折看
                 result = json.loads((out / "result.json").read_text())
                 store.finish_backtest(conn, job_id, result={**result, "risk_blocked": code == 3})

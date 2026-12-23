@@ -401,6 +401,36 @@ def test_a_coin_that_only_joins_in_the_lockbox_looks_like_it_does_not_exist(cfg)
     assert [i["id"] for i in seen[0]] == [1]  # 拿 9 去试，报错和拿 999 去试一样
 
 
+ROLLING = "fn rolling_members(&self) -> bool {\n    true\n}"
+
+
+@pytest.mark.parametrize(
+    ("source", "sees"),
+    [
+        (ROLLING, [1, 17]),
+        ("fn a() {}", [1]),
+        (ROLLING.replace("true", "false"), [1]),
+        ("// " + ROLLING.replace("\n", " "), [1]),  # 写在注释里的不算
+    ],
+)
+def test_pool_coins_only_exist_for_rolling_strategies(cfg, source, sees):
+    """不然拿一个名单币写一份普通策略，警告和报错会写出它哪天到哪天有行情。"""
+    coins(
+        cfg, {"BTCUSDT": (1, T0, LOCKBOX_NS), "OLDUSDT": (17, T0 + 30 * DAY_NS, T0 + 90 * DAY_NS)}
+    )
+    seen = []
+
+    def engine(cfg, wasm, params, out):  # 真程序遇到没有的编号就是这么报的
+        seen.extend(i["id"] for i in json.loads(cfg.refdata.read_text())["instruments"])
+        return 4, "回测失败：refdata 里没有策略要的品种 17"
+
+    cfg.run_backtest = engine
+    s = Session(cfg)
+    job = s.ok("start_backtest", candidate_id=s.ok("submit_candidate", source=source)["id"], **RANGE)  # fmt: skip
+    assert seen == sees and job["status"] == "failed"
+    assert ("rolling_members" in job["error"]) == (17 not in sees)
+
+
 def test_sixty_coins_fit_in_one_answer(cfg):
     names = json.loads((REPO / "config/instruments.json").read_text())["binance_um"]
     coins(cfg, {s: (i, T0, LOCKBOX_NS) for s, i in names.items()})
@@ -414,13 +444,6 @@ def test_sixty_coins_fit_in_one_answer(cfg):
     assert len(json.dumps(job).encode()) < 20_000
     (warning,) = job["warnings"]
     assert "还有 58 个品种也缺" in warning
-
-
-def test_a_pool_coin_in_a_fixed_strategy_is_flagged(cfg):
-    cfg.run_backtest = FakeRunner(result={**RESULT, "missing_minutes": {"AVAXUSDT": 260_000}})
-    s = Session(cfg)
-    job = s.ok("start_backtest", candidate_id=s.ok("submit_candidate", source="fn a() {}")["id"], **RANGE)  # fmt: skip
-    assert "rolling_members" in job["warnings"][1]
 
 
 def test_results_are_not_reused_after_the_data_changes(cfg):

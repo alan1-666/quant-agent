@@ -3,8 +3,10 @@
 写法故意和 Rust 不同：整段历史排成「币 × 天」的表一次算完，某天某币没攒够就是 nan。
 """
 
+import asyncio
 import json
 import os
+import re
 import shutil
 import subprocess
 import uuid
@@ -14,13 +16,14 @@ from datetime import date
 import numpy as np
 import pytest
 import synth
+from mcp import Client
 
 from agent.evals import grade
 from research.batch02 import run as batch
 from research.data import colfile
 from research.gates import evaluate as ev
 from research.gates import gates, params
-from research.mcp_server.server import Config
+from research.mcp_server.server import Config, create_server
 from research.registry import store
 
 SOURCES = {p.stem: p.read_text() for p in sorted((grade.REPO / "research/batch02").glob("*.rs"))}
@@ -317,6 +320,29 @@ def test_removing_the_market_leaves_the_rest():
     market, own = rng.normal(0.001, 0.03, 4000), rng.normal(0.001, 0.01, 4000)
     beta, rest = batch.without_market(0.4 * market + own, market)
     assert beta == pytest.approx(0.4, abs=0.02) and rest == pytest.approx(ev.sharpe(own), abs=0.05)
+
+
+@needs_engine
+@needs_db
+def test_a_fixed_strategy_cannot_probe_when_a_coin_was_listed(world, tmp_path):
+    """真的回测程序加 MCP 服务：名单里的币用在普通策略里，报错里没有任何日期，也没有币名。"""
+    ids = {i["symbol"]: i["id"] for i in json.loads(world.refdata.read_text())["instruments"]}
+    cfg = replace(world, pool=frozenset(ids), instruments={"binance_um": ids}, runs_dir=tmp_path,
+                  build=lambda s: grade.compiled(s), wait_s=60)  # fmt: skip
+    server = create_server(cfg)
+
+    async def ask(source):
+        async with Client(server) as c:
+            row = (await c.call_tool("submit_candidate", {"source": source})).structured_content
+            args = {"candidate_id": row["id"], "date_from": "2024-01-01", "date_to": "2025-03-01"}
+            return (await c.call_tool("start_backtest", args)).structured_content
+
+    fixed = re.sub(r"(rolling_members\(&self\) -> bool \{\s*)true", r"\1false", SOURCES["mom-7"])
+    job = asyncio.run(ask(fixed))
+    assert job["status"] == "failed" and "rolling_members" in job["error"]
+    assert not re.search(r"20\d\d|C\d\dUSDT", job["error"])
+    job = asyncio.run(ask(SOURCES["mom-7"]))
+    assert job["status"] == "done" and "rolling" in job["result"]
 
 
 @needs_engine
