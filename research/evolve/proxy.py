@@ -78,6 +78,13 @@ def tokens_used(body: bytes) -> tuple[int, int] | None:
     return (prompt, output) if ok else None
 
 
+def has_answer(body: bytes) -> bool:
+    try:
+        return isinstance(json.loads(body)["choices"][0]["message"], dict)
+    except (ValueError, LookupError, TypeError):
+        return False
+
+
 class Meter:
     def __init__(
         self, database_url: str, base_url: str, key: str, prices: dict[str, Price], source: str
@@ -220,11 +227,12 @@ class Meter:
                     with self._cond:
                         self._sending -= 1
                         self._cond.notify_all()
-                if ok and used:
+                if ok and used and has_answer(r.content):
                     self._refusals = 0
                     return Reply(200, r.content)
                 if ok:
-                    return self._refused(502, f"接口的回复里没有用量，没法记账：{why}")
+                    lack = "回答（choices 是空的或者不对）" if used else "用量，没法记账"
+                    return self._refused(502, f"接口的回复里没有{lack}：{why}")
                 if unknown:
                     timeouts += 1
                     if timeouts >= MAX_TIMEOUTS:
@@ -253,8 +261,8 @@ class Meter:
             return None, f"连不上：{e!r}", False
         except httpx.HTTPError as e:
             return None, f"等回复时断了：{e!r}", True
-        # 接口的报错里可能带着 Key，不能进日志
-        why = f"HTTP {r.status_code} {r.text[:300].replace(self._key, '***')}"
+        # 接口的报错里可能带着 Key，不能进日志。先替换再截断，否则 Key 正好被截断时认不出来
+        why = f"HTTP {r.status_code} {r.text.replace(self._key, '***')[:300]}"
         return r, why, r.status_code in UNKNOWN_BILL
 
     def _refused(self, status: int, why: str) -> Reply:

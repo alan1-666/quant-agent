@@ -22,7 +22,7 @@ from research.evolve.settings import system_prompt
 from research.gates import evaluate as grading
 from research.mcp_server.server import REPO, Config
 from research.registry import build, store
-from tests.evolve.conftest import KEY, PYTHON, edit, ok
+from tests.evolve.conftest import KEY, PYTHON, alive, edit, ok, until
 
 pytestmark = [
     pytest.mark.skipif(importlib.util.find_spec("openevolve") is None, reason="需要 uv sync --group evolve"),
@@ -41,7 +41,7 @@ class Loop:
         self.tmp, self.model, self.db, self.dir = tmp, model, db, tmp / "evolve/t"
         self.proc = None
 
-    def start(self, iterations: int, workers: int = 2) -> subprocess.Popen:
+    def start(self, iterations: int, workers: int = 2, python=PYTHON) -> subprocess.Popen:
         config = self.tmp / "config.toml"
         config.write_text(
             f'run = "t"\nseed = "strategies/seed/src/lib.rs"\niterations = {iterations}\nworkers = {workers}\n'
@@ -50,7 +50,7 @@ class Loop:
         )
         env = os.environ | {"QUANT_LLM_BASE_URL": self.model.url, "QUANT_LLM_API_KEY": KEY}
         self.log = open(self.tmp / "log.txt", "a")
-        self.proc = subprocess.Popen([*PYTHON, "run", "--config", config], cwd=REPO, env=env,
+        self.proc = subprocess.Popen([*python, "run", "--config", config], cwd=REPO, env=env,
                                      stdout=self.log, stderr=self.log, start_new_session=True)  # fmt: skip
         return self.proc
 
@@ -188,14 +188,6 @@ def descendants(pid: int) -> set[int]:
     return found - {pid}
 
 
-def alive(pid: int) -> bool:
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    return True
-
-
 def test_killed_or_stopped_it_picks_up_where_it_was(loop, model):
     stuck, release = threading.Event(), threading.Event()
 
@@ -213,10 +205,7 @@ def test_killed_or_stopped_it_picks_up_where_it_was(loop, model):
     loop.proc.kill()
     loop.proc.wait()
     release.set()
-    end = time.monotonic() + 10
-    while any(alive(p) for p in children):
-        assert time.monotonic() < end, "主进程没了，工作进程还在"
-        time.sleep(0.2)
+    until(lambda: not any(alive(p) for p in children), "主进程没了，工作进程还在")
     assert loop.rows("select count(*) as n from llm_usage")[0]["n"] == 3
     assert loop.rows("select count(*) as n from evolve_llm_call")[0]["n"] == 1
 
@@ -243,8 +232,111 @@ def test_killed_or_stopped_it_picks_up_where_it_was(loop, model):
     assert loop.start(9).wait(60) == 0 and len(model.requests) == sent
     # 打分环境变了，旧种群的分数不能再用
     refdata = loop.tmp / "refdata.json"
-    refdata.write_text(refdata.read_text() + "\n")
+    refdata.write_text(refdata.read_text().replace('"taker_fee": "0.0005"', '"taker_fee": "0.0006"'))  # fmt: skip
     assert loop.start(12).wait(60) == 1 and "不能比" in loop.text() and len(model.requests) == sent
+
+
+def all_done(loop, n: int) -> None:
+    """n 次都真的做完了：种群收下 n 个不同的候选，都在库里；发出去的每个请求一条费用。
+
+    库里可能多出一两个：停下的那一刻刚算完、种群还没收下的，那一次会重做。
+    """
+    s = loop.state()
+    assert (s["state"], s["iteration"]) == ("finished", n), s["reason"]
+    trace = [json.loads(x) for x in (loop.dir / "trace.jsonl").read_text().splitlines()]
+    taken = {int(t["child_metrics"]["candidate"]) for t in trace}
+    assert len(trace) == len(taken) == n
+    assert taken < {r["id"] for r in loop.rows("select id from candidate")}
+    assert loop.rows("select count(*) as n from llm_usage")[0]["n"] == len(loop.model.requests)
+
+
+@pytest.mark.parametrize("how", ["内存不够，杀掉一个工作进程", "停止信号发给整个进程组"])
+def test_losing_a_worker_does_not_end_the_search(loop, model, how):
+    """进程池坏了以后 OpenEvolve 会存一份编号等于总次数的档，不能当成全做完了。"""
+    gate = threading.Event()
+
+    def answer(n, req):
+        if n >= 5:
+            gate.wait(60)
+        return ok(edit(req, "good", 100 + n))
+
+    model.answer = answer
+    loop.start(10, workers=2)
+    loop.until(lambda: len(model.requests) >= 5)
+    if "内存" in how:
+        table = subprocess.check_output(["ps", "-axo", "pid=,ppid=,command="], text=True)
+        ours = [x.split() for x in table.splitlines() if "spawn_main" in x]
+        os.kill(next(int(x[0]) for x in ours if x[1] == str(loop.proc.pid)), signal.SIGKILL)
+        code, state = 1, "failed"
+    else:
+        os.killpg(loop.proc.pid, signal.SIGTERM)  # systemctl stop 默认就是这样发的
+        code, state = 0, "stopped"
+    gate.set()
+    assert loop.proc.wait(90) == code, loop.text()[-3000:]
+    s = loop.state()
+    assert s["state"] == state and s["iteration"] < 10 and ("工作进程" in s["reason"]) == bool(code)
+
+    assert loop.start(10, workers=2).wait(200) == 0, loop.text()[-3000:]
+    all_done(loop, 10)
+
+
+def test_an_unfinished_early_one_is_not_skipped(loop, model, monkeypatch):
+    """第 1 次还在等模型时别的都做完并存了档。停下再启动，少的那次要补上。
+
+    同时模仿研究机上的定时任务：把用不到的那个场所的数据重写一遍，搜索不该受影响。
+    """
+    col = loop.tmp / "col"
+    shutil.copytree(os.environ["QUANT_DATA_DIR"], col)
+    monkeypatch.setenv("QUANT_DATA_DIR", str(col))
+    go = threading.Event()
+
+    def answer(n, req):
+        if n == 1:
+            go.wait(60)
+        if n == 3:
+            colfile.write_dataset(col / "uniswap_v3_arb/WETHUSDC_500/bars", {"open_time_ns": np.zeros(1, "<i8")})  # fmt: skip
+        return ok(edit(req, "good", 100 + n))
+
+    model.answer = answer
+    loop.start(8, workers=2)
+    loop.until(lambda: len(model.requests) >= 6)
+    loop.proc.send_signal(signal.SIGTERM)
+    threading.Timer(1, go.set).start()
+    assert loop.proc.wait(90) == 0 and loop.state()["state"] == "stopped"
+    assert loop.start(8, workers=2).wait(200) == 0, loop.text()[-3000:]
+    all_done(loop, 8)
+
+
+def test_a_broken_evaluation_is_done_again(loop, model):
+    """第 3 次评估时品种信息读不出来。这不是策略的 0 分：不进种群，重新启动时补做。"""
+    refdata = loop.tmp / "refdata.json"
+    good = refdata.read_text()
+
+    def answer(n, req):
+        refdata.write_text("{" if n == 3 else good)
+        return ok(edit(req, "good", 100 + n))
+
+    model.answer = answer
+    assert loop.start(5, workers=1).wait(200) == 1
+    s = loop.state()
+    assert (s["state"], s["iteration"]) == ("failed", 4) and "评估环境出错" in s["reason"]
+    assert loop.start(5, workers=1).wait(200) == 0, loop.text()[-3000:]
+    all_done(loop, 5)
+
+
+def test_a_stop_while_the_workers_start_is_still_a_stop(loop, model):
+    """OpenEvolve 起工作进程之前会装上自己的信号处理。正好那一刻来的信号，也要认得是被叫停。"""
+    code = (
+        "import os, signal, sys\n"
+        "from openevolve.process_parallel import ProcessParallelController as P\n"
+        "from research.evolve.__main__ import main\n"
+        "start = P.start\n"
+        "P.start = lambda self: (os.kill(os.getpid(), signal.SIGTERM), start(self))\n"
+        "sys.exit(main())\n"
+    )
+    assert loop.start(9, python=[PYTHON[0], "-c", code]).wait(90) == 0, loop.text()[-3000:]
+    assert "Received signal" in loop.text()  # 真的是 OpenEvolve 的处理函数接到的
+    assert (loop.state()["state"], loop.state()["reason"]) == ("stopped", "")
 
 
 def test_a_wrong_key_stops_the_run(loop, model):
@@ -253,6 +345,7 @@ def test_a_wrong_key_stops_the_run(loop, model):
     assert loop.state()["state"] == "failed" and "连续拒绝" in loop.state()["reason"]
     assert len(model.requests) < 10 and KEY not in loop.text() + loop.state()["reason"]
     assert loop.rows("select * from llm_usage") == []
+    assert loop.state()["iteration"] == 0  # 被拒绝的不算做完，换对 Key 以后一次不少
 
 
 def test_a_score_does_not_depend_on_the_lockbox(world, db, market, tmp_path, monkeypatch):
@@ -266,8 +359,8 @@ def test_a_score_does_not_depend_on_the_lockbox(world, db, market, tmp_path, mon
     assert 0 < before.sum() < len(before)
     colfile.write_dataset(bars, {k: v[before] for k, v in cols.items()})
     with store.connect(db) as c:
-        whole = evaluator.grade(cfg, c, source, {})
-        cut = evaluator.grade(replace(cfg, data_dir=tmp_path / "col"), c, source, {})
+        whole = evaluator.grade(cfg, c, source, {}, "整份")
+        cut = evaluator.grade(replace(cfg, data_dir=tmp_path / "col"), c, source, {}, "切掉")
         assert whole["failure"] is None and whole == cut
         assert (
             c.execute("select count(*) as n from evolve_eval").fetchone()["n"] == 2

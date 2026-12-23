@@ -32,7 +32,7 @@ def status() -> None:
             said = f"{STATES[r['state']]}（从 {r['state_since']:%m-%d %H:%M} 起）{r['reason']}"
             if r["state"] in ("running", "paused_budget", "waiting_upstream") and r["silent"] > timedelta(minutes=2):  # fmt: skip
                 said += f"\n    进程已经 {r['silent']} 没有动静，多半不在了，重新启动会接着跑"
-            print(f"\n{r['run_id']}：第 {r['iteration']} / {r['iterations']} 次，{said}")
+            print(f"\n{r['run_id']}：做完 {r['iteration']} / {r['iterations']} 次，{said}")
             rows = conn.execute(
                 "select coalesce(e.failure, '有分数') as kind, count(*) as n, max(e.raw) as best from evolve_eval e "
                 "join candidate c on c.id = e.candidate_id where c.origin->>'run' = %s and e.env_sha256 = %s group by 1 order by 2 desc",

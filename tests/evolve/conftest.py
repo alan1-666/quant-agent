@@ -4,6 +4,7 @@ import re
 import shutil
 import sys
 import threading
+import time
 import uuid
 from datetime import date
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -164,3 +165,18 @@ def world(db, market, tmp_path, monkeypatch):
 
 
 PYTHON = [sys.executable, "-m", "research.evolve"]
+
+
+def alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+def until(what, why: str, seconds: float = 10, every: float = 0.1) -> None:
+    end = time.monotonic() + seconds
+    while not what():
+        assert time.monotonic() < end, why
+        time.sleep(every)

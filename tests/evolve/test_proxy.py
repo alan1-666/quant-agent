@@ -105,6 +105,14 @@ def test_a_reply_without_usage_is_an_error_and_booked_at_most(db, model, meter):
     assert meter.call(BODY, "r").status == 503 and len(model.requests) == px.MAX_REFUSALS
 
 
+@pytest.mark.parametrize("choices", [[], None, [{}], [{"message": None}]])
+def test_a_reply_without_an_answer_is_booked_but_refused(db, model, meter, choices):
+    model.answer = lambda n, req: (200, {}, {"choices": choices, "usage": {"prompt_tokens": 7, "completion_tokens": 3}})  # fmt: skip
+    reply = meter.call(BODY, "r")
+    assert reply.status == 502 and "没有回答" in reply.body.decode()
+    assert [(r["prompt_tokens"], r["output_tokens"]) for r in rows(db)] == [(7, 3)]
+
+
 def test_a_call_lost_in_a_crash_is_booked_at_most_once(db, meter):
     meter._open(("openevolve", "r", "a"), "m", SIZE, 500)
     meter._open(("openevolve", "other", "b"), "m", SIZE, 500)
@@ -204,11 +212,13 @@ def test_timeouts_may_have_cost_money_so_they_are_booked_and_limited(db, model, 
 
 
 def test_a_refused_key_stops_after_a_few_and_never_shows_in_the_log(db, model, meter, caplog):
-    model.answer = lambda n, req: (401, {}, {"error": f"bad key {KEY}"})
+    # 第二种正好跨在截断的位置上，先截断再替换就漏了
+    padded = ("x" * 275 + KEY).encode()
+    model.answer = lambda n, req: (401, {}, padded if n % 2 else {"error": f"bad key {KEY}"})
     with caplog.at_level(logging.DEBUG):
         replies = [meter.call(BODY, "r") for _ in range(px.MAX_REFUSALS)]
     assert {r.status for r in replies} == {401} and "连续拒绝" in meter.fatal
-    assert KEY not in caplog.text + meter.fatal + str(replies)
+    assert KEY[:8] not in caplog.text + meter.fatal + str(replies)
     assert rows(db) == []
 
 

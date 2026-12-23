@@ -8,7 +8,7 @@ create table if not exists evolve_run (
     reason text not null default '',
     state_since timestamptz not null default now(),
     heartbeat timestamptz not null default now(), -- 每 10 秒更新；停了很久而状态还是 running，说明进程被强杀了
-    iteration integer not null default 0,
+    iteration integer not null default 0, -- 做完了几次。没轮到、做到一半的不算
     iterations integer not null,
     prompt_version text not null,
     env_sha256 text not null, -- 引擎、数据、规则和编译环境。变了的话旧种群的分数和新的不能比

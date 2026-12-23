@@ -64,8 +64,9 @@ def load(path: Path) -> Settings:
             raise ValueError(
                 f"模型 {name!r} 的配置项不对，多了或少了：{sorted(set(m) ^ MODEL_KEYS)}"
             )
-        if any(isinstance(m[k], bool | str) or not Decimal(m[k]).is_finite() or m[k] < 0 for k in PRICES):  # fmt: skip
-            raise ValueError(f"模型 {name!r} 的单价要是不小于 0 的数")
+        # 0 也不行：多半是模板没填，而记成 0 元的话预算永远用不完
+        if any(isinstance(m[k], bool | str) or not Decimal(m[k]).is_finite() or m[k] <= 0 for k in PRICES):  # fmt: skip
+            raise ValueError(f"模型 {name!r} 的单价要是大于 0 的数")
         if type(m["max_tokens"]) is not int or m["max_tokens"] <= 0:
             raise ValueError(f"模型 {name!r} 的 max_tokens 要是正整数")
     if len({m["name"] for m in models}) != len(models):

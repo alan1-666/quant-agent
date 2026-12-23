@@ -9,6 +9,7 @@ from research.evolve import settings
 from research.evolve.run import (
     MAX_ENV_ERRORS,
     Bookkeeper,
+    Progress,
     checkpoints,
     prune,
     strip_tests,
@@ -52,10 +53,12 @@ def test_prices_are_exact_decimals(tmp_path):
     [
         ("input_usd_per_mtok = 0.15\n", "", "没有单价：input_usd_per_mtok"),
         ("output_usd_per_mtok = 0.6\n", "output_usd_per_mtokk = 0.6\n", "没有单价：output_usd_per_mtok"),
-        ("= 0.15", "= -1", "不小于 0"),
-        ("= 0.15", "= nan", "不小于 0"),
-        ("= 0.15", '= "0.15"', "不小于 0"),
-        ("= 0.15", "= true", "不小于 0"),
+        ("= 0.15", "= -1", "大于 0"),
+        ("= 0.15", "= 0.0", "大于 0"),
+        ("= 0.6", "= 0", "大于 0"),
+        ("= 0.15", "= nan", "大于 0"),
+        ("= 0.15", '= "0.15"', "大于 0"),
+        ("= 0.15", "= true", "大于 0"),
         ("max_tokens = 100", "max_tokens = 0", "max_tokens"),
         ("workers = 2", "workers = 0", "workers"),
         ("workers = 2", "", "workers"),
@@ -76,8 +79,12 @@ def test_the_shipped_config_only_lacks_models(tmp_path):
     text = (settings.HERE / "config.toml").read_text()
     with pytest.raises(ValueError, match="没有配置模型"):
         load(tmp_path, text)
-    filled = text.replace("# [[models]]", GOOD[GOOD.index("[[models]]") :])
-    assert load(tmp_path, filled).seed.exists()
+    # 照模板去掉注释、忘了填单价，不能启动；填上就行
+    head, template = text.split("# [[models]]")
+    filled = f"{head}[[models]]{template.replace(chr(10) + '# ', chr(10))}"
+    with pytest.raises(ValueError, match="单价要是大于 0 的数"):
+        load(tmp_path, filled)
+    assert load(tmp_path, filled.replace("_mtok = 0.0", "_mtok = 0.5")).seed.exists()
 
 
 def test_the_prompt_quotes_the_skill_and_hides_the_lockbox():
@@ -135,6 +142,24 @@ def test_the_newest_complete_checkpoint_wins(tmp_path):
     assert left == {"checkpoint_7", "checkpoint_8"}
 
 
+# ---- 做完了几次
+
+
+def test_progress_counts_what_was_finished_not_what_was_numbered(tmp_path):
+    made, failed = tmp_path / "trace.jsonl", tmp_path / "trace_failures.jsonl"
+    made.write_text('{"iteration": 5, "child_id": "a"}\n{"iteration": 30, "chi')  # 写到一半被强杀
+    failed.write_text(
+        '{"iteration": 2, "error": "没给出改动", "token_usage": {"total_tokens": 9}}\n'
+        '{"iteration": 3, "error": "process pool was terminated"}\n'
+        '{"iteration": 4, "error": "LLM generation failed", "token_usage": null}\n'
+    )
+    p = Progress(tmp_path)
+    assert (p.update(), p.made) == (2, 1) and p.update() == 2
+    with open(made, "a") as f:
+        f.write('{"iteration": 6, "child_id": "b"}\n')
+    assert (p.update(), p.made) == (3, 2) and Progress(tmp_path).update() == 3
+
+
 # ---- 停下来的条件
 
 
@@ -151,7 +176,8 @@ def test_a_broken_machine_stops_the_run_but_bad_candidates_do_not():
     books = Bookkeeper("用不到", "t", {})
 
     def admit(failure):
-        books.admit(None, SimpleNamespace(metrics={"failure": failure}, metadata={}), 0)
+        ours = SimpleNamespace(metrics={"failure": failure}, metadata={})
+        assert books.admit(None, ours, 0) == (failure != "env")  # 环境出的错不进种群
 
     for _ in range(MAX_ENV_ERRORS * 2):
         admit("compile")

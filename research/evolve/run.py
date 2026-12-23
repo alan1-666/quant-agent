@@ -1,6 +1,7 @@
 """拉起 OpenEvolve，看着它跑，记下它的状态。
 
-OpenEvolve 0.4.1 一行没改，只用它自己的配置项和两个公开的挂钩（island_selector、population_strategy）。
+OpenEvolve 0.4.1 一行没改，只用它自己的配置项、两个公开的挂钩（island_selector、population_strategy）
+和它写的运行记录。
 """
 
 import asyncio
@@ -75,6 +76,40 @@ def prune(run_dir: Path, keep: int) -> None:
             shutil.rmtree(d)
 
 
+class Progress:
+    """真正做完了几次，从 OpenEvolve 的两份运行记录里数：每做完一次，它往其中一份写一行。
+
+    不能看存档的编号。几个 worker 并行时，第 5 次可能先于第 1 次做完；工作进程死掉的话，
+    它还会直接存一份编号等于总次数的档，照编号续跑就会以为全做完了。
+    """
+
+    def __init__(self, run_dir: Path):
+        self.done = self.made = 0  # 做完的；其中做出候选的
+        self._read = {run_dir / name: 0 for name in ("trace.jsonl", "trace_failures.jsonl")}
+        for path in self._read:
+            with open(path, "ab+") as f:
+                if f.tell():
+                    f.seek(-1, os.SEEK_END)
+                    if f.read(1) != b"\n":  # 上次写到一半被强杀，断掉那行不能和新的连在一起
+                        f.write(b"\n")
+
+    def update(self) -> int:
+        for path, at in self._read.items():
+            with open(path, "rb") as f:
+                f.seek(at)
+                for line in f:
+                    self._read[path] += len(line)
+                    try:
+                        row = json.loads(line)
+                    except ValueError:
+                        continue
+                    # 失败的那份里，有用量才说明模型给过回答、这一次用掉了。
+                    # 没有的是工作进程死了、接口拒绝或者超时，要补做
+                    self.made += "child_id" in row
+                    self.done += "child_id" in row or bool(row.get("token_usage"))
+        return self.done
+
+
 def openevolve_config(s: Settings, proxy: Proxy, prompt: str, run_dir: Path, evaluator_args: dict) -> dict:  # fmt: skip
     return {
         "max_iterations": s.iterations,
@@ -125,14 +160,15 @@ class Bookkeeper:
         self._todo: list[tuple] = []
 
     def admit(self, _snapshot, program, _island: int) -> bool:
+        """评估环境出的错不是策略的 0 分：不收进种群，也不算做完，重新启动时补做。"""
         if program.metrics.get("failure") == "env":
             self._env_errors += 1
             if self._env_errors >= MAX_ENV_ERRORS:
                 self.fatal = (
                     f"评估环境连续出错 {self._env_errors} 次，再跑只是白花模型的钱。原文在日志里"
                 )
-        else:
-            self._env_errors = 0
+            return False
+        self._env_errors = 0
         candidate, meta = program.metrics.get("candidate"), program.metadata
         if candidate:
             origin = {"generation": program.generation}
@@ -210,27 +246,33 @@ def start(s: Settings, conn, prompt: str, env: str, resuming: bool) -> bool:
     return True
 
 
-async def drive(s: Settings, evolve, proxy: Proxy, books: Bookkeeper, status: Status, submitted, stopping, checkpoint, run_dir) -> str:  # fmt: skip
+async def drive(s: Settings, evolve, proxy: Proxy, books: Bookkeeper, status: Status, progress: Progress, stopping, checkpoint, run_dir) -> str:  # fmt: skip
     """跑到做完、收到停止信号、或者出了再跑也没用的错。没跑满又不是被叫停的，返回原因。"""
-    done = json.loads((checkpoint / "metadata.json").read_text())["last_iteration"] if checkpoint else 0  # fmt: skip
-    if done >= s.iterations:
+    from openevolve.controller import EvolutionFailedError
+
+    left, nothing = s.iterations - progress.update(), None
+    if left <= 0 or stopping.is_set():
         return ""
-    task = asyncio.create_task(evolve.run(iterations=s.iterations - done, checkpoint_path=str(checkpoint) if checkpoint else None))  # fmt: skip
-    controller = None
+    task = asyncio.create_task(evolve.run(iterations=left, checkpoint_path=str(checkpoint) if checkpoint else None))  # fmt: skip
     while not task.done():
         await asyncio.wait({task}, timeout=1)
-        if controller is None and (controller := evolve.parallel_controller):
-            # OpenEvolve 起工作进程之前会装上它自己的信号处理，那样我们分不清是被叫停还是跑完了，所以再换回来
-            for sig in (signal.SIGTERM, signal.SIGINT):
-                signal.signal(sig, lambda *_: stopping.set())
+        controller = evolve.parallel_controller
         if controller and (stopping.is_set() or proxy.meter.fatal or books.fatal):
             controller.request_shutdown()
-        status.write(*proxy.meter.state(), submitted[0])
+        status.write(*proxy.meter.state(), progress.update())
         prune(run_dir, KEEP_CHECKPOINTS)
-    await task
-    if submitted[0] < s.iterations and not stopping.is_set():
-        return f"只派到第 {submitted[0]} 次就停了，多半是工作进程被系统杀掉（内存不够）"
-    return ""
+    try:
+        await task
+    except EvolutionFailedError as e:  # 这一趟一个候选都没做出来。可能只是剩的次数少，下面再判断
+        nothing = e
+    if stopping.is_set():
+        return ""
+    if progress.update() < s.iterations:
+        return (
+            f"只做完 {progress.done} 次就停了：工作进程被系统杀掉（多半是内存不够），或者有几次评估环境出错、"
+            f"接口没给回答。原文在日志里，重新启动会补做。{nothing or ''}"
+        )
+    return "" if progress.made else f"{s.iterations} 次一个候选都没做出来。{nothing or ''}"
 
 
 def run(s: Settings) -> int:
@@ -256,8 +298,12 @@ def run(s: Settings) -> int:
     except BlockingIOError:
         raise ValueError(f"{s.run} 已经在跑了") from None
 
-    prompt, env = system_prompt(), evaluator.env_sha256(cfg)
     checkpoint = next(iter(checkpoints(run_dir)), None)
+    seed = run_dir / "seed.rs"
+    if checkpoint is None:  # 续跑时用当初那份，配置里的种子后来改了也不算
+        seed.write_text(strip_tests(s.seed.read_text()))
+    ids = evaluator.instruments(seed.read_text())
+    prompt, env = system_prompt(), evaluator.env_sha256(cfg, ids)
     with store.connect(cfg.database_url) as conn:
         init_schema(conn)
         if not start(s, conn, prompt, env, resuming=checkpoint is not None):
@@ -265,15 +311,13 @@ def run(s: Settings) -> int:
             return 0
     prune(run_dir, 1)  # 清掉写了一半的存档，否则同一个编号再存时会和旧文件混在一起
 
-    seed = run_dir / "seed.rs"
-    if checkpoint is None:
-        seed.write_text(strip_tests(s.seed.read_text()))
     args = {
         "origin": {"via": "openevolve", "run": s.run, "prompt_version": version(prompt)},
+        "ids": ids,
         "env": env,
         "timeout_s": s.eval_timeout_s,
     }
-    status = Status(cfg.database_url, s.run)
+    status, progress = Status(cfg.database_url, s.run), Progress(run_dir)
     # 先确认种子能评出分来。评不出来说明编译或回测的环境没配好，不该开始花模型的钱
     try:
         first = evaluator.run_isolated(str(seed), **args)
@@ -285,15 +329,24 @@ def run(s: Settings) -> int:
         status.write("failed", why, 0, must=True)
         raise ValueError(why)
 
+    stopping = threading.Event()
+
+    def take_signals() -> None:
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            signal.signal(sig, lambda *_: stopping.set())
+
+    take_signals()
     meter = Meter(cfg.database_url, base_url, key, s.prices, "openevolve")
     meter.settle_leftovers(s.run)
     proxy = Proxy(meter, s.run)
     books = Bookkeeper(cfg.database_url, s.run, s.prices)
-    submitted, stopping = [0], threading.Event()
 
     def pick_island(ctx) -> int:
-        """和默认一样轮流来。借它知道已经派出去第几次了。"""
-        submitted[0] = ctx.iteration
+        """和默认一样轮流来。顺便把信号处理换回来：OpenEvolve 起工作进程之前会装上它自己的，那样分不清是
+        被叫停还是跑完了。装好以后它马上就来问第一次派到哪个岛，这中间来过的信号从它的停止标记里看出来。"""
+        take_signals()
+        if evolve.parallel_controller.shutdown_event.is_set():
+            stopping.set()
         return ctx.iteration % s.islands
 
     config = openevolve_config(s, proxy, prompt, run_dir, args)
@@ -305,14 +358,13 @@ def run(s: Settings) -> int:
     (archive / "openevolve.json").write_text(json.dumps(shown, ensure_ascii=False, indent=1))
 
     problem = ""
-    signal.signal(signal.SIGTERM, lambda *_: stopping.set())
     try:
         evolve = OpenEvolve(
             str(seed), str(HERE / "evaluator.py"), EvolveConfig.from_dict(config), str(run_dir),
             island_selector=pick_island, population_strategy=PopulationStrategy(admit=books.admit),
         )  # fmt: skip
         problem = asyncio.run(
-            drive(s, evolve, proxy, books, status, submitted, stopping, checkpoint, run_dir)
+            drive(s, evolve, proxy, books, status, progress, stopping, checkpoint, run_dir)
         )
     except Exception as e:
         log.exception("循环出错")
@@ -322,7 +374,7 @@ def run(s: Settings) -> int:
         books.flush()
     problem = meter.fatal or books.fatal or problem
     state = "failed" if problem else "stopped" if stopping.is_set() else "finished"
-    status.write(state, problem, submitted[0], must=True)
+    status.write(state, problem, progress.update(), must=True)
     said = {"failed": "出错停下", "stopped": "按要求停下", "finished": "跑完了"}
     print(f"{s.run}：{said[state]} {problem}")
     return 1 if problem else 0
