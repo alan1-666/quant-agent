@@ -5,7 +5,7 @@
 //
 // 每一级里有两个状态，分开记：
 //   latched    规则或人触发的。只会变严，只有人能恢复。
-//   automatic  自己来自己走的：场所不可用、重启恢复。它解除时不动 latched，
+//   automatic  自己来自己走的：场所不可用、重启恢复、策略停用。它解除时不动 latched，
 //              所以「断线好了」不会顺手把「亏损超限」也放开。
 //
 // 整个进程共用一个 Circuits 对象，几个 Oms 都读它。只在 core 线程上用。
@@ -38,6 +38,7 @@ enum class Reason : std::uint8_t {
     VenueRejects,     // 连续被交易所拒单
     VenueUnavailable, // 场所不可用（自动进出）
     Recovering,       // 重启恢复中（自动进出）
+    StrategyOffline,  // 策略被停用，或者正在下线：平仓（自动进出）
 };
 
 // 一条规则触发的结果：哪一级、切到什么状态、为什么、实际值和阈值。

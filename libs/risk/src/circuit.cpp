@@ -152,6 +152,8 @@ const char* to_string(Reason r) {
         return "venue_unavailable";
     case Reason::Recovering:
         return "recovering";
+    case Reason::StrategyOffline:
+        return "strategy_offline";
     }
     return "?";
 }

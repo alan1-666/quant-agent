@@ -98,6 +98,7 @@ public:
     std::int64_t next_expiry(std::int64_t now_ns) const {
         return (sent_.empty() ? now_ns : sent_.front()) + length_ns_;
     }
+    std::int64_t length_ns() const { return length_ns_; }
 
 private:
     std::int64_t length_ns_;

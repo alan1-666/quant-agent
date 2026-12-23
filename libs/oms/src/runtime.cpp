@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -45,7 +46,8 @@ AccountConfig checked(AccountConfig c) {
 AccountRuntime::AccountRuntime(AccountConfig config, risk::Circuits& circuits,
                                risk::OrderWindow& venue_orders)
     : config_(checked(std::move(config))), circuits_(circuits),
-      oms_(config_.instruments, config_.oms, &circuits, &venue_orders), marks_(config_.marks) {
+      oms_(config_.instruments, config_.oms, &circuits, &venue_orders), marks_(config_.marks),
+      disabled_(config_.disabled) {
     for (const auto& i : config_.instruments) {
         Book b;
         b.info = i;
@@ -94,6 +96,8 @@ void AccountRuntime::start(std::int64_t now, std::vector<GatewayCmd>& out) {
     phase_ = Phase::Reconciling;
     circuits_.set_automatic(Scope::Account, config_.oms.account_id, CircuitState::Halted,
                             Reason::Recovering, now_);
+    if (disabled_)
+        set_offline(disabled_, true);
     step_ = Step::Cancel;
     snapshot_waiting_ = false;
     recover(out);
@@ -205,9 +209,56 @@ void AccountRuntime::on_exec(const Exec& m, std::vector<GatewayCmd>& out) {
     }
 }
 
+// ---- 停用和下线 ----
+
+// 借用熔断的「平仓」：马上吃单、不看再平衡阈值、不受别的账户的频率影响，平到交易所不收为止。
+// 用自动状态而不是锁住的那个：重新启用时不需要人再恢复一次，也不会顺手放开亏损之类的熔断。
+void AccountRuntime::set_offline(bool& flag, bool on) {
+    flag = on;
+    missed_.clear();
+    pending_.reset();
+    assembling_.reset();
+    circuits_.set_automatic(Scope::Strategy, config_.oms.strategy_id,
+                            disabled_ || retiring_ ? CircuitState::Flatten : CircuitState::Active,
+                            Reason::StrategyOffline, now_);
+}
+
+bool AccountRuntime::retired() const {
+    if (!retiring_ || phase_ == Phase::Reconciling)
+        return false;
+    return std::all_of(books_.begin(), books_.end(), [&](const Book& b) {
+        std::int64_t held = std::llabs(oms_.venue_position(b.info.id));
+        return !oms_.live_order_state(b.info.id) &&
+               (held == 0 || (b.mark > 0 && notional(b.mark, b.info.price_exp, held,
+                                                     b.info.qty_exp) < b.info.min_notional));
+    });
+}
+
 // ---- 目标 ----
 
+// 策略说过、但我们没执行的目标不能就这么忘掉：约定是「没设的品种视为不变」，所以只在变化时才输出的
+// 策略以为它已经生效，不会再说第二遍。离场信号要是正好落在断线期间，仓位就会一直留着没人管。
+void AccountRuntime::miss(const TargetGroup& g) {
+    for (const auto& t : g.items)
+        missed_[t.instrument_id] = t.weight;
+}
+
+// 把欠着的补进这一组：这一组没提到的品种，策略要的还是上次说的那个。
+void AccountRuntime::repay(TargetGroup& g) {
+    for (const auto& t : g.items)
+        missed_.erase(t.instrument_id);
+    for (const auto& [id, weight] : missed_)
+        g.items.push_back({.bar_close_ns = g.bar_close_ns,
+                           .strategy_id = config_.oms.strategy_id,
+                           .instrument_id = id,
+                           .index = static_cast<std::uint32_t>(g.items.size()),
+                           .weight = weight});
+    missed_.clear();
+}
+
 void AccountRuntime::on_target(const TargetWeight& t) {
+    if (disabled_ || retiring_)
+        return;
     const Book* b = book(t.instrument_id);
     bool valid = b && t.n > 0 && t.n <= books_.size() && std::isfinite(t.weight) &&
                  std::abs(t.weight) <= 1.0 && (b->info.kind == Kind::Perp || t.weight >= 0.0);
@@ -234,12 +285,17 @@ void AccountRuntime::on_target(const TargetWeight& t) {
         return;
     TargetGroup done = std::move(g);
     assembling_.reset();
-    if (now_ - done.bar_close_ns > config_.bar_ns || done.bar_close_ns < last_bar_ns_) {
+    if (done.bar_close_ns < last_bar_ns_) {
         ++counters_.late_targets;
         return;
     }
     last_bar_ns_ = done.bar_close_ns;
-    pending_ = std::move(done); // 还没执行的上一组直接被替换
+    if (pending_) { // 还没执行的上一组被替换，但这一组没提到的品种要留着
+        miss(*pending_);
+        pending_.reset();
+    }
+    repay(done);
+    pending_ = std::move(done); // 太晚了的，apply_target 不会执行
 }
 
 // 收齐的目标在这里才交给 Oms。恢复没做完，或者有品种还没有行情（Oms 没法换算数量），就先放着，
@@ -248,7 +304,9 @@ void AccountRuntime::apply_target() {
     if (!pending_ || phase_ == Phase::Reconciling)
         return;
     if (now_ - pending_->bar_close_ns > config_.bar_ns) {
+        // 不按它下单：断线刚恢复时，策略可能还有更新的话没说完。记下来，等它追上
         ++counters_.late_targets;
+        miss(*pending_);
         pending_.reset();
         return;
     }
@@ -290,7 +348,9 @@ void AccountRuntime::on_snapshot(const Snapshot& s) {
         if (Book* b = book(p.instrument_id)) {
             b->snap_position = p.position;
             b->liq_price = p.liq_price;
-        } else if (p.position != 0) {
+        } else if (auto left = config_.leftovers.find(p.instrument_id);
+                   p.position != 0 &&
+                   (left == config_.leftovers.end() || left->second != p.position)) {
             // 账户是策略独占的，我们也从不下这个品种的单，所以不存在「在途」，一次就算数
             foreign_position_ = p.position;
             foreign_instrument_ = p.instrument_id;
@@ -423,7 +483,9 @@ void AccountRuntime::on(const Msg& msg, std::vector<GatewayCmd>& out) {
     }
     if (auto* funding = std::get_if<Funding>(&msg)) {
         advance(funding->recv_ts);
-        if (Book* b = book(funding->instrument_id); b && funding->mark > 0) {
+        // 结算消息里的 mark 是结算那一刻的价格，晚几分钟才到，不是现在的标记价格。拿它重算权益，
+        // 会让风控看到一笔早就不存在的亏损，触发的熔断还要人来解
+        if (Book* b = book(funding->instrument_id); b && funding->mark > 0 && !funding->settled) {
             on_mark(*b, funding->mark, funding->recv_ts);
             push_market(*b);
             oms_.on_equity(equity_);
@@ -480,14 +542,28 @@ void AccountRuntime::on(const Msg& msg, std::vector<GatewayCmd>& out) {
             return;
         advance(st->ts);
         // 出错的状态一直留到重新加载成功：没重新加载就人工恢复，会马上再降
-        if (st->state == StrategyStatus::State::Trapped)
+        if (st->state == StrategyStatus::State::Trapped) {
             trapped_ = true;
-        else if (st->state == StrategyStatus::State::Loaded)
+            missed_.clear(); // 重新加载的是新实例，不记得自己说过什么
+        } else if (st->state == StrategyStatus::State::Loaded) {
             trapped_ = false;
+            if (!missed_.empty()) { // 断线补回来的线跑完了，它最后要的样子就是现在要的
+                pending_ = TargetGroup{.bar_close_ns = now_, .n = 0, .bad = false, .items = {}};
+                repay(*pending_);
+            }
+        } else if (st->state == StrategyStatus::State::Unloaded) {
+            set_offline(retiring_, true);
+        }
     } else if (auto* tick = std::get_if<Tick>(&msg)) {
         advance(tick->now_ns);
     } else if (auto* cmd = std::get_if<AdminCmd>(&msg)) {
         advance(cmd->ts); // 熔断状态已经由 Desk 改好，这里只是马上照着执行
+        if (cmd->scope == Scope::Strategy && cmd->scope_id == strategy) {
+            if (cmd->kind == AdminCmd::Kind::DisableStrategy)
+                set_offline(disabled_, true);
+            else if (cmd->kind == AdminCmd::Kind::EnableStrategy)
+                set_offline(disabled_, false);
+        }
     } else {
         return;
     }
@@ -502,22 +578,43 @@ void AccountRuntime::on(const Msg& msg, std::vector<GatewayCmd>& out) {
 // ---- Desk ----
 
 Desk::Desk(std::vector<AccountConfig> accounts) {
-    std::set<std::uint32_t> account_ids, strategy_ids;
     std::unordered_map<Venue, std::int64_t> lengths;
     for (const auto& a : accounts) {
-        if (!account_ids.insert(a.oms.account_id).second ||
-            !strategy_ids.insert(a.oms.strategy_id).second)
-            throw std::invalid_argument("账户号或策略号重复：每个策略独占一个账户");
         // 同一家场所的几个账户窗口长度不同时取最长的，只会数多、不会数少
         auto& length = lengths[a.oms.venue];
         length = std::max(length, a.oms.rate_window_ns);
     }
     for (const auto& [venue, length] : lengths)
         windows_[venue] = std::make_unique<risk::OrderWindow>(length);
-    for (auto& a : accounts) {
-        auto& window = *windows_.at(a.oms.venue);
-        accounts_.push_back(std::make_unique<AccountRuntime>(std::move(a), circuits_, window));
-    }
+    for (auto& a : accounts)
+        insert(std::move(a));
+}
+
+AccountRuntime& Desk::insert(AccountConfig a) {
+    for (const auto& other : accounts_)
+        if (other->config().oms.account_id == a.oms.account_id ||
+            other->config().oms.strategy_id == a.oms.strategy_id)
+            throw std::invalid_argument("账户号或策略号重复：每个策略独占一个账户");
+    auto& window = windows_[a.oms.venue];
+    if (!window)
+        window = std::make_unique<risk::OrderWindow>(a.oms.rate_window_ns);
+    return *accounts_.emplace_back(
+        std::make_unique<AccountRuntime>(std::move(a), circuits_, *window));
+}
+
+void Desk::add(AccountConfig config, std::int64_t now, std::vector<GatewayCmd>& out) {
+    // ponytail: 计数窗口在第一个账户进来时就定了长度。真要每个账户不同，得让窗口能变长
+    if (auto it = windows_.find(config.oms.venue);
+        it != windows_.end() && config.oms.rate_window_ns > it->second->length_ns())
+        throw std::invalid_argument("后加的账户，下单频率的窗口不能比同场所已有的长");
+    AccountRuntime& a = insert(std::move(config));
+    for (const auto& [key, m] : last_status_)
+        a.on(m, out);
+    for (const auto& [id, m] : last_bbo_)
+        a.on(m, out);
+    for (const auto& [id, m] : last_mark_)
+        a.on(m, out);
+    a.start(now, out);
 }
 
 void Desk::start(std::int64_t now, std::vector<GatewayCmd>& out) {
@@ -533,11 +630,13 @@ AccountRuntime& Desk::account(std::uint32_t id) {
 }
 
 bool Desk::has(Scope scope, std::uint32_t id) const {
+    if (scope == Scope::All)
+        return id == 0; // 一个账户都没有时也能先停下来
     return std::any_of(accounts_.begin(), accounts_.end(), [&](const auto& a) {
         const Config& c = a->config().oms;
         switch (scope) {
         case Scope::All:
-            return id == 0;
+            break;
         case Scope::Venue:
             return id == static_cast<std::uint32_t>(c.venue);
         case Scope::Account:
@@ -551,7 +650,9 @@ bool Desk::has(Scope scope, std::uint32_t id) const {
 
 void Desk::on(const Msg& msg, std::vector<GatewayCmd>& out) {
     if (auto* cmd = std::get_if<AdminCmd>(&msg)) {
-        if (!has(cmd->scope, cmd->scope_id)) {
+        bool toggle = cmd->kind == AdminCmd::Kind::EnableStrategy ||
+                      cmd->kind == AdminCmd::Kind::DisableStrategy;
+        if (!has(cmd->scope, cmd->scope_id) || (toggle && cmd->scope != Scope::Strategy)) {
             ++bad_admin_cmds_;
             return;
         }
@@ -561,12 +662,37 @@ void Desk::on(const Msg& msg, std::vector<GatewayCmd>& out) {
         for (auto& a : accounts_)
             a->evaluate(cmd->ts);
     } else if (auto* status = std::get_if<MdStatus>(&msg)) {
-        if (has(Scope::Venue, static_cast<std::uint32_t>(status->venue)))
-            circuits_.on_md_status(*status);
+        last_status_[{status->venue, status->instrument_id}] = *status;
+        circuits_.on_md_status(*status);
+    } else if (auto* bbo = std::get_if<Bbo>(&msg)) {
+        last_bbo_[bbo->instrument_id] = *bbo;
+    } else if (auto* funding = std::get_if<Funding>(&msg);
+               funding && funding->mark > 0 && !funding->settled) {
+        last_mark_[funding->instrument_id] = *funding;
     }
     // ponytail: 每条消息都问一遍每个账户。账户上百个以后，按品种和账户建索引。
     for (auto& a : accounts_)
         a->on(msg, out);
+    std::erase_if(accounts_, [&](const auto& a) {
+        if (!a->retired())
+            return false;
+        // 这个策略号和账户号以后还会再用，自己进出的状态不能留给下一个
+        const Config& c = a->config().oms;
+        circuits_.set_automatic(Scope::Strategy, c.strategy_id, CircuitState::Active,
+                                Reason::StrategyOffline, a->now());
+        circuits_.set_automatic(Scope::Account, c.account_id, CircuitState::Active,
+                                Reason::Recovering, a->now());
+        Unloaded u{.strategy_id = c.strategy_id,
+                   .account_id = c.account_id,
+                   .leftovers = a->config().leftovers};
+        for (const auto& i : a->config().instruments)
+            if (std::int64_t held = a->oms().venue_position(i.id); held != 0)
+                u.leftovers[i.id] = held;
+            else
+                u.leftovers.erase(i.id);
+        unloaded_.push_back(std::move(u));
+        return true;
+    });
 }
 
 } // namespace quant::oms

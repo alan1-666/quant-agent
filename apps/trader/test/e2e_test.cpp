@@ -1,0 +1,958 @@
+// 端到端：假网关、真的 .wasm、模拟账户，整个进程的线程都在跑。
+
+#include "world.hpp"
+
+#include <bit>
+#include <csignal>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <map>
+#include <set>
+#include <sstream>
+#include <tuple>
+
+#include <spawn.h>
+#include <sys/wait.h>
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#endif
+
+#include "engine.hpp"
+#include "quant/core/colfile.hpp"
+#include "replay.hpp"
+
+extern char** environ;
+
+using namespace quant;
+using namespace quant::core;
+using namespace quant::trader;
+using namespace quant::trader::test;
+
+namespace {
+
+using Leg = std::tuple<std::int64_t, std::uint32_t, std::uint64_t>; // 收盘时刻、品种、权重的位模式
+
+// 核心日志里收到的目标，和离线重放策略输入日志得到的目标，逐位一致。
+void expect_same_targets(const World& w, const std::vector<std::uint8_t>& wasm,
+                         std::uint32_t strategy = 3) {
+    std::vector<Leg> live, replayed;
+    for (const auto& log : w.core_logs())
+        for (const auto& m : read_log(log))
+            if (auto* t = std::get_if<TargetWeight>(&m); t && t->strategy_id == strategy)
+                live.emplace_back(t->bar_close_ns, t->instrument_id,
+                                  std::bit_cast<std::uint64_t>(t->weight));
+    put(w.root / "replay.wasm", {wasm.begin(), wasm.end()});
+    for (const auto& e : fs::directory_iterator(w.root / "state/inputs"))
+        if (e.path().filename().string().starts_with(std::to_string(strategy) + "-"))
+            for (const auto& t : backtest::replay(w.root / "replay.wasm", e.path()).targets)
+                replayed.emplace_back(t.ts_ns, t.instrument_id,
+                                      std::bit_cast<std::uint64_t>(t.weight));
+    EXPECT_FALSE(live.empty());
+    EXPECT_EQ(live, replayed);
+}
+
+std::string self_path() {
+#ifdef __APPLE__
+    char buf[4096];
+    std::uint32_t size = sizeof buf;
+    return ::_NSGetExecutablePath(buf, &size) == 0 ? buf : "";
+#else
+    return fs::read_symlink("/proc/self/exe");
+#endif
+}
+
+// 在另一个进程里跑 Child.<name>，等它结束，返回 waitpid 的状态。
+int run_child(const std::string& name, const fs::path& dir) {
+    ::setenv("QUANT_TRADER_CHILD_DIR", dir.c_str(), 1);
+    std::string path = self_path(), filter = "--gtest_filter=Child." + name;
+    char* argv[] = {path.data(), filter.data(), nullptr};
+    pid_t pid = 0;
+    int status = 0;
+    EXPECT_EQ(::posix_spawn(&pid, path.c_str(), nullptr, nullptr, argv, environ), 0);
+    EXPECT_EQ(::waitpid(pid, &status, 0), pid);
+    ::unsetenv("QUANT_TRADER_CHILD_DIR");
+    return status;
+}
+
+fs::path child_dir(const char* name) {
+    const fs::path dir = fs::temp_directory_path() /
+                         ("quant_trader_" + std::string(name) + "_" + std::to_string(::getpid()));
+    fs::remove_all(dir);
+    return dir;
+}
+
+// /metrics 里某一行的值。没有这一行就是 -1。
+double metric(const std::string& page, const std::string& name) {
+    const auto at = page.find("\n" + name + " ");
+    return at == std::string::npos ? -1 : std::stod(page.substr(at + name.size() + 2));
+}
+
+} // namespace
+
+// 主链路：补历史、预热、恢复、下单、成交、结果文件，最后核心日志和策略输入日志都能重放。
+// 设了 QUANT_TRADER_KEEP 就把现场留在那个目录里，tests/live/test_trader.py 拿它接着灌库、对齐。
+TEST(EndToEnd, SeedStrategyWarmsUpTradesAndReplays) {
+    const char* keep = std::getenv("QUANT_TRADER_KEEP");
+    // 种子策略要 168 根小时线。从 11:50 开始，12:00 收盘的那根线给出第一个目标
+    World w(kNoon - 10 * kMinuteNs, keep ? fs::path(keep) : fs::path());
+    w.config["history_minutes"] = 169 * 60;
+    const auto wasm = bytes_of(QUANT_SEED_WASM);
+    w.strategy(3, 101, wasm);
+    w.start();
+    w.advance(30 * kSecondNs);
+    EXPECT_EQ(w.account(101)["phase"], "waiting_target"); // 预热的输出不算数
+    EXPECT_FALSE(w.holds(101));
+    ASSERT_TRUE(w.advance_until([&] { return w.holds(101); }, 15 * kMinuteNs));
+    EXPECT_GE(*w.now, kNoon);
+    EXPECT_LE(*w.now, kNoon + 3 * kMinuteNs); // 挂单两分钟没成交就吃单
+    w.advance(5 * kMinuteNs);
+    const json a = w.account(101);
+    EXPECT_EQ(a["phase"], "active");
+    EXPECT_EQ(a["state"], "active");
+    EXPECT_TRUE(w.fake->received().empty()); // 一条命令都没有到真网关
+    const std::string page = w.http("GET", "/metrics").body;
+    for (const std::string stage : {"frame_to_core_done", "core_to_gateway",
+                                    "exec_frame_to_gateway", "bar_frame_to_gateway"}) {
+        EXPECT_GT(metric(page, "quant_trader_latency_seconds_count{stage=\"" + stage + "\"}"), 0)
+            << stage;
+        EXPECT_GT(metric(page, "quant_trader_latency_seconds_sum{stage=\"" + stage + "\"}"), 0)
+            << stage;
+    }
+    w.stop();
+
+    const auto fills = w.results("fill");
+    ASSERT_FALSE(fills.empty());
+    EXPECT_EQ(fills[0]["seq"], 1);
+    EXPECT_EQ(fills[0]["mode"], "paper");
+    std::int64_t held = 0;
+    for (const auto& f : fills)
+        held += f["side"].get<std::int64_t>() * f["qty"].get<std::int64_t>();
+    EXPECT_EQ(w.saved_paper(101)["positions"][0]["position"], held);
+    EXPECT_GT(w.results("equity").size(), 10u); // 每分钟一条
+    EXPECT_TRUE(w.events("strategy_trapped").empty());
+    EXPECT_EQ(w.events("strategy_loaded").size(), 1u);
+    EXPECT_GT(w.check_replays(), 0u);
+    expect_same_targets(w, wasm);
+
+    // 策略看得到自己的实际持仓
+    EXPECT_EQ(w.calls().at(0).bars.at(0).position_weight, 0.0);
+    double target = 0;
+    for (const auto& m : read_log(w.core_logs().at(0)))
+        if (auto* t = std::get_if<TargetWeight>(&m))
+            target = t->weight;
+    ASSERT_NE(target, 0.0);
+    EXPECT_NEAR(w.calls().back().bars.at(0).position_weight, target, 0.02);
+
+    // 录下来的行情和原始帧。12 点前后各一个文件
+    for (const char* hour : {"11", "12"}) {
+        const std::string tail =
+            "-20260301T" + std::string(hour) + "-" + build_hash().substr(0, 8) + ".rec";
+        std::set<std::size_t> kinds;
+        for (const auto& m : read_log(w.root / "record/binance_um" / ("market" + tail)))
+            kinds.insert(m.index());
+        for (const Msg& want : {Msg(Bbo{}), Msg(Kline{}), Msg(Funding{})})
+            EXPECT_TRUE(kinds.contains(want.index())) << hour << " " << want.index();
+        RecReader raw(w.root / "record/binance_um" / ("raw" + tail));
+        const auto frame = raw.next_raw();
+        ASSERT_TRUE(frame);
+        EXPECT_TRUE(json::accept(std::string(frame->bytes.data(), frame->bytes.size())));
+    }
+}
+
+// 同一段行情喂给模拟盘和回测。目标应当逐位一致；成交的时刻和价格规则不同，权益只要求很接近。
+TEST(EndToEnd, PaperStaysCloseToTheBacktest) {
+    const std::int64_t start = kNoon + 2 * kHourNs + 50 * kMinuteNs; // 中间跨过 16:00 的资金费
+    World w(start);
+    w.config["history_minutes"] = 170 * 60;
+    // 结算结果比整点的线晚到。真交易所就是这样
+    w.before_start = [](FakeGateway& g) { g.delay_settlement(12 * kSecondNs); };
+    w.strategy(3, 101, bytes_of(QUANT_SEED_WASM));
+    w.start();
+    w.advance(4 * kHourNs);
+    const std::int64_t end = *w.now;
+    EXPECT_NE(w.account(101)["funding"], "0");
+    w.stop();
+
+    const Config c = w.load();
+    const std::int64_t first = start - 170 * kHourNs;
+    for (const auto& i : c.refdata) {
+        std::vector<std::int64_t> t, o, h, l, cl;
+        std::vector<double> v;
+        for (std::int64_t at = first; at < end; at += kMinuteNs) {
+            const Kline k = FakeGateway::bar(i, at);
+            t.push_back(at);
+            o.push_back(k.open);
+            h.push_back(k.high);
+            l.push_back(k.low);
+            cl.push_back(k.close);
+            v.push_back(to_double(k.volume, i.qty_exp));
+        }
+        DatasetWriter bars(w.root / "col/binance_um" / i.symbol / "bars");
+        bars.add("open_time_ns", std::span<const std::int64_t>(t));
+        bars.add("open", std::span<const std::int64_t>(o));
+        bars.add("high", std::span<const std::int64_t>(h));
+        bars.add("low", std::span<const std::int64_t>(l));
+        bars.add("close", std::span<const std::int64_t>(cl));
+        bars.add("volume", std::span<const double>(v));
+        bars.finish();
+        std::vector<std::int64_t> ft, fr, fp;
+        for (std::int64_t at = first - first % FakeGateway::kFundingEvery; at <= end;
+             at += FakeGateway::kFundingEvery)
+            if (at >= first) {
+                ft.push_back(at);
+                fr.push_back(FakeGateway::rate(at));
+                fp.push_back(FakeGateway::price(i, at));
+            }
+        DatasetWriter funding(w.root / "col/binance_um" / i.symbol / "funding");
+        funding.add("funding_time_ns", std::span<const std::int64_t>(ft));
+        funding.add("rate", std::span<const std::int64_t>(fr));
+        funding.add("price", std::span<const std::int64_t>(fp));
+        funding.finish();
+    }
+    backtest::Params p;
+    p.strategy = QUANT_SEED_WASM;
+    p.data = w.root / "col";
+    p.refdata = w.root / "refdata.json";
+    p.capital = 10'000 * kMoneyOne;
+    p.input_log = w.root / "back.log";
+    const auto back = backtest::run(p);
+
+    // 策略看到的输入，除了持仓比例，每个字段都和回测一样。启动之前的资金费率交易进程不知道，
+    // 所以费率从它看到的第一次结算（16:00）比起
+    std::map<std::int64_t, World::Call> theirs;
+    for (auto& c : World::calls_in(p.input_log))
+        theirs[c.head.now_ns] = std::move(c);
+    const std::int64_t settled = kNoon + 4 * kHourNs;
+    std::size_t with_rate = 0;
+    for (const auto& c : w.calls()) {
+        const auto& b = theirs.at(c.head.now_ns);
+        ASSERT_EQ(c.bars.size(), b.bars.size());
+        for (std::size_t k = 0; k < c.bars.size(); ++k) {
+            const auto &x = c.bars[k], &y = b.bars[k];
+            EXPECT_EQ(
+                std::tie(x.instrument_id, x.open_time_ns, x.open, x.high, x.low, x.close, x.volume),
+                std::tie(y.instrument_id, y.open_time_ns, y.open, y.high, y.low, y.close,
+                         y.volume));
+            if (c.head.now_ns >= settled) {
+                EXPECT_EQ(x.funding_rate, y.funding_rate) << (c.head.now_ns - settled) / kMinuteNs;
+                EXPECT_NE(x.funding_rate, 0);
+                ++with_rate;
+            }
+        }
+    }
+    EXPECT_GT(with_rate, 100u);
+    EXPECT_TRUE(w.events("funding_late").empty());
+
+    std::map<std::int64_t, double> expected; // 回测只记变化
+    for (const auto& t : back.targets)
+        expected[t.ts_ns] = t.weight;
+    std::size_t compared = 0;
+    for (const auto& m : read_log(w.core_logs().at(0)))
+        if (auto* t = std::get_if<TargetWeight>(&m)) {
+            auto at = expected.upper_bound(t->bar_close_ns);
+            ASSERT_NE(at, expected.begin());
+            EXPECT_EQ(std::prev(at)->second, t->weight);
+            ++compared;
+        }
+    EXPECT_EQ(compared, 4u); // 四个整点
+
+    // 收益的差：从两边都到位（15:05）到最后。
+    const std::int64_t from = start + 15 * kMinuteNs, to = end - kMinuteNs;
+    std::map<std::int64_t, Money> live;
+    for (const auto& e : w.results("equity"))
+        live[e["ts_ns"]] = e["equity"];
+    ASSERT_TRUE(live.contains(from) && live.contains(to));
+    auto at = [&](std::int64_t t) {
+        const auto i = std::ranges::lower_bound(back.times_ns, t) - back.times_ns.begin();
+        return back.equity.at(static_cast<std::size_t>(i));
+    };
+    const Money paper = live[to] - live[from], sim = at(to) - at(from);
+    EXPECT_NE(sim, 0);
+    EXPECT_NEAR(static_cast<double>(paper), static_cast<double>(sim), 5.0 * kMoneyOne)
+        << "资金一万，差超过 5 美元（5 个基点）";
+}
+
+// ---- 被杀掉再起来 ----
+
+namespace {
+void configure_restart(World& w) {
+    w.config["history_minutes"] = 30;
+    w.strategy(3, 101, constant_strategy(0.5));
+}
+} // namespace
+
+// 只由下面那个测试在另一个进程里跑。
+TEST(Child, HoldsAPositionAndDies) {
+    const char* dir = std::getenv("QUANT_TRADER_CHILD_DIR");
+    if (!dir)
+        GTEST_SKIP() << "只在 KilledProcessPicksUpWhereItLeft 里用";
+    World w(kNoon, dir);
+    configure_restart(w);
+    w.start();
+    ASSERT_TRUE(w.advance_until([&] { return w.holds(101); }));
+    ASSERT_EQ(w.cmd("reduce-only", "strategy:3").status, 200u);
+    ASSERT_TRUE(w.advance_until([&] {
+        const auto saved = w.root / "state/state.json";
+        return !json::parse(read_all(saved.string()))["circuits"].empty();
+    }));
+    put(w.root / "died_at", std::to_string(w.now->load()));
+    ::kill(::getpid(), SIGKILL);
+}
+
+TEST(EndToEnd, KilledProcessPicksUpWhereItLeft) {
+    const fs::path dir = child_dir("kill");
+    const int status = run_child("HoldsAPositionAndDies", dir);
+    ASSERT_TRUE(WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL) << "子进程没有按预期被杀";
+
+    World w(std::stoll(read_all((dir / "died_at").string())) + 20 * kSecondNs, dir);
+    w.keep = false;
+    configure_restart(w);
+    const json before = w.saved_paper(101);
+    ASSERT_FALSE(before["positions"].empty());
+    w.start();
+    w.advance(30 * kSecondNs);
+    EXPECT_EQ(w.saved_paper(101), before); // 钱和持仓接着用，没有多出一笔成交
+    EXPECT_EQ(std::stod(w.position(101)),
+              to_double(before["positions"][0]["position"].get<std::int64_t>(), 3));
+    w.advance(3 * kMinuteNs);
+    EXPECT_EQ(w.account(101)["state"], "reduce_only"); // 熔断没有因为重启就放开
+    EXPECT_EQ(w.account(101)["phase"], "active");
+    ASSERT_EQ(w.cmd("resume", "strategy:3").status, 200u);
+    w.advance(kMinuteNs);
+    EXPECT_EQ(w.account(101)["state"], "active");
+    EXPECT_EQ(w.account(101)["disabled"], false);
+    w.stop();
+
+    // 两次启动的日志都能重放。被杀的那次，输出最多少一个结尾
+    ASSERT_EQ(w.core_logs().size(), 2u);
+    w.check_replays();
+    expect_same_targets(w, constant_strategy(0.5));
+    // 同一个权益、同一笔成交不会因为重启出现两次
+    std::set<std::pair<json, json>> keys;
+    for (const auto& f : w.results("fill"))
+        EXPECT_TRUE(keys.emplace(f["boot"], f["seq"]).second);
+    std::set<json> ids;
+    for (const auto& f : w.results("fill"))
+        EXPECT_TRUE(ids.insert(f["cl_id"]).second); // 订单号跨重启不重复
+}
+
+// 时钟往回跳了十分钟：停在原地等它追上来，这段时间没人管仓位。所以退出，让 systemd 拉起来。
+TEST(Child, ClockJumpsBack) {
+    const char* dir = std::getenv("QUANT_TRADER_CHILD_DIR");
+    if (!dir)
+        GTEST_SKIP() << "只在 ClockJumpingBackEndsTheProcess 里用";
+    World w(kNoon, dir);
+    w.strategy(3, 101, constant_strategy(0.5));
+    w.start();
+    w.advance(kMinuteNs);
+    *w.now -= 3 * kSecondNs; // 校时差几秒，忍过去
+    w.advance(10 * kSecondNs);
+    put(w.root / "small_step_ok", "1");
+    *w.now -= 10 * kMinuteNs;
+    std::this_thread::sleep_for(std::chrono::seconds(30)); // 早该退出了
+}
+
+TEST(EndToEnd, ClockJumpingBackEndsTheProcess) {
+    const fs::path dir = child_dir("clock");
+    const int status = run_child("ClockJumpsBack", dir);
+    EXPECT_TRUE(fs::exists(dir / "small_step_ok"));
+    EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 3) << status;
+    fs::remove_all(dir);
+}
+
+// 峰值和当日起点要存下来，重启后接着用：不然每重启一次，回撤就从头算起。
+TEST(EndToEnd, EquityMarksSurviveARestart) {
+    World w;
+    w.strategy(3, 101, constant_strategy(0.5));
+    w.start();
+    ASSERT_TRUE(w.advance_until([&] { return w.holds(101); }));
+    w.stop();
+    const fs::path file = w.root / "state/state.json";
+    json saved = json::parse(read_all(file.string()));
+    json& marks = saved["accounts"].is_array() ? saved["accounts"][0]["marks"]
+                                               : saved["accounts"]["101"]["marks"];
+    EXPECT_GE(marks["peak"].get<Money>(), 10'000 * kMoneyOne);
+    EXPECT_GT(marks["day_start"].get<Money>(), 0);
+    marks["peak"] = 10'500 * kMoneyOne;
+    put(file, saved.dump());
+    w.start();
+    w.advance(kMinuteNs);
+    EXPECT_EQ(std::stod(w.account(101)["peak"].get<std::string>()), 10'500);
+    w.stop();
+}
+
+// 正常退出要撤掉挂单。用实盘账户加假网关：它收了单从不成交，挂单一定还在。
+TEST(EndToEnd, ShutdownCancelsRestingOrders) {
+    World w;
+    w.config["accounts"][0] = {{"account_id", 101},
+                               {"venue", "binance_um"},
+                               {"mode", "live"},
+                               {"gateway", json::object()}};
+    w.strategy(3, 101, constant_strategy(0.5), {1}, true, kNoon + kDay);
+    w.start();
+    auto last_new = [&] {
+        const auto got = w.fake->received();
+        return std::ranges::find(got.rbegin(), got.rend(), GatewayCmd::Kind::New,
+                                 &GatewayCmd::kind) -
+               got.rbegin();
+    };
+    ASSERT_TRUE(w.advance_until(
+        [&] { return last_new() < static_cast<std::ptrdiff_t>(w.fake->received().size()); }));
+    w.trader->stop();
+    const auto got = w.fake->received();
+    ASSERT_FALSE(got.empty());
+    EXPECT_EQ(got.back().kind, GatewayCmd::Kind::CancelAll);
+    EXPECT_EQ(got.back().account_id, 101u);
+    EXPECT_EQ(w.fake->open_orders(), 0u);
+    w.stop();
+}
+
+// 停着的时候跨过了一次结算。模拟账户补不回这笔钱（不知道费率），但要说出来。
+TEST(EndToEnd, ASettlementMissedWhileStoppedIsReported) {
+    World w(kNoon + 4 * kHourNs - 10 * kMinuteNs);
+    w.strategy(3, 101, constant_strategy(0.5));
+    w.start();
+    w.advance(kNoon + 4 * kHourNs - 30 * kSecondNs - *w.now);
+    ASSERT_TRUE(w.holds(101));
+    w.stop();
+    *w.now += kMinuteNs;
+    w.start();
+    w.advance(11 * kMinuteNs);
+    w.stop();
+    const auto told = w.events("funding_missed");
+    ASSERT_EQ(told.size(), 1u);
+    EXPECT_EQ(told[0]["scope"], "account:101");
+    EXPECT_EQ(told[0]["detail"]["due_ns"], kNoon + 4 * kHourNs);
+    EXPECT_EQ(w.saved_paper(101)["funding"], 0);
+}
+
+// 停机期间策略被下线了：重启后没人声明要这个账户，但它还有持仓，必须有人去平。
+TEST(EndToEnd, PositionLeftBehindByAMissingStrategyIsClosed) {
+    World w;
+    w.strategy(3, 101, constant_strategy(0.5));
+    w.start();
+    ASSERT_TRUE(w.advance_until([&] { return w.holds(101); }));
+    w.stop();
+    EXPECT_FALSE(w.saved_paper(101)["positions"].empty()); // 正常退出不平仓
+    w.remove_strategy(3);
+    // 而且另一个策略已经在等这个账户了
+    w.strategy(4, 101, constant_strategy(-0.25));
+    w.start();
+    ASSERT_TRUE(w.advance_until([&] {
+        const json a = w.account(101);
+        return !a.is_null() && a["strategy_id"] == 4 && w.holds(101);
+    }));
+    EXPECT_LT(std::stod(w.position(101)), 0);
+    w.stop();
+    EXPECT_EQ(w.events("strategy_unloaded").size(), 1u);
+    w.check_replays();
+}
+
+// 零头小于最小名义价值，平不掉。下一个策略不交易这个品种，也不能因此一启动就停机；重启后仍然认得。
+TEST(EndToEnd, LeftoversDoNotLockTheNextStrategy) {
+    World w;
+    w.strategy(3, 101, constant_strategy(0.01)); // 一百美元
+    w.start();
+    ASSERT_TRUE(w.advance_until([&] { return w.holds(101); }));
+    w.stop();
+    const json held = w.saved_paper(101)["positions"];
+    // 交易所把最小名义价值提到了五百美元
+    json ref = json::parse(read_all((w.root / "refdata.json").string()));
+    for (auto& i : ref["instruments"])
+        i["min_notional"] = "500";
+    put(w.root / "refdata.json", ref.dump());
+    w.remove_strategy(3);
+    w.strategy(4, 101, constant_strategy(0.5, 2), {2});
+    w.start();
+    for (int boot = 0; boot < 2; ++boot) {
+        ASSERT_TRUE(w.advance_until([&] {
+            const std::string p = w.position(101, 2);
+            return !p.empty() && std::stod(p) > 0;
+        })) << boot;
+        w.advance(kMinuteNs);
+        EXPECT_EQ(w.account(101)["state"], "active");
+        w.stop();
+        EXPECT_EQ(w.saved_paper(101)["positions"][0], held[0]); // 零头原样留着
+        w.start();
+    }
+    w.stop();
+    const auto told = w.events("leftover_position");
+    ASSERT_EQ(told.size(), 1u);
+    EXPECT_EQ(told[0]["detail"]["instrument_id"], 1);
+}
+
+// ---- 断线 ----
+
+TEST(EndToEnd, OutageStopsOrdersAndMissesNoBar) {
+    World w;
+    w.strategy(3, 101, constant_strategy(0.5));
+    w.start();
+    ASSERT_TRUE(w.advance_until([&] { return w.holds(101); }));
+    w.fake->set_down(true);
+    w.advance(5 * kMinuteNs);
+    EXPECT_EQ(w.account(101)["state"], "unavailable");
+    w.fake->set_down(false);
+    w.advance(2 * kMinuteNs);
+    EXPECT_EQ(w.account(101)["state"], "active"); // 断线自己来自己走，不用人恢复
+    w.stop();
+    w.check_replays();
+    expect_same_targets(w, constant_strategy(0.5));
+
+    // 断着的时候一条命令都没有发
+    bool down = false;
+    std::int64_t from = 0, to = 0;
+    for (const auto& m : read_log(w.core_logs().at(0)))
+        if (auto* s = std::get_if<MdStatus>(&m)) {
+            const bool now_down = s->state == MdStatus::State::Unavailable;
+            if (now_down && !down)
+                from = s->recv_ts;
+            if (!now_down && down)
+                to = s->recv_ts;
+            down = now_down;
+        }
+    ASSERT_GT(to, from);
+    std::istringstream out(read_all(fs::path(w.core_logs().at(0)).replace_extension(".out")));
+    for (std::string line; std::getline(out, line);) {
+        long long t = 0;
+        if (std::sscanf(line.c_str(), "cmd t=%lld", &t) == 1)
+            EXPECT_FALSE(t > from && t < to) << line;
+    }
+    // 策略看到的每一分钟首尾相接
+    std::int64_t last = 0;
+    for (const auto& e : fs::directory_iterator(w.root / "state/inputs")) {
+        wasm::InputLogReader r(e.path());
+        while (r.next()) {
+            if (r.is_boot())
+                continue;
+            std::int64_t now = 0;
+            std::memcpy(&now, r.input().data(), sizeof now);
+            if (last)
+                EXPECT_EQ(now, last + kMinuteNs);
+            last = now;
+        }
+    }
+    EXPECT_GT(last, to);
+}
+
+// 离场的那一句正好落在断线期间，之后策略再也不开口。补线以后要照它最后说的办。
+TEST(EndToEnd, AnExitSignalDuringAnOutageIsStillCarriedOut) {
+    World w;
+    const auto wasm = exit_once_strategy(0.5, kNoon + 6 * kMinuteNs);
+    w.strategy(3, 101, wasm);
+    w.start();
+    ASSERT_TRUE(w.advance_until([&] { return w.holds(101); }, 4 * kMinuteNs));
+    w.advance(kNoon + 4 * kMinuteNs + 30 * kSecondNs - *w.now);
+    w.fake->set_down(true);
+    w.advance(5 * kMinuteNs);
+    EXPECT_TRUE(w.holds(101));
+    w.fake->set_down(false);
+    w.advance(3 * kMinuteNs);
+    EXPECT_FALSE(w.holds(101));
+    EXPECT_EQ(w.account(101)["state"], "active");
+    EXPECT_GT(metric(w.http("GET", "/metrics").body,
+                     "quant_trader_late_targets_total{account=\"101\",strategy=\"3\"}"),
+              0);
+    w.stop();
+    EXPECT_EQ(w.events("strategy_caught_up").size(), 1u);
+    expect_same_targets(w, wasm);
+    w.check_replays();
+}
+
+// 断线三天半：补的线比要留的历史长，给出的目标比队列能放的多。一根都不能丢，也不能把进程撑垮。
+TEST(EndToEnd, ALongOutageIsCaughtUpMinuteByMinute) {
+    World w;
+    json ref = json::parse(read_all((w.root / "refdata.json").string()));
+    std::vector<std::uint32_t> ids{1, 2};
+    while (ids.size() < 10) {
+        json more = ref["instruments"][0];
+        ids.push_back(static_cast<std::uint32_t>(ids.size() + 1));
+        more["id"] = ids.back();
+        more["symbol"] = "X" + std::to_string(ids.back());
+        ref["instruments"].push_back(more);
+    }
+    put(w.root / "refdata.json", ref.dump());
+    const auto wasm = basket_strategy(10, 0.05);
+    w.strategy(3, 101, wasm, ids);
+    w.start();
+    ASSERT_TRUE(w.advance_until([&] { return w.holds(101); }));
+    w.fake->set_down(true);
+    w.advance(kMinuteNs);
+    w.step_ns = 84 * kHourNs;
+    w.advance(84 * kHourNs);
+    w.step_ns = 5 * kSecondNs;
+    w.fake->set_down(false);
+    w.advance(2 * kMinuteNs);
+    EXPECT_EQ(w.account(101)["state"], "active");
+    w.stop();
+    const auto calls = w.calls();
+    EXPECT_GT(calls.size(), 84u * 60);
+    for (std::size_t k = 1; k < calls.size(); ++k)
+        ASSERT_EQ(calls[k].head.now_ns, calls[k - 1].head.now_ns + kMinuteNs);
+    expect_same_targets(w, wasm);
+    w.check_replays();
+}
+
+// 恢复以后，两个品种的线补完的先后差了 15 秒。线一根不缺，就不能当成缺线。
+TEST(EndToEnd, BackfillThatFinishesUnevenlyIsWaitedFor) {
+    World w;
+    w.before_start = [](FakeGateway& g) { g.delay_backfill(2, 15 * kSecondNs); };
+    w.strategy(3, 101, pair_strategy(), {1, 2});
+    w.start();
+    w.advance(3 * kMinuteNs);
+    w.fake->set_down(true);
+    w.advance(5 * kMinuteNs);
+    w.fake->set_down(false);
+    w.advance(3 * kMinuteNs);
+    w.stop();
+    const auto calls = w.calls();
+    EXPECT_GT(calls.size(), 60u);
+    for (const auto& c : calls)
+        EXPECT_EQ(c.head.n_bars, 2u) << (c.head.now_ns - kNoon) / kMinuteNs;
+    EXPECT_TRUE(w.events("bar_too_late").empty());
+    w.check_replays();
+}
+
+// 等过了头，线才来：没法重算，但不能一声不响。
+TEST(EndToEnd, BarsThatComeAfterTheirMinuteWasRunAreReported) {
+    World w;
+    w.before_start = [](FakeGateway& g) { g.delay_backfill(2, 3 * kMinuteNs); };
+    w.strategy(3, 101, pair_strategy(), {1, 2});
+    w.start();
+    w.advance(5 * kMinuteNs);
+    w.stop();
+    EXPECT_EQ(w.events("bar_too_late").size(), 1u);  // 晚了一片，只说一次
+    EXPECT_EQ(w.events("short_history").size(), 0u); // 这个策略不要历史
+}
+
+// 结算结果一直不来：等一阵，说一声，用旧的费率接着跑，这一分钟的目标不能因此作废。
+TEST(EndToEnd, ASettlementThatNeverComesDoesNotStopTheStrategy) {
+    World w(kNoon + 4 * kHourNs - 3 * kMinuteNs);
+    w.before_start = [](FakeGateway& g) { g.delay_settlement(kHourNs); };
+    w.strategy(3, 101, constant_strategy(0.5));
+    w.start();
+    w.advance(6 * kMinuteNs);
+    EXPECT_EQ(metric(w.http("GET", "/metrics").body,
+                     "quant_trader_late_targets_total{account=\"101\",strategy=\"3\"}"),
+              0);
+    w.stop();
+    EXPECT_EQ(w.events("funding_late").size(), 1u);
+    const auto calls = w.calls();
+    for (std::size_t k = 1; k < calls.size(); ++k)
+        ASSERT_EQ(calls[k].head.now_ns, calls[k - 1].head.now_ns + kMinuteNs);
+}
+
+// 一个品种缺一根线：等够时间后照常调用，只是输入里没有它；都缺就跳过这一分钟。和回测同一个约定。
+TEST(EndToEnd, WaitsForLateBarsThenRunsWithoutTheMissingOne) {
+    World w;
+    const std::int64_t gap = kNoon + 3 * kMinuteNs, hole = kNoon + 5 * kMinuteNs;
+    w.before_start = [&](FakeGateway& g) {
+        g.drop_bar(2, gap);
+        g.drop_bar(1, hole);
+        g.drop_bar(2, hole);
+    };
+    w.strategy(3, 101, pair_strategy(), {1, 2});
+    w.start();
+    w.advance(8 * kMinuteNs);
+    w.stop();
+    std::map<std::int64_t, std::size_t> bars; // 收盘时刻 → 有几个品种
+    for (const auto& e : fs::directory_iterator(w.root / "state/inputs")) {
+        wasm::InputLogReader r(e.path());
+        while (r.next())
+            if (!r.is_boot()) {
+                wasm::layout::InputHeader h{};
+                std::memcpy(&h, r.input().data(), sizeof h);
+                bars[h.now_ns] = h.n_bars;
+            }
+    }
+    EXPECT_EQ(bars.at(gap), 2u);
+    EXPECT_EQ(bars.at(gap + kMinuteNs), 1u);
+    EXPECT_EQ(bars.at(gap + 2 * kMinuteNs), 2u);
+    EXPECT_FALSE(bars.contains(hole + kMinuteNs));
+    EXPECT_TRUE(bars.contains(hole + 2 * kMinuteNs));
+    // 真的等过：缺线的那一分钟，目标晚了 bar_wait 才出来
+    std::int64_t now = 0;
+    for (const auto& m : read_log(w.core_logs().at(0)))
+        if (auto* t = std::get_if<Tick>(&m))
+            now = t->now_ns;
+        else if (auto* t = std::get_if<TargetWeight>(&m); t && t->bar_close_ns == gap + kMinuteNs)
+            EXPECT_GE(now, t->bar_close_ns + w.load().bar_wait_ns);
+    expect_same_targets(w, pair_strategy());
+    w.check_replays();
+}
+
+// ---- 策略出错 ----
+
+TEST(EndToEnd, TrapStopsOnlyThatStrategyUntilAPersonResumesIt) {
+    World w;
+    const auto bad = constant_strategy(0.5, 1, kNoon + 5 * kMinuteNs);
+    w.strategy(3, 101, bad);
+    w.strategy(4, 102, constant_strategy(0.5, 2), {2});
+    w.start();
+    w.advance(8 * kMinuteNs);
+    EXPECT_EQ(w.account(101)["state"], "reduce_only");
+    EXPECT_TRUE(w.holds(101)); // 出错不等于要平仓
+    EXPECT_EQ(w.account(102)["state"], "active");
+    w.stop();
+    ASSERT_EQ(w.events("strategy_trapped").size(), 1u);
+    expect_same_targets(w, bad);
+    expect_same_targets(w, constant_strategy(0.5, 2), 4);
+    w.check_replays();
+
+    // 重启不会让出过错的策略自己又跑起来
+    w.start();
+    w.advance(3 * kMinuteNs);
+    EXPECT_EQ(w.account(101)["state"], "reduce_only");
+    EXPECT_EQ(w.account(102)["state"], "active");
+}
+
+// ---- 运维命令 ----
+
+TEST(EndToEnd, OperatorCommands) {
+    World w;
+    w.strategy(3, 101, constant_strategy(0.5));
+    w.strategy(4, 102, constant_strategy(0.5));
+    w.start();
+    ASSERT_TRUE(w.advance_until([&] { return w.holds(101) && w.holds(102); }));
+    const std::string held = w.position(101);
+
+    EXPECT_EQ(w.cmd("halt", "strategy:3").status, 200u);
+    w.advance(2 * kMinuteNs);
+    EXPECT_EQ(w.account(101)["state"], "halted");
+    EXPECT_EQ(w.position(101), held); // 停机不动仓位
+    EXPECT_EQ(w.account(102)["state"], "active");
+
+    EXPECT_EQ(w.cmd("flatten", "account:101").status, 200u);
+    ASSERT_TRUE(w.advance_until([&] { return !w.holds(101); }));
+    EXPECT_TRUE(w.holds(102));
+
+    // 两道锁都要解：策略停机和账户平仓是分开记的
+    EXPECT_EQ(w.cmd("resume", "account:101").status, 200u);
+    w.advance(2 * kMinuteNs);
+    EXPECT_EQ(w.account(101)["state"], "halted");
+    EXPECT_EQ(w.cmd("resume", "strategy:3").status, 200u);
+    ASSERT_TRUE(w.advance_until([&] { return w.holds(101); }));
+
+    // 停用：先平仓，旧目标不再生效，重启也不会自己活过来
+    EXPECT_EQ(w.cmd("disable", "strategy:3").status, 200u);
+    ASSERT_TRUE(w.advance_until([&] { return !w.holds(101); }));
+    w.advance(3 * kMinuteNs);
+    EXPECT_FALSE(w.holds(101));
+    w.stop();
+    w.start();
+    w.advance(3 * kMinuteNs);
+    EXPECT_FALSE(w.holds(101));
+    EXPECT_EQ(w.account(101)["disabled"], true);
+    EXPECT_TRUE(w.holds(102));
+    EXPECT_EQ(w.cmd("enable", "strategy:3").status, 200u);
+    ASSERT_TRUE(w.advance_until([&] { return w.holds(101); }));
+
+    EXPECT_EQ(w.cmd("reduce-only", "venue:binance_um").status, 200u);
+    w.advance(kMinuteNs);
+    EXPECT_EQ(w.account(102)["state"], "reduce_only");
+    EXPECT_EQ(w.cmd("resume", "venue:binance_um").status, 200u);
+    EXPECT_EQ(w.cmd("halt", "all").status, 200u);
+    w.advance(kMinuteNs);
+    EXPECT_EQ(w.account(101)["state"], "halted");
+    EXPECT_EQ(w.account(102)["state"], "halted");
+    w.stop();
+    EXPECT_FALSE(w.events("admin_cmd").empty());
+    w.check_replays();
+}
+
+TEST(EndToEnd, AdminRefusesWrongScopesAndForeignRequests) {
+    World w;
+    w.strategy(3, 101, constant_strategy(0.5));
+    w.start();
+    w.advance(kMinuteNs);
+    for (const auto& [cmd, scope] : std::vector<std::pair<std::string, std::string>>{
+             {"halt", "strategy:9"}, // 没有这个策略
+             {"halt", "account:3"},  // 策略号写成了账户号
+             {"halt", "strategy:"},
+             {"halt", "strategy:3x"},
+             {"halt", "strategy:0"},
+             {"halt", "strategy:4294967299"}, // 截断成 3 就停错了
+             {"halt", "venue:okx"},
+             {"halt", "venue:hyperliquid"}, // 有这个场所，但没有账户在上面
+             {"halt", ""},
+             {"disable", "all"},
+             {"enable", "account:101"},
+             {"stop", "all"}})
+        EXPECT_EQ(w.cmd(cmd, scope).status, 400u) << cmd << " " << scope;
+    for (const char* body : {"", "[]", "{", R"({"cmd":"halt"})", R"({"cmd":1,"scope":"all"})",
+                             R"({"cmd":"halt","scope":"all","x":1})"})
+        EXPECT_EQ(w.http("POST", "/cmd", body).status, 400u) << body;
+    const std::string halt = R"({"cmd":"halt","scope":"all"})";
+    EXPECT_EQ(w.http("POST", "/cmd", halt, {{"Host", "evil.example:80"}}).status, 403u);
+    EXPECT_EQ(w.http("GET", "/state", "", {{"Host", "evil.example"}}).status, 403u);
+    EXPECT_EQ(w.http("POST", "/cmd", halt, {{"Origin", "http://127.0.0.1"}}).status, 403u);
+    EXPECT_EQ(w.http("POST", "/cmd", halt, {{"Content-Type", "text/plain"}}).status, 415u);
+    EXPECT_EQ(w.http("GET", "/cmd").status, 405u);
+    EXPECT_EQ(w.http("OPTIONS", "/cmd").status, 405u); // 跨站预检得不到放行
+    EXPECT_EQ(w.http("POST", "/state", halt).status, 405u);
+    EXPECT_EQ(w.http("GET", "/").status, 404u);
+    w.advance(kMinuteNs);
+    EXPECT_EQ(w.account(101)["state"], "active"); // 上面没有一条生效
+}
+
+// 两个场所的指标接在同一页里。
+TEST(EndToEnd, MetricsPageIsValidWithTwoVenues) {
+    World w;
+    json ref = json::parse(read_all((w.root / "refdata.json").string()));
+    json third = ref["instruments"][0];
+    third["id"] = 3;
+    third["venue"] = "hyperliquid";
+    third["symbol"] = "BTC";
+    ref["instruments"].push_back(third);
+    put(w.root / "refdata.json", ref.dump());
+    w.config["venues"].push_back({{"name", "hyperliquid"}, {"gateway", "fake"}});
+    w.strategy(3, 101, constant_strategy(0.5));
+    w.start();
+    w.advance(kMinuteNs);
+    ASSERT_EQ(w.fakes.size(), 2u);
+
+    const std::string m = w.http("GET", "/metrics").body;
+    for (const char* want :
+         {"quant_trader_heartbeat_age_seconds{thread=\"core\"} ",
+          "quant_trader_heartbeat_age_seconds{thread=\"io-binance_um\"} ",
+          "quant_trader_queue_depth{from=\"strategy\",to=\"core\"} 0",
+          "quant_trader_queue_dropped_total{from=\"io-binance_um\",to=\"recorder\"} 0",
+          "quant_trader_latency_seconds_count{stage=\"core_to_gateway\"} ",
+          "quant_trader_circuit{account=\"101\",strategy=\"3\"} 0",
+          "quant_gateway_commands_total{venue=\"binance_um\"} 0",
+          "quant_gateway_commands_total{venue=\"hyperliquid\"} 0",
+          "quant_trader_orders_total{account=\"101\",strategy=\"3\"} "})
+        EXPECT_NE(m.find(want), std::string::npos) << want;
+    // 每个指标的 TYPE 只能出现一次，否则 Prometheus 整页都不收
+    std::set<std::string> types;
+    std::istringstream lines(m);
+    for (std::string line; std::getline(lines, line);)
+        if (line.starts_with("# TYPE "))
+            EXPECT_TRUE(types.insert(line.substr(7, line.find(' ', 7) - 7)).second) << line;
+}
+
+// ---- 策略目录 ----
+
+TEST(EndToEnd, StrategiesComeAndGoWhileRunning) {
+    World w;
+    w.start();
+    w.advance(kMinuteNs);
+    EXPECT_TRUE(w.account(101).is_null());
+    w.strategy(3, 101, constant_strategy(0.5));
+    ASSERT_TRUE(w.advance_until([&] { return w.holds(101); }));
+    w.remove_strategy(3); // 目录没了：先平仓，平完才卸载
+    ASSERT_TRUE(w.advance_until([&] { return w.account(101).is_null(); }));
+    EXPECT_TRUE(w.saved_paper(101)["positions"].empty());
+    w.strategy(3, 101, constant_strategy(-0.5)); // 同一个号再来，从零持仓开始
+    ASSERT_TRUE(w.advance_until([&] { return w.holds(101); }));
+    EXPECT_LT(std::stod(w.position(101)), 0);
+    w.stop();
+    EXPECT_EQ(w.events("strategy_loaded").size(), 2u);
+    EXPECT_EQ(w.events("strategy_unloaded").size(), 1u);
+    w.check_replays();
+}
+
+// 清单变了（换账户、换模块）：先平仓，再按新的加载。旧账户不能留在任何地方。
+TEST(EndToEnd, ChangedManifestMovesTheStrategy) {
+    World w;
+    w.strategy(3, 101, constant_strategy(0.5));
+    w.start();
+    ASSERT_TRUE(w.advance_until([&] { return w.holds(101); }));
+    w.strategy(3, 102, constant_strategy(0.5)); // 换账户
+    ASSERT_TRUE(w.advance_until([&] { return w.holds(102); }));
+    EXPECT_TRUE(w.account(101).is_null());
+    EXPECT_TRUE(w.saved_paper(101)["positions"].empty());
+    w.strategy(3, 102, constant_strategy(-0.5)); // 换模块
+    ASSERT_TRUE(w.advance_until([&] {
+        const std::string p = w.position(102);
+        return !p.empty() && std::stod(p) < 0;
+    }));
+    w.remove_strategy(3);
+    ASSERT_TRUE(w.advance_until([&] { return w.account(102).is_null(); }));
+    EXPECT_TRUE(w.saved_paper(102)["positions"].empty());
+    EXPECT_EQ(w.http("GET", "/metrics").body.find("account=\"102\""), std::string::npos);
+    for (const char* scope : {"account:101", "account:102", "strategy:3"})
+        EXPECT_EQ(w.cmd("halt", scope).status, 400u) << scope;
+    w.stop();
+    EXPECT_EQ(w.events("strategy_loaded").size(), 3u);
+    EXPECT_EQ(w.events("strategy_unloaded").size(), 3u);
+    w.check_replays();
+}
+
+TEST(EndToEnd, AnAccountServesOnlyOneStrategy) {
+    World w;
+    w.strategy(3, 101, constant_strategy(0.5));
+    w.strategy(4, 101, constant_strategy(-0.5));
+    w.start();
+    ASSERT_TRUE(w.advance_until([&] { return w.holds(101); }));
+    w.advance(2 * kMinuteNs);
+    EXPECT_EQ(w.account(101)["strategy_id"], 3);
+    EXPECT_GT(std::stod(w.position(101)), 0);
+    w.stop();
+    const auto refused = w.events("strategy_rejected");
+    ASSERT_EQ(refused.size(), 1u);
+    EXPECT_EQ(refused[0]["scope"], "strategy:4");
+}
+
+// 历史不够预热的策略照样跑（目标由它自己决定给不给），但要说出来。
+TEST(EndToEnd, ShortHistoryIsReported) {
+    World w; // 只补一小时，种子策略要 168 小时
+    w.strategy(3, 101, bytes_of(QUANT_SEED_WASM));
+    w.start();
+    w.advance(2 * kMinuteNs);
+    w.stop();
+    const auto told = w.events("short_history");
+    ASSERT_EQ(told.size(), 1u);
+    EXPECT_EQ(told[0]["detail"]["need_minutes"], 168 * 60);
+    EXPECT_LE(told[0]["detail"]["have_minutes"].get<int>(), 61);
+}
+
+TEST(EndToEnd, ManifestThatDisagreesWithTheModuleIsNotRun) {
+    World w;
+    w.strategy(3, 101, constant_strategy(0.5, 1), {1, 2}); // 模块只声明了品种 1
+    w.start();
+    w.advance(3 * kMinuteNs);
+    EXPECT_TRUE(w.account(101).is_null());
+    w.stop();
+    EXPECT_EQ(w.events("strategy_rejected").size(), 1u); // 每分钟扫一遍，但同样的话只说一次
+}
+
+// 实盘账户要写 mode=live，要有签名；签名一过期就平仓下线，而且记一笔降级让同步程序带回去。
+TEST(EndToEnd, LiveAccountIsFlattenedWhenItsApprovalExpires) {
+    World w;
+    w.config["accounts"][0] = {{"account_id", 101},
+                               {"venue", "binance_um"},
+                               {"mode", "live"},
+                               {"gateway", json::object()}};
+    const std::int64_t expires = kNoon + 6 * kMinuteNs + 10 * kSecondNs;
+    w.strategy(3, 101, constant_strategy(0.5), {1}, true, expires);
+    w.start();
+    ASSERT_TRUE(w.advance_until([&] { return !w.fake->received().empty(); }));
+    w.advance(kNoon + 5 * kMinuteNs - *w.now);
+    EXPECT_FALSE(w.account(101).is_null());
+    w.advance(4 * kMinuteNs);
+    EXPECT_TRUE(w.account(101).is_null());
+    w.stop();
+    EXPECT_FALSE(fs::is_empty(w.root / "strategies/demotions"));
+    w.check_replays();
+}
+
+// 续签在过期前 20 秒同步过来，而下一次扫描在过期之后。不能拿旧签名的期限把它平掉。
+TEST(EndToEnd, RenewalBetweenTwoScansIsHonoured) {
+    World w;
+    w.config["accounts"][0] = {{"account_id", 101},
+                               {"venue", "binance_um"},
+                               {"mode", "live"},
+                               {"gateway", json::object()}};
+    w.strategy(3, 101, constant_strategy(0.5), {1}, true, kNoon + 6 * kMinuteNs + 30 * kSecondNs);
+    w.start();
+    w.advance(kNoon + 6 * kMinuteNs + 10 * kSecondNs - *w.now);
+    w.strategy(3, 101, constant_strategy(0.5), {1}, true, *w.now + 90 * kDay);
+    w.advance(5 * kMinuteNs);
+    EXPECT_FALSE(w.account(101).is_null());
+    EXPECT_EQ(w.account(101)["state"], "active");
+    w.stop();
+    EXPECT_TRUE(fs::is_empty(w.root / "strategies/demotions"));
+    EXPECT_TRUE(w.events("strategy_retiring").empty());
+    EXPECT_TRUE(w.events("strategy_rejected").empty());
+}

@@ -591,3 +591,60 @@ TEST(Pool, CannotShareOneCashAccountWithPerps) {
     Instrument both[] = {btc(), weth()};
     EXPECT_THROW(Sim(both, {}), std::invalid_argument);
 }
+
+// ---- 实时盘口（模拟盘） ----
+
+TEST(Quote, IocFillsAtTheOtherSidePlusSlippage) {
+    Fixture f;
+    f.sim.on_quote(1, {px("50000.0"), px("50000.1")}, 5, f.out);
+    f.sim.submit(order(1, Side::Buy, OrderKind::Ioc, "50100.0", "0.010"), 6, f.out);
+    f.take();
+    f.sim.on_quote(1, f.sim.bbo(1), 6, f.out);
+    auto r = f.take();
+    ASSERT_EQ(r.size(), 1u);
+    EXPECT_EQ(r[0].status, OrderStatus::Filled);
+    EXPECT_FALSE(r[0].is_maker);
+    EXPECT_EQ(r[0].ts_ns, 6);
+    EXPECT_EQ(r[0].fill_price, px("50010.2")); // 50000.1 × 1.0002 = 50010.10002，往贵的方向取整
+    // 保护价不够：不成交
+    f.sim.submit(order(2, Side::Buy, OrderKind::Ioc, "50010.1", "0.010"), 7, f.out);
+    f.take();
+    f.sim.on_quote(1, f.sim.bbo(1), 7, f.out);
+    EXPECT_EQ(f.take().at(0).status, OrderStatus::Canceled);
+    EXPECT_EQ(f.sim.position(1), qty("0.010"));
+}
+
+TEST(Quote, RestingOrderNeedsThePriceToGoThrough) {
+    Fixture f;
+    f.sim.on_quote(1, {px("50000.0"), px("50000.1")}, 5, f.out);
+    f.sim.submit(order(1, Side::Buy, OrderKind::PostOnly, "50000.0", "0.010"), 6, f.out);
+    f.take();
+    f.sim.on_quote(1, {px("49999.9"), px("50000.0")}, 7, f.out); // 只碰到
+    EXPECT_TRUE(f.take().empty());
+    f.sim.on_quote(1, {px("49999.8"), px("49999.9")}, 8, f.out); // 越过去了
+    auto r = f.take();
+    ASSERT_EQ(r.size(), 1u);
+    EXPECT_TRUE(r[0].is_maker);
+    EXPECT_EQ(r[0].fill_price, px("50000.0")); // 按挂单价，不占更好的价
+    f.sim.submit(order(2, Side::Sell, OrderKind::PostOnly, "49999.8", "0.010"), 9, f.out);
+    EXPECT_EQ(f.take().at(0).reason, RejectReason::WouldCross); // 按实时盘口判断
+}
+
+TEST(Quote, RestoreBringsBackMoneyPositionsAndMark) {
+    Fixture f;
+    f.sim.set_mark(1, px("50000.0"));
+    f.sim.on_quote(1, {px("50000.0"), px("50000.1")}, 5, f.out);
+    f.sim.submit(order(1, Side::Sell, OrderKind::Ioc, "49000.0", "0.010"), 6, f.out);
+    f.sim.on_quote(1, f.sim.bbo(1), 6, f.out);
+    f.sim.on_funding(1, 10'000, px("50000.0"));
+    Fixture g;
+    std::vector<Sim::Holding> held{{1, f.sim.position(1), f.sim.mark(1)}};
+    g.sim.restore(f.sim.cash(), f.sim.fees_paid(), f.sim.funding_paid(), held);
+    EXPECT_EQ(g.sim.equity(), f.sim.equity());
+    EXPECT_EQ(g.sim.fees_paid(), f.sim.fees_paid());
+    EXPECT_EQ(g.sim.funding_paid(), f.sim.funding_paid());
+    held[0].instrument_id = 9;
+    EXPECT_THROW(g.sim.restore(0, 0, 0, held), std::invalid_argument);
+    // 结算消息晚到：按当时的持仓计，不是现在的
+    EXPECT_EQ(g.sim.on_funding(1, 10'000, px("50000.0"), 0), 0);
+}

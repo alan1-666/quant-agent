@@ -484,6 +484,71 @@ TEST(Targets, OlderThanTheOneAlreadyExecutedAreDropped) {
     EXPECT_EQ(r.rt().counters().late_targets, 1u);
 }
 
+// 只在变化时才输出的策略：离场那一句晚到了，它不会再说第二遍。
+TEST(Targets, AMissedChangeIsAppliedOnceTheStrategyHasCaughtUp) {
+    Rig r;
+    r.boot({{1, 100}});
+    r.target(0.5);
+    EXPECT_EQ(r.count(CmdKind::New), 0u); // 已经到位
+    r.now += 5 * kMin;
+    r.market();
+    r.target(0.9, r.now - 4 * kMin);
+    r.target(0.0, r.now - 3 * kMin);
+    r.tick(kSec);
+    EXPECT_EQ(r.count(CmdKind::New), 0u); // 太晚的不按它下单：后面可能还有话没说完
+    EXPECT_EQ(r.rt().counters().late_targets, 2u);
+    r.desk.on(StrategyStatus{.ts = r.now, .strategy_id = 7, .state = StrategyStatus::State::Loaded},
+              r.out);
+    const auto o = r.new_order();
+    EXPECT_EQ(o.side, Side::Sell);
+    EXPECT_EQ(o.qty, 100);
+}
+
+TEST(Targets, AMissedChangeRidesAlongWithTheNextGroup) {
+    Rig r(account(7, 3, {perp(1), perp(2)}));
+    r.market(500'000, 2);
+    r.boot({{1, 40}, {2, 40}});
+    auto send = [&](std::uint32_t id, double w, std::int64_t bar) {
+        r.desk.on(
+            TargetWeight{
+                .bar_close_ns = bar, .strategy_id = 7, .instrument_id = id, .n = 1, .weight = w},
+            r.out);
+    };
+    send(2, 0.0, r.now - 2 * kMin);
+    EXPECT_EQ(r.count(CmdKind::New), 0u);
+    send(1, 0.2, r.now); // 只说了品种 1，它已经到位
+    EXPECT_EQ(r.new_order().instrument_id, 2u);
+
+    // 出错之后重新加载的是新实例，不记得以前说过什么
+    r.now += kMin;
+    send(1, 0.0, r.now - 2 * kMin + 1);
+    for (auto state : {StrategyStatus::State::Trapped, StrategyStatus::State::Loaded})
+        r.desk.on(StrategyStatus{.ts = r.now, .strategy_id = 7, .state = state}, r.out);
+    r.admin(AdminCmd::Kind::Resume, Scope::Strategy, 7);
+    r.tick(kSec);
+    EXPECT_EQ(r.count(CmdKind::New), 0u);
+}
+
+// 还没有行情，先来的一组等着。后来的一组只提了另一个品种，不能把前面那组冲掉。
+TEST(Targets, AWaitingGroupIsNotLostWhenAnotherArrives) {
+    Rig r(account(7, 3, {perp(1), perp(2)}));
+    r.desk.start(r.now, r.out);
+    r.tick(2 * kSec);
+    r.snapshot({});
+    r.take();
+    for (std::uint32_t id : {1u, 2u})
+        r.desk.on(TargetWeight{.bar_close_ns = r.now + id,
+                               .strategy_id = 7,
+                               .instrument_id = id,
+                               .n = 1,
+                               .weight = 0.2},
+                  r.out);
+    r.market(500'000, 1);
+    r.market(500'000, 2);
+    r.tick(kSec);
+    EXPECT_EQ(r.count(CmdKind::New), 2u);
+}
+
 TEST(Targets, WaitForMarketDataInsteadOfVanishing) {
     Rig r;
     r.desk.start(r.now, r.out);
@@ -810,6 +875,44 @@ TEST(Live, EquityFollowsMarksAndFillsBetweenSnapshots) {
     EXPECT_EQ(r.rt().equity(), 10'008 * kUsd + kUsd / 100);
     r.market(600'000); // 空仓：价格怎么动都没关系
     EXPECT_EQ(r.rt().equity(), 10'008 * kUsd + kUsd / 100);
+}
+
+// 结算消息晚几分钟才到，里面的 mark 是结算那一刻的，不是现在的价格。
+TEST(Live, ASettlementDoesNotMoveTheMarkBack) {
+    Rig r;
+    r.boot({{1, 200}});
+    r.target(1.0);
+    r.take();
+    r.now += kMin;
+    r.market(560'000);
+    r.tick();
+    const Money equity = r.rt().equity();
+    EXPECT_EQ(equity, 11'200 * kUsd);
+    r.now += kMin;
+    r.desk.on(Funding{.recv_ts = r.now,
+                      .instrument_id = 1,
+                      .settled = 1,
+                      .mark = 500'000,
+                      .rate = 10'000,
+                      .next_ns = r.now - 5 * kMin},
+              r.out);
+    r.tick(kSec);
+    EXPECT_EQ(r.rt().equity(), equity);
+    EXPECT_EQ(r.state(), CircuitState::Active);
+    // 后加的账户补到的也得是标记价格
+    r.desk.add(account(8, 4), r.now, r.out);
+    r.tick(2 * kSec);
+    EXPECT_EQ(r.desk.accounts()[1]->oms().state(), CircuitState::Halted); // 还在恢复
+    const auto id = static_cast<std::int64_t>(r.take(CmdKind::Snapshot).back().order.cl_id);
+    r.desk.on(AccountState{.recv_ts = r.now, .snapshot_id = id, .account_id = 4, .n_positions = 1},
+              r.out);
+    r.desk.on(PositionState{.recv_ts = r.now,
+                            .snapshot_id = id,
+                            .account_id = 4,
+                            .instrument_id = 1,
+                            .position = 100},
+              r.out);
+    EXPECT_NEAR(r.desk.accounts()[1]->oms().position_weight(1), 0.56, 1e-9);
 }
 
 TEST(Live, DayLossThenDrawdown) {
@@ -1235,6 +1338,171 @@ TEST(Desk, RejectsConfigsThatCannotBeSafe) {
     bad([](AccountConfig& a) { a.risk.day_loss.limit = 0; });
     EXPECT_THROW(Desk({account(1, 11), account(1, 12)}), std::invalid_argument);
     EXPECT_THROW(Desk({account(1, 11), account(2, 11)}), std::invalid_argument);
+}
+
+// ---- 停用、下线、运行中加账户 ----
+
+TEST(Offline, DisableFlattensDropsTheOldTargetAndEnableWaitsForANewOne) {
+    Rig r;
+    r.boot({{1, 40}});
+    r.target(0.5); // 目标 100，已有 40
+    auto open = r.new_order();
+    r.report(open, OrderStatus::New);
+    r.admin(AdminCmd::Kind::DisableStrategy, Scope::Strategy, 7);
+    EXPECT_EQ(r.count(CmdKind::Cancel), 1u); // 加仓的挂单先撤
+    r.report(open, OrderStatus::Canceled);
+    auto flat = r.new_order();
+    EXPECT_EQ(flat.side, Side::Sell);
+    EXPECT_EQ(flat.kind, OrderKind::Ioc);
+    EXPECT_EQ(flat.qty, 40);
+    r.report(flat, OrderStatus::Filled, 40);
+    EXPECT_EQ(r.position(), 0);
+    EXPECT_TRUE(r.rt().disabled());
+    EXPECT_FALSE(r.rt().retired()); // 停用不是下线，账户还在
+
+    r.now += kMin;
+    r.market();
+    r.target(0.5); // 停用期间的目标不收
+    r.tick(100 * kMs);
+    EXPECT_EQ(r.count(CmdKind::New), 0u);
+    r.admin(AdminCmd::Kind::EnableStrategy, Scope::Strategy, 7);
+    r.tick(100 * kMs);
+    EXPECT_EQ(r.count(CmdKind::New), 0u); // 旧目标不会复活
+    r.target(0.2, r.now + 1);
+    EXPECT_EQ(r.new_order().qty, 40);
+}
+
+TEST(Offline, DisabledSurvivesARestartAndBeatsAHalt) {
+    auto a = account(7, 3);
+    a.disabled = true;
+    Rig r(a);
+    r.boot({{1, 40}});
+    r.admin(AdminCmd::Kind::Halt, Scope::Strategy, 7);
+    r.tick(100 * kMs);
+    EXPECT_EQ(r.state(), CircuitState::Flatten);
+}
+
+TEST(Offline, EnableNeedsAStrategyScope) {
+    Rig r;
+    r.boot();
+    r.admin(AdminCmd::Kind::DisableStrategy, Scope::Account, 3);
+    EXPECT_EQ(r.desk.bad_admin_cmds(), 1u);
+    EXPECT_FALSE(r.rt().disabled());
+}
+
+TEST(Offline, UnloadedLeavesOnlyAfterThePositionIsGone) {
+    Rig r;
+    r.boot({{1, 40}});
+    r.target(0.2);
+    r.take();
+    r.desk.on(
+        StrategyStatus{.ts = r.now, .strategy_id = 7, .state = StrategyStatus::State::Unloaded},
+        r.out);
+    auto flat = r.new_order();
+    EXPECT_EQ(flat.qty, 40);
+    EXPECT_EQ(r.desk.accounts().size(), 1u);
+    EXPECT_TRUE(r.desk.take_unloaded().empty());
+    r.report(flat, OrderStatus::Filled, 40);
+    EXPECT_TRUE(r.desk.accounts().empty());
+    const auto gone = r.desk.take_unloaded();
+    ASSERT_EQ(gone.size(), 1u);
+    EXPECT_EQ(gone[0].strategy_id, 7u);
+    EXPECT_EQ(gone[0].account_id, 3u);
+    EXPECT_TRUE(gone[0].leftovers.empty());
+    EXPECT_EQ(r.desk.circuits().effective(Venue::BinanceUm, 3, 7), CircuitState::Active);
+
+    // 同一个号可以再来，从头走一遍恢复
+    r.desk.add(account(7, 3), r.now, r.out);
+    EXPECT_EQ(r.count(CmdKind::CancelAll), 1u);
+    EXPECT_EQ(r.rt().phase(), Phase::Reconciling);
+}
+
+TEST(Offline, UnloadedBeforeTheSnapshotStillWaitsForIt) {
+    Rig r;
+    r.desk.start(r.now, r.out);
+    r.market();
+    r.desk.on(
+        StrategyStatus{.ts = r.now, .strategy_id = 7, .state = StrategyStatus::State::Unloaded},
+        r.out);
+    EXPECT_EQ(r.desk.accounts().size(), 1u); // 还不知道有没有持仓，不能走
+    r.tick(2 * kSec);
+    r.snapshot({{1, 40}});
+    auto flat = r.new_order();
+    r.report(flat, OrderStatus::Filled, 40);
+    EXPECT_TRUE(r.desk.accounts().empty());
+}
+
+// 场所正断着的时候加进来：不能以为撤单已经送到了。行情也要补给它，不然要等下一条才能下单。
+TEST(Offline, AnAccountAddedLaterKnowsWhatHappenedBefore) {
+    Desk d({});
+    std::vector<GatewayCmd> out;
+    auto venue = [&](MdStatus::State s, std::int64_t at) {
+        d.on(MdStatus{.recv_ts = at, .venue = Venue::BinanceUm, .state = s}, out);
+    };
+    d.on(Bbo{.recv_ts = kT0, .instrument_id = 1, .bid = 499'999, .ask = 500'001}, out);
+    d.on(Funding{.recv_ts = kT0, .instrument_id = 1, .mark = 500'000}, out);
+    venue(MdStatus::State::Unavailable, kT0);
+    d.add(account(7, 3), kT0, out);
+    d.on(Tick{kT0 + 5 * kSec}, out);
+    EXPECT_TRUE(out.empty());
+    venue(MdStatus::State::Ok, kT0 + 6 * kSec);
+    ASSERT_EQ(out.size(), 1u);
+    EXPECT_EQ(out[0].kind, CmdKind::CancelAll);
+    d.on(Tick{kT0 + 8 * kSec}, out);
+    ASSERT_EQ(out.back().kind, CmdKind::Snapshot);
+    d.on(AccountState{.recv_ts = kT0 + 8 * kSec,
+                      .snapshot_id = static_cast<std::int64_t>(out.back().order.cl_id),
+                      .account_id = 3,
+                      .equity = 10'000 * kUsd},
+         out);
+    out.clear();
+    d.on(TargetWeight{.bar_close_ns = kT0 + 8 * kSec,
+                      .strategy_id = 7,
+                      .instrument_id = 1,
+                      .n = 1,
+                      .weight = 0.2},
+         out);
+    ASSERT_EQ(out.size(), 1u);
+    EXPECT_EQ(out[0].order.qty, 40);
+    EXPECT_THROW(d.add(account(7, 4), kT0, out), std::invalid_argument);
+    EXPECT_THROW(d.add(account(8, 3), kT0, out), std::invalid_argument);
+    EXPECT_TRUE(d.has(Scope::All, 0));
+}
+
+// 剩下的零头交易所不收，账户照样让出来。下一个策略不交易这个品种时，不能把它当成来路不明的仓位。
+TEST(Offline, LeftoversTooSmallToCloseDoNotLockTheNextStrategy) {
+    Rig r;
+    r.boot({{1, 1}}); // 50 美元，最小名义是 100
+    r.desk.on(
+        StrategyStatus{.ts = r.now, .strategy_id = 7, .state = StrategyStatus::State::Unloaded},
+        r.out);
+    auto gone = r.desk.take_unloaded();
+    ASSERT_EQ(gone.size(), 1u);
+    EXPECT_EQ(gone[0].leftovers, (std::map<std::uint32_t, std::int64_t>{{1, 1}}));
+
+    auto next = account(8, 3, {perp(2)});
+    next.leftovers = gone[0].leftovers;
+    r.desk.add(next, r.now, r.out);
+    r.market(500'000, 2);
+    r.tick(2 * kSec);
+    r.snapshot({{1, 1}});
+    r.sync({{1, 1}});
+    EXPECT_EQ(r.rt().phase(), Phase::WaitingTarget);
+    EXPECT_EQ(r.state(), CircuitState::ReduceOnly); // 在等第一个目标，不是停机
+    // 它也下线了，零头还在，要接着往下传
+    r.desk.on(
+        StrategyStatus{.ts = r.now, .strategy_id = 8, .state = StrategyStatus::State::Unloaded},
+        r.out);
+    gone = r.desk.take_unloaded();
+    ASSERT_EQ(gone.size(), 1u);
+    EXPECT_EQ(gone[0].leftovers, (std::map<std::uint32_t, std::int64_t>{{1, 1}}));
+
+    // 多了一点就不是那个零头了
+    r.desk.add(next, r.now, r.out);
+    r.tick(2 * kSec);
+    r.snapshot({{1, 2}});
+    r.tick(kSec);
+    EXPECT_EQ(r.state(), CircuitState::Halted);
 }
 
 // ---- 随机事件序列 ----
