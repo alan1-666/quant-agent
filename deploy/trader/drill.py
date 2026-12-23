@@ -133,6 +133,11 @@ class Trader:
         until("接管完", lambda: self.account().get("phase", "reconciling") != "reconciling", 30)
         return self
 
+    def saved(self, scope_id: int) -> None:
+        """熔断先生效、下一个 10 毫秒节拍才存盘。要演练的是「存下的不丢」，所以等落盘了再杀。"""
+        path = self.root / "state/state.json"
+        until("熔断存盘", lambda: any(c["id"] == scope_id for c in json.loads(path.read_text())["circuits"]), 5)  # fmt: skip
+
     def position(self, account: int = 101) -> str:
         """持仓，没有或者是 0 都返回空串。"""
         held = [p["position"] for p in self.state()["positions"] if p["account_id"] == account]
@@ -179,8 +184,7 @@ def kill(root: Path) -> str:
         held = until("有持仓", t.start().position)
         t.cmd("halt", "account:101")
         until("停机生效", lambda: t.account()["state"] == "halted", 5)
-        # 熔断是 admin 线程异步存盘的。演练的是「已经存下的不丢」，所以等它落盘再杀
-        until("停机存盘", lambda: "101" in json.dumps(json.loads((root / "state/state.json").read_text())), 5)  # fmt: skip
+        t.saved(101)
         check(t.stop(signal.SIGKILL) == -signal.SIGKILL, "没被杀掉")
         begin = time.monotonic()
         t.start()
@@ -225,9 +229,10 @@ def rule(reason: str, state: str, **account) -> Callable:
             t.start()
             c = until(f"触发 {reason}", lambda: next((c for c in t.state()["circuits"] if c["reason"] == reason), None))  # fmt: skip
             check(c["latched"] == state, f"应该锁在 {state}，实际是 {c}")
+            t.saved(int(c["scope"].split(":")[1]))
             t.stop(signal.SIGKILL)
             t.start()
-            check(any(c["latched"] == state for c in t.state()["circuits"]), "重启后熔断没了")
+            until("重启后熔断还在", lambda: any(c["latched"] == state for c in t.state()["circuits"]), 5)  # fmt: skip
             return f"{c['scope']} 锁在 {state}，原因 {reason}；重启后还锁着"
 
     return run
