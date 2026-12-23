@@ -1,10 +1,19 @@
 """python -m research.gates [--no-lockbox] [候选编号 …]    不写编号就把所有候选跑一遍。输出给人看，含锁箱结果。
 
 --no-lockbox：只跑到第二道门。写策略的模型见过锁箱那段行情时用。
+
+python -m research.gates start-paper 候选 --account 101 --instruments 1,2 [--capital 10000] [--leverage 1]
+    过了门 4 的候选进模拟盘
+python -m research.gates paper [候选编号 …]
+    门 5：模拟盘和同期回测比。不写编号就查所有在模拟盘的
 """
 
+import argparse
+import json
 import sys
+import time
 
+from research.gates import paper
 from research.gates.gates import run_all, run_gates
 from research.mcp_server.server import Config
 from research.registry import store
@@ -26,9 +35,41 @@ def describe(candidate_id: int, results: list[dict]) -> str:
     return head + f"停在门 {last['gate']}（{NAMES[last['gate']]}）\n{why}"
 
 
+def start_paper(cfg: Config, conn, argv: list[str]) -> None:
+    parser = argparse.ArgumentParser(prog="python -m research.gates start-paper")
+    parser.add_argument("candidate", type=int)
+    parser.add_argument("--account", type=int, required=True, help="交易机上的模拟账户")
+    parser.add_argument(
+        "--instruments", required=True, help="品种编号，逗号隔开，要和策略声明的一致"
+    )
+    parser.add_argument("--capital", type=int, default=10_000, help="整数美元")
+    parser.add_argument("--leverage", type=int, default=1, help="整数倍")
+    a = parser.parse_args(argv)
+    ids = sorted({int(i) for i in a.instruments.split(",")})
+    known = {i["id"] for i in json.loads(cfg.refdata.read_text())["instruments"]}
+    if unknown := set(ids) - known:
+        raise SystemExit(f"{cfg.refdata.name} 里没有这些品种编号：{sorted(unknown)}")
+    strategy = store.start_paper(
+        conn, a.candidate, account_id=a.account, capital=a.capital * 10**8, leverage_bp=a.leverage * 10_000, instruments=ids,
+    )  # fmt: skip
+    print(f"候选 {a.candidate} 进模拟盘，策略号 {strategy}")
+
+
 def main() -> None:
     cfg = Config.from_env()
     args = sys.argv[1:]
+    if args and args[0] in ("start-paper", "paper"):
+        with store.connect(cfg.database_url) as conn:
+            store.init_schema(conn)
+            if args[0] == "start-paper":
+                return start_paper(cfg, conn, args[1:])
+            ids = [int(a) for a in args[1:]] or [
+                d["candidate_id"] for d in store.deployments(conn) if d["stage"] == "PAPER"
+            ]
+            for i in ids:
+                result = paper.run_paper_gate(cfg, conn, i, paper.aligned, time.time_ns())
+                print(paper.describe(i, result))
+            return
     last_gate = 2 if "--no-lockbox" in args else 4
     with store.connect(cfg.database_url) as conn:
         store.init_schema(conn)
