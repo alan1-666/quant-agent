@@ -7,7 +7,8 @@
 #   halt          停机：撤掉挂单，不再发单，持仓留着
 #   reduce-only   只许减仓
 #   flatten       平掉持仓，并且锁住不再开仓
-#   resume        放开前三个，还有风控规则触发的熔断
+#   resume        放开前三个，还有风控规则触发的熔断。只放开写明的那一级：锁在 account:101 的，
+#                 --scope all 放不开它。照 status「熔断」表里的范围一个个写。做完还有别的锁着会列出来，算没做成
 #   disable       停用一个策略。注意它会先平仓
 #   enable        重新启用，会重新加载策略模块
 #   trip          叫守护进程马上绕过 trader 撤单平仓，并锁住。trader 没反应时用
@@ -38,6 +39,32 @@ post() {
         { echo "没做成：127.0.0.1:$1 没有应答" >&2; exit 1; }
     [ "${out##*$'\n'}" = 200 ] || { echo "没做成：${out%%$'\n'*}" >&2; exit 1; }
     echo "已执行：$2"
+}
+
+# resume 只动写明的那一级。别的级还锁着、或者原因还在马上又锁上了，策略照样动不了，不能只说一句「已执行」
+still_locked() {
+    sleep 1 # 命令要排队，条件还在的话下一个节拍又会锁上。等它定下来再看
+    python3 - "$trader" "$scope" <<'PY'
+import json, sys, urllib.request
+
+port, scope = sys.argv[1:]
+try:
+    with urllib.request.urlopen(f"http://127.0.0.1:{port}/state", timeout=5) as r:
+        t = json.load(r)
+except OSError as e:
+    sys.exit(f"命令发出去了，但是问不到现在的状态，不知道放开没有：{e}")
+locked = {c["scope"]: c for c in t["circuits"] if c["latched"] != "active"}
+left = set()
+for a in t["accounts"] if locked else []:
+    levels = {"all", f"venue:{a['venue']}", f"account:{a['account_id']}", f"strategy:{a['strategy_id']}"}
+    if scope in levels:
+        left |= levels & locked.keys()
+if left:
+    print(f"没有全放开，{scope} 下面的策略还被这些锁着。每一条查清原因以后，照这个范围再 resume：", file=sys.stderr)
+    for s in sorted(left):
+        print(f"  --scope {s}    {locked[s]['latched']}，原因 {locked[s]['reason']}", file=sys.stderr)
+    sys.exit(1)
+PY
 }
 
 status() {
@@ -126,7 +153,7 @@ main() {
             flatten) confirm "${host:+在 $host 上}平掉 $scope 的全部持仓，并锁住不再开仓。" ;;
             disable) confirm "${host:+在 $host 上}停用 ${scope}。它的持仓会先平掉。" ;;
             trip) confirm "${host:+在 $host 上}让守护进程绕过 trader，撤掉 $scope 的全部挂单、平掉全部持仓，并锁住。" ;;
-            resume) confirm "${host:+在 $host 上}放开 $scope 的熔断，策略会重新开仓。先确认触发它的原因已经查清。" ;;
+            resume) confirm "${host:+在 $host 上}放开 $scope 这一级的熔断（锁在别的范围上的不动），策略会重新开仓。先确认触发它的原因已经查清。" ;;
             reset) confirm "${host:+在 $host 上}解开守护进程对 $scope 的锁，当日亏损从现在的权益重新算。先确认原因已经查清。" ;;
         esac
     fi
@@ -139,7 +166,10 @@ main() {
     case $cmd in
         status) status ;;
         trip | reset) post "$guard" "{\"cmd\":\"$cmd\",\"scope\":\"$scope\"}" ;;
-        *) post "$trader" "{\"cmd\":\"$cmd\",\"scope\":\"$scope\"}" ;;
+        *)
+            post "$trader" "{\"cmd\":\"$cmd\",\"scope\":\"$scope\"}"
+            [ "$cmd" != resume ] || still_locked
+            ;;
     esac
 }
 

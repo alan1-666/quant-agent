@@ -1,5 +1,5 @@
 [Unit]
-Description=把最近的事件变成指标，给告警用
+Description=把最近的事件和锁住的熔断变成指标，给告警用
 
 [Timer]
 OnCalendar=*-*-* *:*:25

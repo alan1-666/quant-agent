@@ -25,6 +25,8 @@
 | trader 反复起不来 | 把 `/etc/quant/trader.json` 改坏一个字段再重启，做完改回来 | 退出码 2，systemd 不再拉；半分钟后「trader 没有应答」响铃 | 没做 |
 | 杀守护进程 | `systemctl kill -s KILL quant-guard`。测试网上先 `qctl.sh trip` 再杀一次 | 几秒内起来；trader 照常；触发过的锁还在 | 没做 |
 | 重启整台机器 | `reboot` | 先对时再起守护进程和 trader，全部自己恢复 | 没做 |
+| 新版本起不来 | 模拟盘时，在一个分支上把 `quant-trader.service` 的 `ExecStart` 改错，部署 | 自动退回：程序、单元都是旧的，trader 重新接管，持仓不变；`/var/log/quant-activate.log` 里有原因 | 脚本流程在本机用假命令走过；真机没做 |
+| 换到一半断线 | 部署时一看到「换程序」就断掉自己电脑的网 | 交易机上接着做完。连上以后看 `/var/log/quant-activate.log`，最后一行是「换好了」或者「已经退回」 | 同上 |
 | 换版本、回滚 | 有持仓时 `deploy.sh`，再 `--rollback` | 先重启守护、后重启 trader；持仓不变，没有多出成交 | 脚本流程在本机用假命令走过；真机没做 |
 
 ## 网络和交易所
@@ -48,7 +50,7 @@ iptables -I OUTPUT -m owner --uid-owner quant-trader ! -o lo -j DROP
 | 演练 | 怎么做 | 期望看到 | 状态 |
 |---|---|---|---|
 | 时钟回拨 | `systemctl stop chrony; date -s '-10 seconds'`，看完 `systemctl start chrony` | trader 以退出码 3 退出，重启后撤单、按实际持仓接管 | 本机过了；真机没做 |
-| 磁盘快满 | `fallocate -l <大小> /var/lib/filler`，留 8 GB。做完删掉 | 录制停、交易照常；一小时内清理任务删旧录制；删完还不够就告警 | 本机验了「停录制、照常交易」；真机没做 |
+| 磁盘快满 | `fallocate -l <大小> /var/lib/filler`，留 8 GB。做完删掉 | 录制停、交易照常；一小时内清理任务从最旧的录制和旧的核心日志删起；删完还不够就告警，日志里写着正在写的那份占多少 | 本机验了「停录制、照常交易」；真机没做 |
 | 磁盘写满 | 不要在真机上做 | trader 写不了核心日志，退出，而且起不来，直到腾出空间；持仓不丢 | 本机过了（Mac 上的小磁盘镜像） |
 | 数据库断开 | `systemctl stop quant-db-tunnel`，15 分钟后再 `start` | 交易照常；十分钟后「后台任务一直失败」；接上以后一两分钟内补齐，行数对得上 | 本机过了；真机没做 |
 | 监控自己坏了 | `systemctl stop prometheus`，看完再 `start` | 只响「监控自己抓不到数据」一条，别的不跟着响 | 没做。Grafana 的行为只查过文档 |

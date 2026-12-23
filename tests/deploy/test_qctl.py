@@ -3,8 +3,10 @@
 import json
 import os
 import pty
+import re
 import subprocess
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
@@ -29,10 +31,12 @@ def guard():
             self.wfile.write((json.dumps(body, ensure_ascii=False) + "\n").encode())
 
         def do_GET(self):
-            self.answer(200, {"start_ns": 0, "now_ns": 36 * 10**11, "state_save_failing": False, "accounts": [ACCOUNT]})  # fmt: skip
+            # circuits 是给冒充 trader 的那两条测试的，真的守护进程没有
+            self.answer(200, {"start_ns": 0, "now_ns": 36 * 10**11, "state_save_failing": False, "accounts": [ACCOUNT], "circuits": server.circuits()})  # fmt: skip
 
         def do_POST(self):
             body = self.rfile.read(int(self.headers["Content-Length"])).decode()
+            server.asked = time.monotonic()
             server.got.append((self.path, self.headers["Content-Type"], body))
             ok = "999" not in body
             self.answer(200 if ok else 400, {"ok": True} if ok else {"error": "没有这个账户"})
@@ -41,7 +45,7 @@ def guard():
             pass
 
     server = HTTPServer(("127.0.0.1", 0), Handler)
-    server.got = []
+    server.got, server.circuits = [], lambda: []
     threading.Thread(target=server.serve_forever, daemon=True).start()
     yield server
     server.shutdown()
@@ -90,6 +94,39 @@ def test_every_command_reaches_the_real_trader(qctl, trader):
         r = qctl(cmd, "--scope", scope, "--yes", **port)
         assert r.returncode == 0, r.stderr
         until(f"{cmd} 生效", lambda: state() == want if want else state()[0] in free and not state()[1], 10)  # noqa: B023  # fmt: skip
+
+
+def test_resume_says_what_is_still_locked(qctl, trader):
+    """守护进程触发时锁的是账户，亏过头锁的是策略。resume 只放开写明的那一级，放错了级不能说「已执行」就完了。"""
+    port = {"QCTL_TRADER_PORT": str(trader.port)}
+    trader.cmd("halt", "account:101")
+    trader.cmd("reduce-only", "strategy:3")
+    until("两级都锁住", lambda: len([c for c in trader.state()["circuits"] if c["latched"] != "active"]) == 2, 10)  # fmt: skip
+    for scope, left in (("all", {"account:101", "strategy:3"}), ("strategy:3", {"account:101"}), ("account:101", set())):  # fmt: skip
+        r = qctl("resume", "--scope", scope, "--yes", **port)
+        assert set(re.findall(r"--scope (\S+)", r.stderr)) == left
+        assert r.returncode == (1 if left else 0), r.stderr
+        assert (trader.account()["state"] == "halted") == bool(left)
+
+
+def test_resume_that_locks_again_at_once_is_a_failure(qctl, tmp_path):
+    if not TRADER.exists():
+        pytest.skip("先编好 build/release")
+    with Trader(tmp_path, {"max_funds": "100"}) as t:  # 账户里的钱一直超过上限，放开就又锁上
+        t.deploy(3)
+        t.start()
+        until("锁住", lambda: any(c["reason"] == "wallet_funds" for c in t.state()["circuits"]), 30)
+        r = qctl("resume", "--scope", "account:101", "--yes", QCTL_TRADER_PORT=str(t.port))
+        assert r.returncode == 1 and "--scope account:101" in r.stderr and "wallet_funds" in r.stderr  # fmt: skip
+
+
+def test_resume_waits_before_it_looks(qctl, guard, monkeypatch):
+    """命令排着队，要过一会儿才又锁上。看得太早就会当成放开了。"""
+    monkeypatch.setitem(ACCOUNT, "strategy_id", 3)
+    lock = {"scope": "account:101", "latched": "halted", "reason": "manual"}
+    guard.circuits = lambda: [lock] if time.monotonic() > guard.asked + 0.5 else []
+    r = qctl("resume", "--scope", "account:101", "--yes", QCTL_TRADER_PORT=str(guard.server_port))
+    assert r.returncode == 1 and "--scope account:101" in r.stderr
 
 
 def test_a_refused_command_is_a_failure(qctl, trader, guard):

@@ -1,5 +1,6 @@
 """交易机的脚本和单元里，本机能查的部分。真的装上去要在交易机上验，见 docs/notes/trade-host.md 的检查单。"""
 
+import hashlib
 import json
 import os
 import re
@@ -9,7 +10,8 @@ from pathlib import Path
 
 import pytest
 
-from deploy.trader import cleanup, events
+from deploy.trader import cleanup, events, ready
+from deploy.trader.drill import TRADER, Trader, until
 
 REPO = Path(__file__).parents[2]
 HERE = REPO / "deploy/trader"
@@ -86,11 +88,14 @@ def test_timed_jobs(name):
         assert u["EnvironmentFile"] == ["/etc/quant/sync.env"] and u["IPAddressDeny"] == ["any"]
     else:
         script = command.split()[1].removeprefix("/opt/quant/app/")
-        assert (REPO / script).exists() and u["PrivateNetwork"] == ["yes"]
+        assert (REPO / script).exists()
+        # 清理不用联网，事件那个只问本机的 trader
+        assert (u["PrivateNetwork"] if name == "cleanup" else u["IPAddressDeny"]) == ["yes" if name == "cleanup" else "any"]  # fmt: skip
 
 
 def test_events_file_is_where_node_exporter_looks():
-    out = unit(SYSTEMD / "quant-events.service")["ExecStart"][0].split()[-1]
+    [*_, url, out] = unit(SYSTEMD / "quant-events.service")["ExecStart"][0].split()
+    assert url == "http://127.0.0.1:8088/state"
     [_, command] = unit(SYSTEMD / "prometheus-node-exporter.conf")["ExecStart"]
     assert f"--collector.textfile.directory={Path(out).parent}" in command and out.endswith(".prom")
 
@@ -182,6 +187,23 @@ def test_cleanup_makes_room_oldest_first_and_says_when_it_cannot(tmp_path, capsy
     assert not mid.exists() and new.exists() and "能删的都删了" in why  # 正在写的不动
 
 
+def test_cleanup_gives_up_old_core_logs_too(tmp_path):
+    """核心日志和录制长得一样快。只删录制的话，录制删光了，盘还是会被它写满。"""
+
+    def boot(start: int, age: float) -> list[Path]:
+        return [put(tmp_path / f"state/core-{start}.{x}", age, 100) for x in ("rec", "out", "accounts.jsonl")]  # fmt: skip
+
+    first, second, running = boot(100, 9), boot(200, 0.01), boot(300, 0)
+    record = put(tmp_path / "record/v/a.rec", 5, 100)
+    kept = lambda: [p for p in (*first, record, *second, *running) if p.exists()]  # noqa: E731
+    used = lambda: sum(p.stat().st_size for p in kept())  # noqa: E731
+    # 差一点够：只删最旧的那次启动，三个文件一起
+    assert cleanup.cleanup(tmp_path, NOW, free=lambda _: cleanup.MIN_FREE + 750 - used()) is None
+    assert kept() == [record, *second, *running]
+    why = cleanup.cleanup(tmp_path, NOW, free=lambda _: 0)
+    assert kept() == running and "重启 quant-trader" in why
+
+
 # ---- 事件 ----
 
 
@@ -222,16 +244,67 @@ def test_live_accounts_must_be_guarded(tmp_path, trader, guard, ok, said):
     assert (r.returncode == 0) == ok and r.stdout == said
 
 
+# ---- 换完以后，账户真的接管了吗 ----
+
+
+def test_ready_means_the_real_trader_has_taken_over(tmp_path):
+    """真的 trader 重启一次。就绪通知在策略加载之前就发了，那时候指标页里一个账户都没有，不能当成「都好了」。"""
+    if not TRADER.exists():
+        pytest.skip("先编好 build/release")
+    build = hashlib.sha256(TRADER.read_bytes()).hexdigest()
+    with Trader(tmp_path) as t:
+        config = json.loads((tmp_path / "trader.json").read_text())
+        check = lambda: ready.trader(t.http("metrics"), config, build)  # noqa: E731
+        t.deploy(3)
+        t.deploy(4, 102)
+        t.start().recovered()
+        t.stop()
+        t.start()
+        until("都接管完", lambda: not check(), 30)
+        assert {a["account_id"]: a["phase"] for a in t.state()["accounts"]} == {101: "waiting_target", 102: "waiting_target"}  # fmt: skip
+        assert "不是刚换上的" in ready.trader(t.http("metrics"), config, "别的程序")
+        # 名单里有、它却没有接的
+        path = tmp_path / "state/loaded.json"
+        path.write_text(json.dumps([*json.loads(path.read_text()), {"account_id": 103}]))
+        assert "[103]" in check()
+
+
+def test_ready_reads_the_page_account_by_account(tmp_path):
+    config = {"state_dir": str(tmp_path)}
+
+    def page(age: str = "0.004", **phase: str) -> str:
+        rows = [f'quant_trader_phase{{account="{a[1:]}",strategy="3"}} {p}\n' for a, p in phase.items()]  # fmt: skip
+        return f'quant_trader_info{{build="b"}} 1\nquant_trader_heartbeat_age_seconds{{thread="core"}} 0.001\nquant_trader_heartbeat_age_seconds{{thread="strategy"}} {age}\n{"".join(rows)}'  # fmt: skip
+
+    assert ready.trader(page(), config, "b") == ""  # 第一次部署，还没有策略
+    assert "没转起来" in ready.trader(page(age="3.100"), config, "b")  # 还在编译策略
+    (tmp_path / "loaded.json").write_text('[{"account_id": 101}, {"account_id": 102}]')
+    assert "[101, 102]" in ready.trader(page(), config, "b")
+    assert "[102] 还没有出现" in ready.trader(page(a101="1"), config, "b")
+    assert "[102] 还没有接管完" in ready.trader(page(a101="2", a102="0"), config, "b")
+    assert ready.trader(page(a101="2", a102="1"), config, "b") == ""
+
+
+def test_ready_wants_the_guard_to_have_seen_every_account():
+    config = {"accounts": [{"account_id": 101}, {"account_id": 201}]}
+    ok, equity = 'quant_guard_account_ok{account="%s"} %s\n', 'quant_guard_equity{account="%s"} 9000.5\n'  # fmt: skip
+    fresh = ok % (101, 1) + ok % (201, 1)  # 刚启动，一次都还没查完，account_ok 就是 1
+    assert "[101, 201]" in ready.guard(fresh, config)
+    assert "[201]" in ready.guard(fresh + equity % 101, config)
+    assert ready.guard(fresh + equity % 101 + equity % 201, config) == ""
+    assert "[201]" in ready.guard(ok % (101, 1) + ok % (201, 0) + equity % 101 + equity % 201, config)  # fmt: skip
+
+
 # ---- deploy.sh 和 activate.sh：假的 ssh 在一个临时目录里真的执行那些命令 ----
 
 FAKES = {
-    # 远端的 /opt、/etc、/var/lib 都换成临时目录下的。传上去的激活脚本也照样换
+    # 远端的 /opt、/etc、/var 都换成临时目录下的。传上去的激活脚本也照样换，顺便把等两分钟改短
     "ssh": r"""
 shift # --
-cmd=$(sed -E "s#/(opt|etc|var/lib)/#$ROOT/\1/#g" <<< "$2")
+cmd=$(sed -E "s#/(opt|etc|var/lib|var/log)/#$ROOT/\1/#g" <<< "$2")
 bash -c "$cmd" || exit
 for f in "$ROOT"/opt/quant/releases/*/app/deploy/trader/activate.sh; do
-    grep -q "$ROOT" "$f" || { sed -E "s#/(opt|etc|var/lib)/#$ROOT/\1/#g" "$f" > "$f.x"; cat "$f.x" > "$f"; rm "$f.x"; }
+    grep -q "$ROOT" "$f" || { sed -E "s#/(opt|etc|var/lib|var/log)/#$ROOT/\1/#g; s/wait_ready 5 120/wait_ready 5 8/; s/wait_ready 1 60/wait_ready 1 3/" "$f" > "$f.x"; cat "$f.x" > "$f"; rm "$f.x"; }
 done""",
     "gh": """
 case "$2" in
@@ -248,17 +321,40 @@ mkdir -p "$3/bin"; printf '#!/bin/bash\\necho "pip $*" >> $LOG\\n' > "$3/bin/pyt
 case "${!#}" in *db_tunnel_key) echo "quant-trader ${MODE:-600}" ;; */secrets/*) echo "quant-guard 600" ;; *) echo "root 600" ;; esac""",
     "sha256sum": 'shasum -a 256 "$@"',
     "mv": 'if [ "$1" = -fT ]; then rm -f "$3"; /bin/mv "$2" "$3"; else /bin/mv "$@"; fi',
-    # 新版本起不来：BAD 里写单元名，只在 current 指着新版本时失败
-    "systemctl": """
-echo "  current=$(basename "$(readlink "$ROOT/opt/quant/current")")" >> $LOG
-[ "$1 $2" != "restart $BAD" ] || [ "$(basename "$(readlink "$ROOT/opt/quant/current")")" != "$NEW" ]""",
-    "curl": """
-case "${!#}" in
-    *8088*) echo "quant_trader_info{build=\\"$(shasum -a 256 "$ROOT/opt/quant/current/bin/trader" | cut -d' ' -f1)\\"} 1"; echo 'quant_trader_phase{account="101"} 1' ;;
-    *8089*) echo "quant_guard_account_ok{account=\\"101\\"} ${GUARD_OK:-1}" ;;
+    # 照 systemd 的规矩：手里拿的是上次 daemon-reload 时的单元，光改文件不算数；进程跑的是重启那一刻的程序。
+    # 坏法只在 current 指着新版本时起作用：FAIL 是哪条命令失败，STUCK 是哪个单元说重启了、其实还是原来的进程
+    "systemctl": r"""
+now=$(basename "$(readlink "$ROOT/opt/quant/current")")
+echo "  current=$now" >> $LOG
+[ "$now" != "$NEW" ] || [ "$*" != "$FAIL" ] || exit 1
+unit=${!#}
+case "$*" in
+    daemon-reload) rm -rf "$ROOT/loaded"; cp -R "$ROOT/etc/systemd/system" "$ROOT/loaded" ;;
+    "restart quant-trader" | "restart quant-guard")
+        ! grep -q ^BadOption "$ROOT/loaded/$unit.service" || exit 1
+        [ "$now" != "$NEW" ] || [ "$unit" != "$STUCK" ] || exit 0
+        shasum -a 256 "$ROOT/opt/quant/current/bin/trader" | cut -d" " -f1 > "$ROOT/running-$unit" ;;
 esac""",
+    # 正在跑的那两个进程的指标页。PHASE、GUARD 是新版本的 101 号账户在里面是什么样，空的就是没有这一行。
+    # 头 EARLY 次问的时候策略还没加载完，也没有这一行
+    "curl": r"""
+now=$(basename "$(readlink "$ROOT/opt/quant/current")")
+[ "$now" = "$NEW" ] || { PHASE='} 1'; GUARD=ok,seen; }
+case "${!#}" in
+    *8088*)
+        echo "quant_trader_info{build=\"$(cat "$ROOT/running-quant-trader")\"} 1"
+        echo 'quant_trader_heartbeat_age_seconds{thread="strategy"} 0.004'
+        echo x >> "$ROOT/asked"
+        [ -z "$PHASE" ] || [ "$(wc -l < "$ROOT/asked")" -le "$EARLY" ] || echo "quant_trader_phase{account=\"101\"$PHASE" ;;
+    *8089*)
+        [[ $GUARD = *ok* ]] && echo 'quant_guard_account_ok{account="101"} 1' || echo 'quant_guard_account_ok{account="101"} 0'
+        [[ $GUARD != *seen* ]] || echo 'quant_guard_equity{account="101"} 9000.5' ;;
+esac""",
+    "flock": '[ -z "$LOCKED" ]',
+    # HOLD 指着的文件在，就停在这里等
+    "sleep": 'while [ -e "$HOLD" ]; do touch "$HOLD.seen"; /bin/sleep 0.02; done',
 }  # fmt: skip
-NOOP = "prometheus promtool grafana-server chronyc ufw chown sleep"
+NOOP = "prometheus promtool grafana-server chronyc ufw chown"
 
 
 @pytest.fixture
@@ -270,12 +366,15 @@ def machine(tmp_path, monkeypatch):
         (repo / d / "x").touch()
     git = ["git", "-C", repo, "-c", "user.name=t", "-c", "user.email=t@t", "-c", "core.hooksPath=/dev/null"]  # fmt: skip
     subprocess.run([*git, "init", "-q"], check=True)
-    for d in ("opt/quant/releases", "etc/quant/secrets", "etc/systemd/system", "etc/prometheus", "etc/grafana", "var/lib"):  # fmt: skip
+    for d in ("opt/quant/releases", "etc/quant/secrets", "etc/systemd/system", "etc/prometheus", "etc/grafana", "var/lib/quant/state", "var/log"):  # fmt: skip
         (root / d).mkdir(parents=True)
     etc = root / "etc/quant"
     for f in ("db_tunnel.conf", "db_tunnel_known_hosts", "db_tunnel_key", "sync.env", "grafana.env", "secrets/guard.json"):  # fmt: skip
         (etc / f).write_text("A=1\n")
-    (etc / "trader.json").write_text('{"accounts": [{"account_id": 101, "mode": "live"}]}')
+    state = root / "var/lib/quant/state"
+    trader = {"state_dir": str(state), "accounts": [{"account_id": 101, "mode": "live"}]}
+    (etc / "trader.json").write_text(json.dumps(trader))
+    (state / "loaded.json").write_text('[{"account_id": 101}]')
     (etc / "guard.json").write_text('{"accounts": [{"account_id": 101}]}')
     bin_.mkdir()
     for name, body in (FAKES | dict.fromkeys(NOOP.split(), "")).items():
@@ -288,16 +387,26 @@ def machine(tmp_path, monkeypatch):
         etc = root / "etc"
         opt = root / "opt/quant"
 
-        def commit(self, path="docs/x") -> str:
-            (repo / path).write_text(os.urandom(8).hex())
+        log = root / "var/log/quant-activate.log"
+
+        def commit(self, path="docs/x", add="") -> str:
+            """改一个文件，提交。add 是加在末尾的一行，不写就整个换掉。"""
+            old = (repo / path).read_text() if add else ""
+            (repo / path).write_text(old + (add and add + "\n" or os.urandom(8).hex()))
             subprocess.run([*git, "add", "."], check=True)
             subprocess.run([*git, "commit", "-qm", "x"], check=True)
             self.head = subprocess.run([*git, "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()  # fmt: skip
             return self.head
 
+        def env(self, **more) -> dict[str, str]:
+            return os.environ | {"BUILT": self.built, "NEW": self.head, "FAIL": "没有", "STUCK": "", "PHASE": "} 1", "GUARD": "ok,seen", "EARLY": "0", "HOLD": "", "LOCKED": ""} | more  # fmt: skip
+
+        def units(self, where="etc/systemd/system") -> dict[str, str]:
+            return {str(p.relative_to(root / where)): p.read_text() for p in (root / where).rglob("*") if p.is_file()}  # fmt: skip
+
         def deploy(self, *args, **env) -> tuple[subprocess.CompletedProcess, str]:
             log.write_text("")
-            env = os.environ | {"BUILT": self.built, "NEW": self.head, "BAD": "没有"} | env
+            env = self.env(**env)
             r = subprocess.run(["bash", repo / "deploy/trader/deploy.sh", "trade", *args], cwd=repo, env=env, capture_output=True, text=True)  # fmt: skip
             return r, log.read_text().replace(str(root), "")
 
@@ -330,6 +439,14 @@ def test_first_deploy(machine):
     assert (machine.etc / "grafana/quant/dashboards/trader.json").exists()
 
 
+def test_a_page_without_accounts_is_not_success(machine):
+    """第一次部署没有名单可以点。头几秒一个账户都没有，这不算接管完：等它们出现，再等它们接管。"""
+    [loaded] = (machine.etc.parent / "var/lib/quant/state").glob("loaded.json")
+    loaded.unlink()
+    r, _ = machine.deploy(EARLY="3", PHASE="} 0")
+    assert r.returncode == 1 and "[101] 还没有接管完" in r.stderr and "没有别的版本" in r.stderr
+
+
 def test_deploy_again_then_roll_back(machine):
     first = machine.head
     assert machine.deploy()[0].returncode == 0
@@ -349,19 +466,81 @@ def test_deploy_again_then_roll_back(machine):
     }  # 只留两版
 
 
-@pytest.mark.parametrize("env", [{"BAD": "quant-trader"}, {"BAD": "quant-guard"}, {"GUARD_OK": "0"}])  # fmt: skip
+BAD = {
+    "trader 起不来": {"FAIL": "restart quant-trader"},
+    "守护进程起不来": {"FAIL": "restart quant-guard"},
+    "守护进程查不到账户": {"GUARD": "seen"},
+    "守护进程一次都没查成": {"GUARD": "ok"},
+    "一直接管不完": {"PHASE": "} 0"},
+    "账户没有出现": {"PHASE": ""},
+    "还是原来的进程": {"STUCK": "quant-trader"},
+    "没料到的一步失败": {"FAIL": "enable -q quant-trader"},
+}
+
+
+@pytest.mark.parametrize("env", BAD.values(), ids=[f"case{i}" for i in range(len(BAD))])
 def test_a_bad_version_goes_back_by_itself(machine, env):
     first = machine.head
     assert machine.deploy()[0].returncode == 0
-    machine.commit()
+    units = machine.units()
+    machine.commit("deploy/trader/systemd/quant-trader.service", "# 新版")
+    machine.commit("deploy/trader/systemd/prometheus.conf", "# 新版")
     r, log = machine.deploy(**env)
-    assert r.returncode == 1 and "已经退回" in r.stderr
+    assert r.returncode == 1 and "已经退回" in r.stderr and "旧的" not in r.stderr
     assert machine.link("current") == first and machine.link("previous") == ""
-    # 最后一次重启的时候已经指回旧版了
-    last = log[log.rindex("systemctl restart quant-trader") :]
-    assert f"current={first}" in last
-    if env != {"BAD": "quant-trader"}:  # 守护进程没过，新的 trader 一次都没起来过
+    # 程序和单元都换回去了，而且 systemd 重新读过；两个进程都是在换回去以后重启的
+    assert machine.units() == machine.units("loaded") == units
+    reloaded = log.rindex("systemctl daemon-reload")
+    for name in ("quant-guard", "quant-trader"):
+        assert f"current={first}" in log[log.index(f"systemctl restart {name}", reloaded) :]
+    if env in (BAD["守护进程起不来"], BAD["守护进程查不到账户"], BAD["守护进程一次都没查成"]):
+        # 守护进程没过，新的 trader 一次都没起来过
         assert log.count("systemctl restart quant-trader") == 1
+
+
+def test_a_broken_unit_file_goes_back_too(machine):
+    """起不来的原因就在新单元里。只换回程序，旧的 trader 也起不来，持仓就没人管了。"""
+    first = machine.head
+    assert machine.deploy()[0].returncode == 0
+    machine.commit("deploy/trader/systemd/quant-trader.service", "BadOption=1")
+    r, _ = machine.deploy()
+    assert r.returncode == 1 and "已经退回" in r.stderr and "旧的" not in r.stderr
+    assert machine.link("current") == first
+
+
+@pytest.mark.parametrize("good", [False, True])
+def test_losing_the_connection_does_not_leave_it_half_done(machine, tmp_path, good):
+    """换到一半 SSH 断了，输出写不出去了。新版不行还是要退回，行就要把监控也装完。"""
+    first = machine.head
+    assert machine.deploy()[0].returncode == 0
+    machine.commit()
+    assert machine.deploy(FAIL="restart quant-guard")[0].returncode == 1  # 只为了把新版传上去
+    hold = tmp_path / "hold"
+    hold.touch()
+    p = subprocess.Popen(["bash", machine.opt / "releases" / machine.head / "app/deploy/trader/activate.sh"],
+                         env=machine.env(PHASE="} 1" if good else "} 0", HOLD=str(hold)), stdout=subprocess.PIPE, stderr=subprocess.STDOUT)  # fmt: skip
+    until("在等接管", (tmp_path / "hold.seen").exists, 30)
+    p.stdout.close()
+    (tmp_path / "log").write_text("")
+    hold.unlink()
+    assert p.wait(timeout=60) == (0 if good else 1)
+    assert machine.link("current") == (machine.head if good else first)
+    assert ("换好了：" if good else "已经退回") in machine.log.read_text().splitlines()[-1]
+    assert ("restart prometheus" in (tmp_path / "log").read_text()) == good
+
+
+def test_two_deploys_do_not_mix(machine):
+    r, log = machine.deploy(LOCKED="1")
+    assert r.returncode == 1 and "上一次还没换完" in r.stderr
+    assert machine.link("current") == "" and "systemctl" not in log
+
+
+def test_monitoring_that_does_not_start_is_said_out_loud(machine):
+    assert machine.deploy()[0].returncode == 0
+    machine.commit()
+    r, _ = machine.deploy(FAIL="restart prometheus prometheus-node-exporter grafana-server")
+    assert r.returncode == 1 and "程序换好了" in r.stderr and "没装完" in r.stderr
+    assert machine.link("current") == machine.head  # 交易是好的，不为了看板退回去
 
 
 def test_a_failed_check_changes_nothing(machine):
@@ -391,7 +570,8 @@ def test_a_failed_check_changes_nothing(machine):
 
 def test_paper_only_runs_without_a_guard(machine):
     (machine.etc / "quant/guard.json").unlink()
-    (machine.etc / "quant/trader.json").write_text('{"accounts": [{"account_id": 101, "mode": "paper"}]}')  # fmt: skip
+    config = machine.etc / "quant/trader.json"
+    config.write_text(config.read_text().replace("live", "paper"))
     r, log = machine.deploy()
     assert r.returncode == 0, r.stderr
     assert "restart quant-guard" not in log and "risk_guard" not in log

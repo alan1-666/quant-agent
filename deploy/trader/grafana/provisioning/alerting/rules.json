@@ -218,7 +218,7 @@
           "noDataState": "OK",
           "execErrState": "KeepLast",
           "labels": {"from": "trader", "severity": "page"},
-          "annotations": {"summary": "账户 {{ $labels.account }}（策略 {{ $labels.strategy }}）锁在停机或平仓：回撤超限、对不上账、离强平太近、人工命令，或者策略被停用。", "action": "qctl.sh status 看「熔断」那张表的原因。原因查清之前不要 resume。是自己停的，在 Grafana 里静音；长期停用的策略，在登记库里下线。"},
+          "annotations": {"summary": "账户 {{ $labels.account }}（策略 {{ $labels.strategy }}）锁在停机或平仓：回撤超限、对不上账、离强平太近、人工命令，或者策略被停用。", "action": "qctl.sh status 看「熔断」那张表的范围和原因。原因查清之前不要 resume，要放开就照表里的范围写。是自己停的，在 Grafana 里静音；长期停用的策略，在登记库里下线。"},
           "data": [
             {
               "refId": "A",
@@ -243,15 +243,15 @@
           "execErrState": "KeepLast",
           "labels": {"from": "trader", "severity": "page"},
           "annotations": {
-            "summary": "账户 {{ $labels.account }}（策略 {{ $labels.strategy }}）只许减仓：当日亏损超限、策略模块崩溃、订单查不到状态、连续被拒单，或者人工命令。",
-            "action": "qctl.sh status 看原因。持仓还在，不会自动平。day_loss：看持仓，决定是留着还是 flatten；strategy_trap：先不要 enable，把 state/inputs 里的日志拿去重放；unknown_order：到交易所网页上核对挂单。"
+            "summary": "账户 {{ $labels.account }}（策略 {{ $labels.strategy }}）只许减仓，锁在 {{ $labels.scope }}，原因 {{ $labels.reason }}。重启不会放开。",
+            "action": "持仓还在，不会自动平。day_loss：看持仓，决定是留着还是 flatten；strategy_trap：把 state/inputs 里的日志拿去重放，查清以后先 enable（重新加载模块）再 resume，只 resume 会马上又锁上；unknown_order：到交易所网页上核对挂单；manual：人下的命令。查清以后 qctl.sh resume --scope {{ $labels.scope }}。"
           },
           "data": [
             {
               "refId": "A",
               "datasourceUid": "prometheus",
               "relativeTimeRange": {"from": 600, "to": 0},
-              "model": {"refId": "A", "datasource": {"type": "prometheus", "uid": "prometheus"}, "instant": true, "range": false, "editorMode": "code", "expr": "(quant_trader_circuit == bool 1) * (quant_trader_phase == bool 2)"}
+              "model": {"refId": "A", "datasource": {"type": "prometheus", "uid": "prometheus"}, "instant": true, "range": false, "editorMode": "code", "expr": "quant_circuit_latched == bool 1"}
             },
             {
               "refId": "B",
@@ -978,7 +978,7 @@
           "noDataState": "OK",
           "execErrState": "KeepLast",
           "labels": {"from": "trader", "severity": "page"},
-          "annotations": {"summary": "账户 {{ $labels.account }} 越线了。守护进程已经撤单、平仓、叫停 trader，并且锁住。", "action": "先看 quant_guard_open_positions 是不是 0：是，钱已经安全，慢慢查；不是，看下一条告警。qctl.sh status 有触发原因。查清以后先 qctl.sh reset，再 qctl.sh resume。"},
+          "annotations": {"summary": "账户 {{ $labels.account }} 越线了。守护进程已经撤单、平仓、叫停 trader，并且锁住。", "action": "先看 quant_guard_open_positions 是不是 0：是，钱已经安全，慢慢查；不是，看下一条告警。qctl.sh status 有触发原因。查清以后先 qctl.sh reset --scope account:{{ $labels.account }}，再 qctl.sh resume --scope account:{{ $labels.account }}。"},
           "data": [
             {
               "refId": "A",
@@ -1130,7 +1130,7 @@
           "noDataState": "OK",
           "execErrState": "KeepLast",
           "labels": {"from": "trader", "severity": "page"},
-          "annotations": {"summary": "{{ $labels.mountpoint }} 只剩不到 5 GB。写满以后 trader 会退出，而且起不来。", "action": "du -xh /var /opt | sort -h | tail -30。最先可以删的是 /var/lib/quant/record 里旧的录制。journal、state.json、paper-*.json 不能删。"},
+          "annotations": {"summary": "{{ $labels.mountpoint }} 只剩不到 5 GB。写满以后 trader 会退出，而且起不来。", "action": "du -xh /var /opt | sort -h | tail -30。录制和旧的核心日志清理任务已经删过了，剩下最大的多半是 /var/lib/quant/state/core-<最近一次启动>.rec：重启 quant-trader，再 systemctl start quant-cleanup，就会删掉。trader 已经停了、起不来，就手工删这一组 core-*（删了就不能重放那一次）。journal、state.json、paper-*.json 不能删。"},
           "data": [
             {
               "refId": "A",
@@ -1185,7 +1185,7 @@
           "noDataState": "OK",
           "execErrState": "KeepLast",
           "labels": {"from": "trader", "severity": "ticket"},
-          "annotations": {"summary": "{{ $labels.name }} 最近 10 分钟大部分时间是失败的。", "action": "journalctl -u {{ $labels.name }} -n 20。pull、ship 失败多半是数据库隧道断了：交易照常，新策略和降级要等它恢复才会到，成交先留在本地，之后会补上。ship 说有半行：是写到一半断电留下的，把那个文件最后半行删掉。cleanup 失败是删完空间还是不够。"},
+          "annotations": {"summary": "{{ $labels.name }} 最近 10 分钟大部分时间是失败的。", "action": "journalctl -u {{ $labels.name }} -n 20。pull、ship 失败多半是数据库隧道断了：交易照常，新策略和降级要等它恢复才会到，成交先留在本地，之后会补上。ship 说有半行：是写到一半断电留下的，把那个文件最后半行删掉。cleanup 失败是删完空间还是不够：日志里写了当前这份核心日志占多少，占得多就挑个合适的时候重启 quant-trader。"},
           "data": [
             {
               "refId": "A",

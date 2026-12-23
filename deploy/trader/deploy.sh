@@ -7,7 +7,8 @@
 # 找的是 main 分支上通过的 cpp 流水线，而且从那次到现在 C++ 一行没变过。需要本机装好 gh 并登录。
 #
 # 换版本的顺序（真正动手的是交易机上的 activate.sh，部署和回滚走同一段）：
-#   全部查完（凭证、配置、--check）才动 → 切链接 → 先重启守护进程，等它正常 → 再重启 trader
+#   全部查完（凭证、配置、--check）才动 → 切链接 → 先重启守护进程，等它查到全部账户 → 再重启 trader，等它接管完
+# 中间哪一步不对，程序和 systemd 单元一起退回原来那版。
 # 任何时候两个里至少有一个在看着账户。trader 停下时撤单、不平仓，起来后按交易所的实际持仓接管，
 # 所以平时有持仓也直接部署。改了存盘格式或品种精度的版本，先 qctl.sh flatten，空仓以后再换。
 set -euo pipefail
@@ -15,11 +16,17 @@ die() { echo "没有部署：$*" >&2; exit 1; }
 
 [[ ${1:-} =~ ^[A-Za-z0-9_][A-Za-z0-9_.@-]*$ ]] || die "用法：deploy/trader/deploy.sh <ssh 别名> [--rollback]"
 host=$1
+activate() { # 远端的命令。换到一半断了线，交易机上会接着做完
+    local code=0
+    ssh -- "$host" "$1" || code=$?
+    [ "$code" != 255 ] || echo "连接断了。要是已经开始换，它会自己做完：换好，或者退回去。重新连上看 /var/log/quant-activate.log" >&2
+    exit "$code"
+}
 case ${2:-} in
     "") ;;
     --rollback)
         # 上一版自己带着激活脚本，还是同样的检查、同样的顺序
-        exec ssh -- "$host" 'test -L /opt/quant/previous || { echo "没有上一版" >&2; exit 1; }; exec "$(readlink -f /opt/quant/previous)/app/deploy/trader/activate.sh"'
+        activate 'test -L /opt/quant/previous || { echo "没有上一版" >&2; exit 1; }; exec "$(readlink -f /opt/quant/previous)/app/deploy/trader/activate.sh"'
         ;;
     *) die "不认识：$2" ;;
 esac
@@ -67,4 +74,4 @@ if ! ssh -- "$host" "test -d /opt/quant/releases/$sha"; then # 已经传过的�
         $new/venv/bin/python -m pip install -q --require-hashes --only-binary :all: -r $new/requirements.txt
         mv $new /opt/quant/releases/$sha"
 fi
-ssh -- "$host" "/opt/quant/releases/$sha/app/deploy/trader/activate.sh"
+activate "/opt/quant/releases/$sha/app/deploy/trader/activate.sh"

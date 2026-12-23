@@ -2,14 +2,16 @@
 
     python3 cleanup.py /var/lib/quant
 
-磁盘满了，trader 写不了核心日志就会退出，而且起不来。所以录制（最大的一块）让位给交易。
+磁盘满了，trader 写不了核心日志就会退出，而且起不来。最大的两块一样大：录制，和核心线程的日志，
+每一条盘口两边各记一份。所以空间不够时，两块一起从最旧的删起。
 
-  record/   行情录制：留 14 天。剩余空间不到 20 GB，就从最旧的删起，最近两小时的不动
-  state/    核心线程的日志、策略输入日志：留 30 天。最后一次启动的不动，不管多旧，正在写
+  record/   行情录制：留 14 天。空间不够时提前删，最近两小时的不动，可能正在写
+  state/    核心线程的日志、策略输入日志：留 30 天。空间不够时，以前各次启动的核心日志提前删。
+            最后一次启动的不动，不管多旧、多大：正在写。它不滚动，重启 trader 以后才轮得到它
   results/  成交、权益、事件：留 30 天。没有全部进库的不删，最新的一个不删
 
 state.json、模拟账户、链上流水（journal/）不在这里面，一个字节都不碰。
-删完空间还是不够就以非零退出，会有告警。ponytail: 删掉就没了，不转存；要留的录制先拷走（trade-host.md）。
+删完空间还是不够就以非零退出，会有告警。ponytail: 删掉就没了，不转存；要留的先拷走（trade-host.md）。
 """
 
 import json
@@ -29,16 +31,13 @@ def expired(files: list[Path], days: int, now: float) -> list[Path]:
     return [f for f in files if f.stat().st_mtime < now - days * DAY]
 
 
-def old_logs(state: Path, now: float) -> list[Path]:
-    """核心日志一次启动有三个文件，名字里是启动时刻。"""
-    boots: dict[int, list[Path]] = {}
+def boots(state: Path) -> list[list[Path]]:
+    """核心日志，一次启动一组，按先后排。一组有三个文件，缺一个就重放不了，所以总是一起删。"""
+    out: dict[int, list[Path]] = {}
     for f in state.glob("core-*"):
         if m := re.fullmatch(r"core-(\d+)\.(rec|out|accounts\.jsonl)", f.name):
-            boots.setdefault(int(m[1]), []).append(f)
-    boots.pop(max(boots, default=0), None)
-    # 三个文件一起删：缺一个就重放不了，留着没用
-    done = [group for group in boots.values() if len(expired(group, LOG_DAYS, now)) == len(group)]
-    return sum(done, []) + expired([*state.glob("inputs/*.log")], LOG_DAYS, now)
+            out.setdefault(int(m[1]), []).append(f)
+    return [out[boot] for boot in sorted(out)]
 
 
 def old_results(results: Path, now: float) -> list[Path]:
@@ -55,27 +54,43 @@ def old_results(results: Path, now: float) -> list[Path]:
     return out
 
 
+def newest(group: list[Path]) -> float:
+    return max(f.stat().st_mtime for f in group)
+
+
 def cleanup(root: Path, now: float, free=lambda p: shutil.disk_usage(p).free) -> str | None:
     """返回没解决的问题，没有就是 None。"""
-    record = sorted((root / "record").glob("*/*.rec"), key=lambda f: f.stat().st_mtime)
-    gone = expired(record, RECORD_DAYS, now) + old_logs(root / "state", now) + old_results(root / "results", now)  # fmt: skip
+    state = root / "state"
+    *ended, current = boots(state) or [[]]
+    record = [[f] for f in (root / "record").glob("*/*.rec")]
+    old = expired([*state.glob("inputs/*.log")], LOG_DAYS, now) + old_results(root / "results", now)  # fmt: skip
+    gone = [[f] for f in old]
+    gone += [g for g in record if newest(g) < now - RECORD_DAYS * DAY]
+    gone += [g for g in ended if newest(g) < now - LOG_DAYS * DAY]
+    early = [g for g in record if g not in gone and newest(g) < now - 7200]
+    early = sorted(early + [g for g in ended if g not in gone], key=newest)
     size = 0
 
-    def remove(f: Path) -> None:
+    def remove(group: list[Path]) -> None:
         nonlocal size
-        size += f.stat().st_size
-        f.unlink()
+        for f in group:
+            size += f.stat().st_size
+            f.unlink()
 
-    for f in gone:
-        remove(f)
-    early = [f for f in record if f not in gone and f.stat().st_mtime < now - 7200]
+    for g in gone:
+        remove(g)
     while early and free(root) < MIN_FREE:
-        gone.append(early.pop(0))
-        remove(gone[-1])
-        print(f"空间不够，提前删了 {gone[-1].relative_to(root)}")
-    print(f"删了 {len(gone)} 个文件，{size / 1e6:.0f} MB；剩 {free(root) / 2**30:.1f} GB")
+        g = early.pop(0)
+        gone.append(g)
+        print(f"空间不够，提前删了 {'、'.join(str(f.relative_to(root)) for f in g)}")
+        remove(g)
+    print(f"删了 {sum(map(len, gone))} 个文件，{size / 1e6:.0f} MB；剩 {free(root) / 2**30:.1f} GB")
     if free(root) < MIN_FREE:
-        return f"能删的都删了，只剩 {free(root) / 2**30:.1f} GB，看看是什么占的：du -xh / | sort -h | tail -30"  # fmt: skip
+        busy = sum(f.stat().st_size for f in current) / 2**30
+        return (
+            f"能删的都删了，只剩 {free(root) / 2**30:.1f} GB。最后一次启动的核心日志占 {busy:.1f} GB，正在写，不能删："
+            "要腾出它，挑个合适的时候重启 quant-trader，下一次清理就会删。别的看 du -xh / | sort -h | tail -30"
+        )  # fmt: skip
     return None
 
 
