@@ -33,6 +33,11 @@ class Run:
     end_ns: int  # 实际跑到哪一刻，最后一天的结束
 
     @property
+    def last_day(self) -> int:
+        """daily 最后一项是哪一天（1970 年起的天数）。"""
+        return (self.end_ns - 1) // DAY_NS
+
+    @property
     def sharpe(self) -> float:
         return sharpe(self.daily)
 

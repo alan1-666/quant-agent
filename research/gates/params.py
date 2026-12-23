@@ -42,14 +42,14 @@ def _blank(m: re.Match) -> str:
     return re.sub(r"[^\n]", " ", m.group())  # 换成等长的空白，行号和位置不变
 
 
-def _code_only(source: str) -> str:
+def code_only(source: str) -> str:
     """去掉测试模块、注释和字符串。"""
     source = re.sub(r"#\[cfg\(test\)\].*\Z", _blank, source, flags=re.S)
     return re.sub(r"//[^\n]*|/\*.*?\*/|\"(?:\\.|[^\"\\])*\"", _blank, source, flags=re.S)
 
 
 def find(source: str) -> list[Param]:
-    code = _code_only(source)
+    code = code_only(source)
     return [
         Param(m[1], m[2], m[3], m.span(3))
         for m in _CONST.finditer(source)
@@ -66,7 +66,7 @@ def loose_numbers(source: str) -> list[str]:
     """正文里没提成常量的数字，写明在哪一行。"""
     # 能单独改动的、品种编号、标了固定的，都不算。剩下的常量（比如 10 * 5）和正文一样查
     code = _FIXED.sub(_blank, source)
-    code = _INSTRUMENT.sub(_blank, _CONST.sub(_blank, _code_only(code)))
+    code = _INSTRUMENT.sub(_blank, _CONST.sub(_blank, code_only(code)))
     code = re.sub(r"\bbar_minutes\s*:\s*\d+", _blank, code)
     return [
         f"第 {code.count(chr(10), 0, m.start()) + 1} 行的 {m.group()}"

@@ -228,6 +228,54 @@ def test_the_better_of_two_twins_is_kept(world):
     assert "停在门 4（去重）" in describe(worse, out[worse])
 
 
+def ends_early(day: date):
+    """和 fake_run 一样，但源码里带 SHORT 的策略只有到 day 为止的行情：它用的币先下架了。"""
+
+    def run(cfg, wasm, p, out):
+        code = fake_run(cfg, wasm, p, out)
+        if b"SHORT" in wasm.read_bytes():
+            e = {k: np.array(v) for k, v in colfile.read_dataset(out / "equity").items()}
+            keep = e["time_ns"] <= (day - date(1970, 1, 1)).days * DAY_NS
+            colfile.write_dataset(out / "equity", {k: v[keep] for k, v in e.items()})
+        return code
+
+    return run
+
+
+@needs_db
+@pytest.mark.parametrize("early", ["candidate", "selected"])
+def test_a_twin_whose_coins_were_delisted_is_still_a_twin(world, early):
+    cfg, conn = world
+    cfg = replace(cfg, run_backtest=ends_early(date(2025, 1, 1)))
+    long = submit(world)
+    short = store.submit(conn, source() + "// SHORT\n", build=cfg.build)["id"]
+    cand, chosen = (short, long) if early == "candidate" else (long, short)
+    conn.execute("update candidate set stage = 'DEDUP' where id = %s", (chosen,))
+    run = ev.backtest(cfg, store.wasm(conn, cand), *ev.train_range(cfg))
+    ok, detail = gates.duplicates(cfg, conn, store.get(conn, cand), run, RULES)
+    assert not ok and detail["correlations"] == {chosen: 1.0}  # 按末尾对齐的话接近 0
+
+
+@needs_db
+def test_strategies_that_never_overlap_are_left_to_a_person(world):
+    cfg, conn = world
+    chosen = store.submit(conn, source() + "// SHORT\n", build=cfg.build)["id"]
+    conn.execute("update candidate set stage = 'DEDUP' where id = %s", (chosen,))
+    cfg = replace(cfg, run_backtest=ends_early(date(2020, 12, 1)))
+    cand = store.get(conn, submit(world))
+    run = ev.backtest(cfg, store.wasm(conn, cand["id"]), *ev.train_range(cfg))
+    ok, detail = gates.duplicates(cfg, conn, cand, run, RULES)
+    assert not ok and "335 天重叠" in detail["failures"][0]
+    assert detail["correlations"] == {chosen: None}
+
+
+def test_common_days_line_up_by_date():
+    run = lambda first, last: ev.Run({}, np.arange(first, last + 1.0), np.array([]), last * DAY_NS + DAY_NS // 2)  # noqa: E731 # fmt: skip
+    for a, b, days in (((0, 9), (0, 9), 10), ((0, 9), (3, 6), 4), ((3, 9), (0, 6), 4), ((0, 3), (5, 9), 0)):  # fmt: skip
+        x, y = gates.common_days(run(*a), run(*b))
+        assert len(x) == days and np.array_equal(x, y)
+
+
 @needs_db
 def test_broken_candidates_score_zero_with_the_original_message(world):
     cfg, conn = world

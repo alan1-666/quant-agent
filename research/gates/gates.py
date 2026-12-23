@@ -160,17 +160,30 @@ def lockbox(cfg: Config, conn, candidate: dict, wasm: bytes, run: Run, end: date
     return not detail["failures"], detail
 
 
+def common_days(a: Run, b: Run) -> tuple[np.ndarray, np.ndarray]:
+    """两边都有的那些天的日收益，同一个下标是同一天。起点会不同（上市晚），终点也会（用到的币先下架）。"""
+    end = min(a.last_day, b.last_day)
+    x, y = (r.daily[: max(0, len(r.daily) - (r.last_day - end))] for r in (a, b))
+    n = min(len(x), len(y))
+    return x[len(x) - n :], y[len(y) - n :]
+
+
 def duplicates(cfg: Config, conn, candidate: dict, run: Run, r: dict) -> tuple[bool, dict]:
     rows = conn.execute(
         "select id, wasm from candidate where stage = any(%s) and id <> %s order by id",
         (list(SELECTED), candidate["id"]),
     ).fetchall()
-    found = {}
+    found, failures = {}, []
     for row in rows:
-        other = backtest(cfg, row["wasm"], *train_range(cfg)).daily
-        n = min(len(other), len(run.daily))  # 上市晚的品种起点不同，按末尾对齐
-        found[row["id"]] = round(float(np.corrcoef(other[-n:], run.daily[-n:])[0, 1]), 3)
-    failures = [f"和已入选的候选 {i} 日收益相关 {c:.2f}" for i, c in found.items() if c >= r["max_correlation"]]  # fmt: skip
+        x, y = common_days(run, backtest(cfg, row["wasm"], *train_range(cfg)))
+        if len(x) < r["min_days"] or x.std() == 0 or y.std() == 0:
+            # 算不出来不等于不重复，不能放过去
+            found[row["id"]] = None
+            failures.append(f"和已入选的候选 {row['id']} 只有 {len(x)} 天重叠，或者那段时间有一方没有仓位，没法判断是不是重复。要人来看")  # fmt: skip
+            continue
+        found[row["id"]] = c = round(float(np.corrcoef(x, y)[0, 1]), 3)
+        if c >= r["max_correlation"]:
+            failures.append(f"和已入选的候选 {row['id']} 日收益相关 {c:.2f}")
     return not failures, {"failures": failures, "correlations": found}
 
 
