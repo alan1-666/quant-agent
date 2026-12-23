@@ -1,5 +1,6 @@
 // 官方和公认的测试向量，每一组都注明出处。随机对照在 diff_test.cpp。
 
+#include <algorithm>
 #include <cstdint>
 #include <limits>
 #include <memory>
@@ -97,7 +98,7 @@ TEST(U256, RejectsWhatDoesNotFit) {
 TEST(Hex, RejectsBadText) {
     EXPECT_EQ(from_hex("0x00Ff"), (Bytes{0, 255}));
     EXPECT_EQ(from_hex("0x"), Bytes{});
-    for (const char* s : {"0x0", "abc", "0xzz", "0x 1", "0x0x00"})
+    for (const char* s : {"0x0", "abc", "0xzz", "0xgg", "0xGG", "0x 1", "0x0x00"})
         EXPECT_THROW(from_hex(s), std::invalid_argument) << s;
 }
 
@@ -164,7 +165,11 @@ TEST(Address, Erc55Vectors) {
                           "0xD1220A0cf47c7B9Be7A2E6BA89F429762e7b9aDb"}) {
         Address a = Address::parse(s);
         EXPECT_EQ(a.str(), s);
-        EXPECT_EQ(Address::parse(to_hex(a.bytes)), a); // 全小写也收
+        std::string lower = to_hex(a.bytes), upper = lower;
+        std::ranges::transform(lower.begin() + 2, lower.end(), upper.begin() + 2,
+                               [](char c) { return c >= 'a' ? c - 'a' + 'A' : c; });
+        EXPECT_EQ(Address::parse(lower), a); // 全小写、全大写都不带校验和，也收
+        EXPECT_EQ(Address::parse(upper), a);
         EXPECT_EQ(Address::from_word(a.word()), a);
     }
 }
@@ -180,6 +185,10 @@ TEST(Address, RejectsBadText) {
              "",
          })
         EXPECT_THROW(Address::parse(s), std::invalid_argument) << s;
+    // 位数是偶数、字符都合法，只有「0x 加正好 40 位」这一条能挡住；放过去会写到地址的 20 字节外面。
+    EXPECT_THROW(Address::parse("0x" + std::string(38, '1')), std::invalid_argument);
+    EXPECT_THROW(Address::parse("0x" + std::string(42, '1')), std::invalid_argument);
+    EXPECT_THROW(Address::parse(std::string(42, '1')), std::invalid_argument);
     EXPECT_THROW(Address::from_word(U256::from_hex("0x1" + std::string(40, '0'))),
                  std::overflow_error);
 }
@@ -445,6 +454,8 @@ TEST(Eip712, RejectsWrongFieldCount) {
     EXPECT_THROW(hash_struct(type, {U256{}, U256{}, U256{}}), std::invalid_argument);
     for (const char* bad : {"", "Agent", "(uint256 a)", "Agent(uint256 a", ")Agent("})
         EXPECT_THROW(hash_struct(bad, {U256{}}), std::invalid_argument) << bad;
+    EXPECT_THROW(hash_struct(")Agent(", {}), std::invalid_argument); // 个数对得上，只是括号反了
+    EXPECT_NO_THROW(hash_struct("Empty()", {}));                     // 空括号是 0 个字段，不是 1 个
 }
 
 TEST(Recover, RejectsMalformedSignatures) {
@@ -461,6 +472,8 @@ TEST(Recover, RejectsMalformedSignatures) {
     for (std::uint64_t v : {2, 26, 29, 37, 283})
         EXPECT_THROW(Signature::from_vrs(v, r, s), std::invalid_argument) << v;
     EXPECT_THROW(recover(hash, {r, s, 2}), std::invalid_argument);
+    // 4 以上不能漏给 libsecp256k1：它把这当成程序写错，直接终止进程。
+    EXPECT_THROW(recover(hash, {r, s, 4}), std::invalid_argument);
 
     // (r, n−s, 另一个 v) 在数学上是同一个签名，要拒绝。
     U256 mirrored =
@@ -485,6 +498,7 @@ TEST(Abi, KnownSelectors) {
     EXPECT_EQ(to_hex(selector("allowance(address,address)")), "0xdd62ed3e");
     EXPECT_EQ(to_hex(selector("balanceOf(address)")), "0x70a08231");
     EXPECT_EQ(to_hex(selector("decimals()")), "0x313ce567");
+    EXPECT_EQ(to_hex(selector("DOMAIN_SEPARATOR()")), "0x3644e515"); // EIP-2612，名字带下划线
     std::string single = "((address,address,uint24,address,uint256,uint256,uint160))";
     EXPECT_EQ(to_hex(selector("exactInputSingle" + single)), "0x04e45aaf");
     EXPECT_EQ(to_hex(selector("exactOutputSingle" + single)), "0x5023b4df");
@@ -516,16 +530,24 @@ TEST(Abi, DecodesRealSwapLog) {
     EXPECT_THROW(decode_words("(uint256)", Bytes(31)), std::invalid_argument);
     EXPECT_THROW(decode_words("(uint256)", Bytes(64)), std::invalid_argument);
     EXPECT_THROW(decode_words("(uint256)", {}), std::invalid_argument);
+    EXPECT_THROW(decode_words("uint256)", Bytes(32)), std::invalid_argument); // 类型串缺左括号
 }
 
 TEST(Abi, RejectsValuesOutsideTheType) {
+    // 编码和解码各有一次核对，每个例子两边都要过。解码那边收的是节点返回的数据，更不能信。
     auto fits = [](std::string type, const U256& w) {
-        try {
-            encode_call("f(" + type + ")", {w});
-            return true;
-        } catch (const std::overflow_error&) {
-            return false;
-        }
+        auto accepts = [](auto&& call) {
+            try {
+                call();
+                return true;
+            } catch (const std::overflow_error&) {
+                return false;
+            }
+        };
+        bool encodes = accepts([&] { encode_call("f(" + type + ")", {w}); });
+        bool decodes = accepts([&] { decode_words("(" + type + ")", w.be); });
+        EXPECT_EQ(encodes, decodes) << type << " " << w.hex();
+        return encodes;
     };
     EXPECT_TRUE(fits("uint24", U256::of((1 << 24) - 1)));
     EXPECT_FALSE(fits("uint24", U256::of(1 << 24)));
@@ -552,6 +574,7 @@ TEST(Abi, RejectsBadSignatures) {
                           "1f(uint256)",
                           "f g(uint256)",
                           "f(uint256",
+                          "f(uint256(",
                           "f(uint256))",
                           "f(uint256)x",
                           "f(uint256,)",
@@ -559,6 +582,8 @@ TEST(Abi, RejectsBadSignatures) {
                           "f(())",
                           "f(uint)",
                           "f(uint7)",
+                          "f(uint12)", // 除以 8 取整是 1，只有「位数是 8 的倍数」这一条能挡住
+                          "f(int250)",
                           "f(uint264)",
                           "f(uint0)",
                           "f(uint08)",
