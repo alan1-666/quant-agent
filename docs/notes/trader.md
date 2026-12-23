@@ -1,6 +1,7 @@
 # 交易进程（步骤 2.4、2.5）
 
-> 代码：`apps/trader/`。样例配置：`config/trader.example.json`。
+> 代码：`apps/trader/`。样例配置：`config/trader.example.json`（三家真行情加模拟账户，不要任何 Key，直接能跑）、
+> `config/trader.live.example.json`（实盘账户怎么写）。
 > 策略和回测共用的部分在 `apps/backtest/strategy_host.*`，订单和风控在 `oms.md`、`risk-runtime.md`。
 
 ## 它做什么
@@ -25,12 +26,34 @@ io 线程 ─────────────▶ strategy 线程 ───�
 
 ```
 trader --config config/trader.json
+trader --config config/trader.json --check      # 不联网，只检查配置和凭证，列出场所、账户、策略
 trader --config config/trader.json --replay-core <state_dir>/core-<启动时刻>.rec
 curl -H 'Content-Type: application/json' -d '{"cmd":"halt","scope":"strategy:3"}' http://127.0.0.1:8088/cmd
 ```
 
 `cmd` 有 halt、reduce-only、flatten、resume、enable、disable。`scope` 写成 `all`、`venue:binance_um`、`account:101`、`strategy:3`。
 enable 和 disable 只能对一个策略。号写错了返回 400，什么都不做。
+
+退出码：0 正常；2 配置或者启动条件不对，再起一次还是一样，systemd 不要反复拉（`RestartPreventExitStatus=2`）；
+3 跑着跑着主动退出，要求重启。
+
+## 三家网关怎么接
+
+配置里每个场所写一个 `gateway` 名字，`gateway_factory.cpp` 按名字造。交易进程只认同一个接口（`quant/venues/gateway.hpp`），
+后面三家完全不同，差别都由网关自己消化：
+
+| | 币安 | Hyperliquid | Uniswap v3（Arbitrum） |
+|---|---|---|---|
+| 行情从哪来 | WebSocket 推送 | WebSocket 推送 | 每秒问一次节点，从池子的成交事件自己拼 1 分钟线 |
+| 能补多久的历史 | 想要多久都行 | 只留最近 5000 分钟，配 4900 | 一段段扫区块，公共节点上配 60 分钟 |
+| 下单 | 挂单、吃单 | 挂单、吃单 | 只有吃单：一笔链上交易，第一次还要先授权 |
+| 全撤 | 撤掉挂单 | 撤掉挂单 | 还没签名的不发了；签了名的撤不回来，等它有结果 |
+| 凭证 | API Key | API 钱包的私钥和主账户地址 | 钱包私钥，节点地址里可能也有密钥 |
+
+凭证不写在配置里，配置只给文件路径。文件必须是 600 或 400、属于运行用户，不是就拒绝启动。
+只要行情不下单的（全是模拟账户），一个凭证都不用给。
+
+**种子策略只能在币安上跑**：它要预热 168 根小时线。Hyperliquid 只留最近 5000 分钟，公共节点补七天的链上历史又太慢。
 
 ## 关键设计取舍
 
@@ -116,8 +139,11 @@ core 里不许读时钟、不许看外面的状态。加载策略时才知道的
 
 ## 已知限制
 
-- **真网关还没接。** 现在只有假网关，三家的网关由各自的模块提供，在 `gateway_factory.cpp` 里接。
-- **延迟没有正式量过。** 打点有了，数字要在交易机上量。
+- **没有用真的 Key 下过单。** 三家的下单路径都是对着本机的假交易所测的，行情是真的。
+- **交易机上的延迟没有量过**，下面的数字来自 Mac。
+- **公共节点会限频。** Uniswap 只配一个免费节点时，被回一次 429 就停一分钟，这一分钟场所算不可用，不发单。
+  正式用应当在 `nodes_file` 里配两个以上，一个被封就换下一个。
+- **模拟盘那一层记着每一张单的下场，不清理**，每张约一百字节。按现在一天几百张，可以忽略。
 - **被杀或断电，会丢最后一小段**：核心日志少几十毫秒，参照点最多旧 10 秒。模拟账户的钱和持仓先存盘再发回报，所以那一刻的成交可能账上有、结果文件里没有。
 - **核心日志不滚动**，一个进程一份，会一直变大，旧的也不会自动删。
 - **预热拿不到更早的资金费率。** 网关只补 K 线。用资金费率的策略，刚启动时看到的是 0，直到下一次结算。

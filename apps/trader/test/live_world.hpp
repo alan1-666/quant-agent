@@ -96,7 +96,9 @@ struct LiveWorld : World {
                        position(101, instrument_) == position_now;
             },
             "对完账");
-        for (const auto& p : state()["positions"])
+        const json positions = state()["positions"];
+        EXPECT_FALSE(positions.empty());
+        for (const auto& p : positions)
             EXPECT_EQ(std::stod(p["venue_diff"].get<std::string>()), 0) << p;
         EXPECT_EQ(account(101)["state"], "active");
     }
