@@ -323,14 +323,20 @@ def test_views_are_out_of_the_models_reach():
     assert [p.name for p in paths if any(v in p.read_text() for v in views)] == []
 
 
-def test_grafana_role_only_sees_the_views(conn):
-    """角色是整个数据库共用的，已经有同名的就只在事务里临时用一下，最后全部回滚。"""
+def test_grafana_role_reads_what_it_shows_and_nothing_else(conn):
+    """看板和告警用到的视图都要给它授权，漏一个，那块看板就空着、那条告警就因为查询出错一直响。
+
+    角色是整个数据库共用的，已经有同名的就只在事务里临时用一下，最后全部回滚。
+    """
     with conn.transaction(force_rollback=True):
         if not conn.execute("select from pg_roles where rolname = 'grafana'").fetchone():
             conn.execute("create role grafana")
         init(conn)
         conn.execute("set local role grafana")
-        conn.execute("select * from ops_gate")
+        for title in panels():
+            run(conn, title)
+        for uid in alerts():
+            firing(conn, uid)
         for sql in ("select * from candidate", "select * from gate_result", "delete from ops_check"):  # fmt: skip
             with pytest.raises(Exception, match="permission denied"), conn.transaction():
                 conn.execute(sql)
