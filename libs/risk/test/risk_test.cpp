@@ -226,3 +226,23 @@ TEST(Risk, EveryVerdictHasAName) {
     for (int v = 0; v <= static_cast<int>(Verdict::VenueRate); ++v)
         EXPECT_STRNE(to_string(static_cast<Verdict>(v)), "?");
 }
+
+TEST(Risk, AVenueOutageBlocksEvenReducingOrders) {
+    Fixture f;
+    f.ctx.position = 1'000;
+    f.order.side = Side::Sell;
+    f.ctx.state = CircuitState::Flatten;
+    EXPECT_EQ(f.run(), Verdict::Ok);
+    f.ctx.state = CircuitState::Unavailable;
+    EXPECT_EQ(f.run(), Verdict::Halted);
+}
+
+// 行情源自己报的陈旧，不用等到时间阈值。
+TEST(Risk, DeclaredStalenessOnlyAllowsReducing) {
+    Fixture f;
+    f.ctx.stale = true;
+    EXPECT_EQ(f.run(), Verdict::StaleMarketData);
+    f.ctx.position = 1'000;
+    f.order.side = Side::Sell;
+    EXPECT_EQ(f.run(), Verdict::Ok);
+}
