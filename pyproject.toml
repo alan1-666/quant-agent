@@ -29,7 +29,7 @@ evolve = [
 package = false
 
 [tool.pytest.ini_options]
-testpaths = ["tests"]
+testpaths = ["tests", "libs/venues/uniswap_v3/test"]
 pythonpath = ["."]
 
 [tool.ruff]

@@ -16,6 +16,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include "process.hpp"
 #include "quant/core/clock.hpp"
 #include "quant/core/msg.hpp"
 #include "quant/core/spsc_ring.hpp"
@@ -32,12 +33,11 @@ inline constexpr std::int64_t kSecondNs = 1'000'000'000, kMinuteNs = 60 * kSecon
 // UTC 纳秒。只有测试才换成别的：一分钟一根线，按真实时间测不完。
 using Clock = std::function<std::int64_t()>;
 
-// 一行日志写到 stderr，前面带线程名。只在冷路径上调。
-void log(const char* thread, const std::string& text);
-
-// 记日志并立刻退出进程，由 systemd 拉起，重启后按交易所的状态恢复。
-// 不跑析构：走到这里时别的线程可能已经卡死，等它们收尾等于不退出。
-[[noreturn]] void fatal(const char* thread, const std::string& why);
+using app::fatal;
+using app::log;
+using app::notify_systemd;
+using app::read_all;
+using app::write_atomically;
 
 // spsc_ring 加上深度和丢弃的计数。push 只能在一个线程调，pop 只能在另一个线程调。
 template <class T, std::size_t N> class Queue {
@@ -202,11 +202,6 @@ private:
     std::mutex m_;
     std::vector<Event> list_;
 };
-
-// 先写临时文件、落盘、再改名：任何时候断电，留下的要么是旧的一整份，要么是新的一整份。
-// 写不成抛 std::runtime_error。
-void write_atomically(const std::string& path, const std::string& content);
-std::string read_all(const std::string& path); // 打不开抛 std::runtime_error
 
 // 正在运行的这个程序文件的 sha256。两次运行这个值相同，就一定是同一份代码。
 std::string build_hash();

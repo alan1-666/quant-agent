@@ -3,17 +3,12 @@
 // admin 线程：运维接口、监控指标、结果文件、熔断存盘、看门狗。慢的、碰磁盘的事都在这里，
 // 核心线程只管往队列里放。
 //
-// HTTP 只听 127.0.0.1（SSH 隧道进来看）：
+// HTTP 只听 127.0.0.1（apps/common/local_http.hpp）：
 //   GET  /metrics   Prometheus 文本
 //   GET  /state     JSON：账户、持仓、熔断
 //   POST /cmd       {"cmd":"halt","scope":"strategy:3"}
 //                   cmd：halt、reduce-only、flatten、resume、enable、disable
 //                   scope：all、venue:<场所>、account:<号>、strategy:<号>
-//
-// 本机上的浏览器也能访问 127.0.0.1，所以要防恶意网页替人下命令：
-//   Host 必须是本机的名字。防 DNS 重绑定：域名被改指到 127.0.0.1，但 Host 头还是那个域名。
-//   POST 必须是 application/json，而且不能带 Origin。跨站的网页发这个类型要先发 OPTIONS 预检，
-//   我们不回应，浏览器就不会真的发。
 
 #include <cstdint>
 #include <functional>
@@ -82,9 +77,5 @@ private:
     Heartbeat beat_;
     std::thread thread_;
 };
-
-// 给 systemd 发一条状态（sd_notify 的协议就是往 NOTIFY_SOCKET 发一个 unix 数据报）。
-// 不是 systemd 拉起来的就没有这个环境变量，什么都不做，返回 false。
-bool notify_systemd(const std::string& state);
 
 } // namespace quant::trader

@@ -324,7 +324,16 @@ struct Client::Impl {
     struct Refused {
         RejectReason reason{};
         std::string why;
+        bool moved = false; // 价格跑出了保护价，单子本身没有错
     };
+    void refuse(const Refused& r, Money carried, const Report& report) {
+        if (!r.moved)
+            return reject(r.reason, r.why, carried, report);
+        // 和上链后回滚一样算撤销：核心隔一会儿再试。报成被拒，它会马上重试，
+        // 行情快的时候连着 10 次就只许减仓了
+        rpc.log("单 " + std::to_string(working->order.cl_id) + " 没有发出去：" + r.why);
+        cancel_now(carried, report);
+    }
 
     evm::SignedTx sign(const Pending& p, std::uint64_t max_fee, std::uint64_t tip) const {
         return evm::sign({.chain_id = config.chain_id,
@@ -357,7 +366,10 @@ struct Client::Impl {
                     for (std::uint64_t id : {1, 2})
                         if (const Reply* x = r.find(id);
                             x && x->error.find("revert") != std::string::npos)
-                            co_return Refused{RejectReason::None, "模拟执行失败，" + x->error};
+                            co_return Refused{
+                                RejectReason::None, "模拟执行失败，" + x->error,
+                                x->error.find("Too much requested") != std::string::npos ||
+                                    x->error.find("Too little received") != std::string::npos};
                     hex_bytes(r.at(1));
                     gas = hex_u64(r.at(2));
                 } catch (...) {
@@ -644,7 +656,7 @@ struct Client::Impl {
     asio::awaitable<std::optional<Outcome>> transact(Pending& p, const State& s,
                                                      const Report& report) {
         auto refuse = [&](const Refused& r) {
-            reject(r.reason, r.why, p.carried, report);
+            this->refuse(r, p.carried, report);
             return std::nullopt;
         };
         if (const auto no = co_await prepare(p))
@@ -746,7 +758,7 @@ struct Client::Impl {
             return Refused{RejectReason::ImpactTooLarge, "冲击超过上限"};
         const Int limit = limit_units(instrument, o);
         if (buy ? q.quote_units > limit : q.quote_units < limit)
-            return Refused{RejectReason::None, "现在的价格已经越过保护价"};
+            return Refused{RejectReason::None, "现在的价格已经越过保护价", true};
         if (buy && s.wallet.equity + s.wallet.gas_balance > config.max_funds)
             return Refused{RejectReason::None, "地址里的资金超过上限，只许卖"};
         return std::nullopt;
@@ -779,7 +791,7 @@ struct Client::Impl {
                     co_return;
                 }
                 if (const auto no = check_state(o, s, need, compete)) {
-                    reject(no->reason, no->why, carried, report);
+                    refuse(*no, carried, report);
                     co_return;
                 }
                 Pending p{.order = o,

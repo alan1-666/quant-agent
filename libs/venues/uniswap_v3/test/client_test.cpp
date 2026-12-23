@@ -251,7 +251,6 @@ TEST_F(ClientTest, RejectsBeforeSpendingAnything) {
     check(with([](auto& o) { o.qty = INT64_MAX; }), R::BadQty, "溢出");
     check(with([](auto& o) { o.qty = 90'000; }), R::InsufficientFunds, "USDC 不够");
     check(with([](auto& o) { o.qty = 90'000; }, Side::Sell), R::InsufficientFunds, "WETH 不够");
-    check(with([](auto& o) { o.price = kPrice / 2; }), R::None, "已经越过保护价");
 
     FakeChain::Wallet& w = chain.wallet(me);
     chain.head().pool.liquidity >>= 7;
@@ -293,15 +292,35 @@ TEST_F(ClientTest, RejectsBeforeSpendingAnything) {
     EXPECT_EQ(result().status, OrderStatus::Filled);
 }
 
-// 模拟的时候价格已经跑了：不发，不花 gas。
+// 价格跑出保护价，单子本身没有错：算撤销，核心隔一会儿再试；报成被拒会连着重试到熔断。
+TEST_F(ClientTest, PriceBeyondBandIsCanceled) {
+    OrderRequest o = order(Side::Buy);
+    o.price = kPrice / 2;
+    execute(o);
+    const core::ExecReport r = result();
+    EXPECT_EQ(r.status, OrderStatus::Canceled);
+    EXPECT_EQ(r.fee, 0);
+    EXPECT_EQ(sends(), 0);
+}
+
+// 模拟失败的原因不是价格：重试也没用，照报被拒，连着多了要熔断。
 TEST_F(ClientTest, SimulationFailureIsRejected) {
+    chain.wallet(me).allowance[kUsdc] = 1'000'000'000;
+    chain.simulated_revert = "STF";
+    execute(order(Side::Buy));
+    EXPECT_EQ(result().status, OrderStatus::Rejected);
+    EXPECT_EQ(sends(), 0);
+}
+
+// 模拟的时候价格已经跑了：不发，不花 gas。
+TEST_F(ClientTest, SlippageInSimulationIsCanceled) {
     chain.wallet(me).allowance[kUsdc] = 1'000'000'000;
     a.before = [&](const std::string& method) {
         if (method == "eth_estimateGas" && chain.logs.empty())
             chain.foreign_swap(true, 200'000);
     };
     execute(order(Side::Buy));
-    EXPECT_EQ(result().status, OrderStatus::Rejected);
+    EXPECT_EQ(result().status, OrderStatus::Canceled);
     EXPECT_EQ(sends(), 0);
 }
 

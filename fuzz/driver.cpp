@@ -1,5 +1,6 @@
 // 没有 libFuzzer 时（Apple 自带的 clang）用的替身：先喂语料目录里的每个文件，再对它们做随机改动。
 // 用法：<程序> <语料目录> [秒数]。真正的长时间 fuzz 在 Linux 上用 libFuzzer 跑。
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -44,8 +45,8 @@ int main(int argc, char** argv) {
                 break;
             case 3: // 删一段
                 x.erase(x.begin() + static_cast<std::ptrdiff_t>(at),
-                        x.begin() +
-                            static_cast<std::ptrdiff_t>(std::min(x.size(), at + 1 + rng() % 16)));
+                        x.begin() + static_cast<std::ptrdiff_t>(
+                                        std::min<std::size_t>(x.size(), at + 1 + rng() % 16)));
                 break;
             default: { // 接上另一份的后半段
                 const auto& y = corpus[rng() % corpus.size()];

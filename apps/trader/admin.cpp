@@ -11,21 +11,11 @@
 #include <optional>
 #include <string_view>
 
-#include <sys/socket.h>
-#include <sys/un.h>
-#include <unistd.h>
-
-#include <boost/asio/awaitable.hpp>
-#include <boost/asio/co_spawn.hpp>
-#include <boost/asio/detached.hpp>
 #include <boost/asio/io_context.hpp>
-#include <boost/asio/ip/tcp.hpp>
-#include <boost/asio/redirect_error.hpp>
 #include <boost/asio/steady_timer.hpp>
-#include <boost/asio/use_awaitable.hpp>
-#include <boost/beast/core.hpp>
-#include <boost/beast/http.hpp>
+#include <boost/system/error_code.hpp>
 
+#include "local_http.hpp"
 #include "quant/core/clock.hpp"
 #include "quant/core/idle.hpp"
 
@@ -34,14 +24,10 @@ namespace quant::trader {
 using namespace core;
 using nlohmann::json;
 namespace asio = boost::asio;
-namespace beast = boost::beast;
-namespace http = beast::http;
-using tcp = asio::ip::tcp;
 
 namespace {
 
 constexpr const char* kThread = "admin";
-constexpr std::size_t kMaxSessions = 32;
 
 const char* phase_name(std::uint8_t p) {
     switch (static_cast<oms::Phase>(p)) {
@@ -53,16 +39,6 @@ const char* phase_name(std::uint8_t p) {
         return "active";
     }
     return "?";
-}
-
-bool local_host(std::string_view host) {
-    if (auto colon = host.rfind(':'); colon != std::string_view::npos && host.back() != ']') {
-        const auto port = host.substr(colon + 1);
-        if (port.empty() || !std::ranges::all_of(port, [](char c) { return c >= '0' && c <= '9'; }))
-            return false;
-        host = host.substr(0, colon);
-    }
-    return host == "127.0.0.1" || host == "localhost";
 }
 
 std::optional<std::uint32_t> number(std::string_view text) {
@@ -106,121 +82,31 @@ std::optional<AdminCmd::Kind> parse_kind(std::string_view text) {
 
 } // namespace
 
-bool notify_systemd(const std::string& state) {
-    const char* path = std::getenv("NOTIFY_SOCKET");
-    if (!path || !*path)
-        return false;
-    sockaddr_un to{};
-    to.sun_family = AF_UNIX;
-    const std::size_t len = std::strlen(path);
-    if (len >= sizeof to.sun_path)
-        return false;
-    std::memcpy(to.sun_path, path, len);
-    if (path[0] == '@') // Linux 的抽象地址，开头是一个 0 字节
-        to.sun_path[0] = '\0';
-    int fd = ::socket(AF_UNIX, SOCK_DGRAM, 0);
-    if (fd < 0)
-        return false;
-    const auto size = static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + len);
-    const ssize_t n =
-        ::sendto(fd, state.data(), state.size(), 0, reinterpret_cast<const sockaddr*>(&to), size);
-    ::close(fd);
-    return n == static_cast<ssize_t>(state.size());
-}
-
-// ---- HTTP ----
-
 struct Admin::Server {
     Admin& admin;
     asio::io_context io{1};
-    tcp::acceptor acceptor;
+    app::LocalHttp http;
     asio::steady_timer timer{io};
-    std::size_t sessions = 0;
 
+    // 回答的是此刻的，不是上一个 10 毫秒的，所以先收一遍
     Server(Admin& a, std::uint16_t port)
-        : admin(a), acceptor(io, tcp::endpoint(asio::ip::address_v4::loopback(), port)) {}
-
-    http::response<http::string_body> answer(const http::request<http::string_body>& req) {
-        auto reply = [&](unsigned status, const char* type, std::string body) {
-            http::response<http::string_body> r{static_cast<http::status>(status), req.version()};
-            r.set(http::field::content_type, type);
-            r.set(http::field::x_content_type_options, "nosniff");
-            r.keep_alive(req.keep_alive());
-            r.body() = std::move(body);
-            r.prepare_payload();
-            return r;
-        };
-        auto refuse = [&](unsigned status, const std::string& why) {
-            return reply(status, "application/json", json{{"error", why}}.dump() + "\n");
-        };
-        if (!local_host(req[http::field::host]))
-            return refuse(403, "Host 必须是 127.0.0.1 或 localhost");
-        const auto target = req.target();
-        if (target == "/cmd") {
-            if (req.method() != http::verb::post)
-                return refuse(405, "只接受 POST");
-            if (req.find(http::field::origin) != req.end())
-                return refuse(403, "不接受网页发来的请求");
-            if (req[http::field::content_type] != "application/json")
-                return refuse(415, "Content-Type 必须是 application/json");
-            auto [status, body] = admin.command(req.body());
-            return reply(status, "application/json", std::move(body));
-        }
-        if (target != "/metrics" && target != "/state")
-            return refuse(404, "没有这个地址");
-        if (req.method() != http::verb::get)
-            return refuse(405, "只接受 GET");
-        admin.drain(); // 回答的是此刻的，不是上一个 10 毫秒的
-        if (target == "/metrics")
-            return reply(200, "text/plain; version=0.0.4", admin.metrics_text());
-        return reply(200, "application/json", admin.state_text());
-    }
-
-    asio::awaitable<void> session(tcp::socket socket) {
-        beast::tcp_stream stream(std::move(socket));
-        try {
-            beast::flat_buffer buffer;
-            for (;;) {
-                stream.expires_after(std::chrono::seconds(10)); // 连着不说话的，断掉
-                http::request_parser<http::string_body> parser;
-                parser.body_limit(4096);
-                co_await http::async_read(stream, buffer, parser, asio::use_awaitable);
-                auto response = answer(parser.get());
-                co_await http::async_write(stream, response, asio::use_awaitable);
-                if (!response.keep_alive())
-                    break;
-            }
-        } catch (const std::exception&) {
-            // 对方断开、超时、发来的不是 HTTP：都只影响这一条连接
-        }
-        beast::error_code ignored;
-        stream.socket().shutdown(tcp::socket::shutdown_both, ignored);
-        --sessions;
-    }
-
-    asio::awaitable<void> listen() {
-        for (;;) {
-            beast::error_code ec;
-            tcp::socket socket =
-                co_await acceptor.async_accept(asio::redirect_error(asio::use_awaitable, ec));
-            if (ec == asio::error::operation_aborted)
-                co_return;
-            if (ec) { // 多半是文件描述符用完了，等一会儿再接，别空转
-                asio::steady_timer pause(io, std::chrono::milliseconds(100));
-                co_await pause.async_wait(asio::use_awaitable);
-                continue;
-            }
-            if (sessions >= kMaxSessions)
-                continue; // 直接关掉
-            ++sessions;
-            asio::co_spawn(io, session(std::move(socket)), asio::detached);
-        }
-    }
+        : admin(a), http(io, port,
+                         {.metrics =
+                              [&a] {
+                                  a.drain();
+                                  return a.metrics_text();
+                              },
+                          .state =
+                              [&a] {
+                                  a.drain();
+                                  return a.state_text();
+                              },
+                          .command = [&a](const std::string& body) { return a.command(body); }}) {}
 
     void every_10ms() {
         admin.tick();
         timer.expires_after(std::chrono::milliseconds(10));
-        timer.async_wait([this](beast::error_code ec) {
+        timer.async_wait([this](boost::system::error_code ec) {
             if (!ec)
                 every_10ms();
         });
@@ -247,7 +133,7 @@ Admin::~Admin() {
 }
 
 std::uint16_t Admin::port() const {
-    return server_->acceptor.local_endpoint().port();
+    return server_->http.port();
 }
 
 void Admin::start() {
@@ -255,7 +141,7 @@ void Admin::start() {
     thread_ = std::thread([this] {
         if (config_.cpu_admin >= 0 && !pin_this_thread(config_.cpu_admin))
             log(kThread, "绑核没成功");
-        asio::co_spawn(server_->io, server_->listen(), asio::detached);
+        server_->http.start();
         server_->every_10ms();
         server_->io.run();
     });

@@ -149,7 +149,7 @@ add_subdirectory(libs/risk)
 add_subdirectory(libs/oms)
 add_subdirectory(apps/backtest)
 # 有就编。各模块分头开发，合进来之前目录还不存在。
-foreach(_dir libs/net libs/evm libs/md libs/approval libs/venues apps/trader apps/risk_guard apps/mdbench fuzz)
+foreach(_dir libs/net libs/evm libs/md libs/approval libs/venues apps/common apps/trader apps/risk_guard apps/mdbench fuzz)
     if(EXISTS ${CMAKE_SOURCE_DIR}/${_dir}/CMakeLists.txt)
         add_subdirectory(${_dir})
     endif()

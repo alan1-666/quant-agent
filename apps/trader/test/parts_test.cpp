@@ -97,10 +97,18 @@ TEST(TraderProcess, RefusesASecondInstanceOnTheSameState) {
     throws_with("已经有一个交易进程", [&] { Trader second(w.load(), w.clock()); });
 }
 
-TEST(TraderProcess, UnknownGatewayStopsTheStart) {
-    World w;
-    w.config["venues"][0]["gateway"] = "binance";
-    throws_with("不认识的网关种类", [&] { Trader t(w.load(), w.clock()); });
+TEST(TraderProcess, WrongGatewayStopsTheStart) {
+    auto start = [](const char* gateway, json options) {
+        World w;
+        w.config["venues"][0]["gateway"] = gateway;
+        w.config["venues"][0]["options"] = std::move(options);
+        Trader t(w.load(), w.clock());
+    };
+    const json mainnet = {{"network", "mainnet"}};
+    throws_with("不认识的网关种类", [&] { start("kraken", mainnet); });
+    throws_with("不是给 binance_um 用的", [&] { start("hyperliquid", mainnet); });
+    throws_with("network", [&] { start("binance", json::object()); }); // 接哪个网必须写明
+    EXPECT_NO_THROW(start("binance", mainnet));                        // 只构造，没有启动，不连网
 }
 
 TEST(TraderProcess, DamagedStateStopsTheStart) {

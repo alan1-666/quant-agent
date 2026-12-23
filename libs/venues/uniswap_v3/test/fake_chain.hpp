@@ -196,6 +196,7 @@ struct FakeChain {
     bool log_times = false;
     bool reverse_logs = false;     // 规范没有保证日志的顺序
     std::string force_revert;      // 上链执行时强行回滚
+    std::string simulated_revert;  // 模拟时强行回滚
     std::uint64_t min_tip = 0;     // 低于它的一直不打包
     std::optional<Address> frozen; // 这个地址的交易一直不打包
     std::int64_t behind_s = 0;     // 链的时间比本机慢多少，留出往前跳的余地
@@ -599,6 +600,8 @@ struct FakeNode {
             FakeChain::Block b = chain.at(params.size() > 1 ? block_of(params[1]) : latest);
             if (tx.contains("from")) {
                 try {
+                    if (!chain.simulated_revert.empty())
+                        throw std::runtime_error(chain.simulated_revert);
                     chain.run(b, Address::parse(tx["from"].get<std::string>()), to, data);
                 } catch (const std::runtime_error& e) {
                     throw std::runtime_error(std::string("execution reverted: ") + e.what());
