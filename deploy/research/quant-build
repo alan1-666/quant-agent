@@ -11,8 +11,10 @@ case "$#:${1:-}" in
 esac
 limits=(
     User=quant-build
-    # 密钥（/etc/quant）、代码运行目录、数据湖和 agent 会话（都在 /opt/quant 下）整个看不见
-    "InaccessiblePaths=/etc/quant /opt/quant"
+    # 密钥（/etc/quant）、代码运行目录、数据湖和 agent 会话（都在 /opt/quant 下）整个看不见。
+    # /dev/shm 也要挡：PrivateDevices 会把宿主机的那份原样带进来，ProtectSystem 又不管 /dev 下面，
+    # 不挡的话这次编译留下的文件，下次编译和机器上别的用户都看得到
+    "InaccessiblePaths=/etc/quant /opt/quant /dev/shm"
     ProtectHome=yes
     ProtectSystem=strict
     # 唯一能写的地方：每次都是新的内存盘，编完就没了。占用也算在内存上限里

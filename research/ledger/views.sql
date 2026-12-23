@@ -65,12 +65,23 @@ from agent_entry
 where at is not null
 group by 1;
 
--- 同一个候选换了引擎或数据会重过一遍门。只看最近那一套环境下的结果，不把新旧混在一起。
+-- 每个候选现在还算数的门结果。
+-- 1. 换了引擎或数据会重过一遍门 1 到 4，只看最近那一套环境，不把新旧混在一起。
+--    门 5 要在模拟盘跑满十几天才判，那时数据早更新过、环境已经不同，所以单独取最近一次。
+-- 2. 前面的门没过，后面的就作废：重跑时停在第一道没过的门，后面各道上次的行还留在表里。
 create view ops_gate_latest as
-select g.candidate_id, g.gate, g.passed, g.detail
-from gate_result g
-join (select distinct on (candidate_id) candidate_id, env_sha256
-      from gate_result order by candidate_id, created desc, gate desc) e using (candidate_id, env_sha256);
+with env as (
+    select distinct on (candidate_id) candidate_id, env_sha256
+    from gate_result where gate < 5 order by candidate_id, created desc, gate desc
+), latest as (
+    select g.candidate_id, g.gate, g.passed, g.detail from gate_result g join env using (candidate_id, env_sha256) where g.gate < 5
+    union all
+    (select distinct on (candidate_id) candidate_id, gate, passed, detail
+     from gate_result where gate = 5 order by candidate_id, created desc)
+)
+select candidate_id, gate, passed, detail
+from latest l
+where not exists (select from latest p where p.candidate_id = l.candidate_id and p.gate < l.gate and not p.passed);
 
 -- 每个候选一行，failure 是它停在哪里；空表示都过了，或者还没过门。
 create view ops_candidate as

@@ -1,6 +1,7 @@
 """看板和告警里的每条 SQL 都从 JSON 里取出来，在有样例数据的临时 schema 里真的跑一遍，和手算的数对。"""
 
 import json
+import operator
 import os
 import re
 import uuid
@@ -64,7 +65,11 @@ def candidate(conn, i: int, at, reject: str | None = None, stage="CANDIDATE") ->
 
 
 def gate(conn, cand: int, n: int, passed: bool, at, env="new", **detail) -> None:
-    conn.execute("insert into gate_result values (%s, %s, %s, %s, %s, %s)", (cand, n, env, passed, json.dumps(detail), at))  # fmt: skip
+    conn.execute(  # 重跑时和 run_gates 一样：同一道门更新，别的行不动
+        "insert into gate_result (candidate_id, gate, env_sha256, passed, detail, created) values (%s, %s, %s, %s, %s, %s) "
+        "on conflict (candidate_id, gate, env_sha256) do update set passed = excluded.passed, detail = excluded.detail, created = excluded.created",
+        (cand, n, env, passed, json.dumps(detail), at),
+    )
 
 
 def usage(conn, source: str, entry: str, cost: str, at) -> None:
@@ -172,11 +177,51 @@ def test_candidates_gates_and_proposals(conn):
     assert (pid, cand, stage, score, why) == (1, good, "DEDUP", Decimal("0.8"), "赌动量")
 
 
+GATES = "各道门的通过率，和平均花多少钱过一个"
+
+
+def allow_gate_5(conn) -> None:
+    """门 5 由模拟盘那一步写，放开这条约束的建表语句在它自己的改动里。"""
+    conn.execute("alter table gate_result drop constraint gate_result_gate_check")
+
+
+def test_a_failed_gate_voids_the_later_ones(conn):
+    """重跑停在第一道没过的门，后面各道上次的行还在表里，不能再算成试过、通过。"""
+    allow_gate_5(conn)
+    usage(conn, "openevolve", "1", "6", D1)
+    c = candidate(conn, 1, D1, stage="ROBUST")
+    for n in (1, 2, 3, 4):
+        gate(conn, c, n, True, D1, score=0.8)
+    gate(conn, c, 5, True, D1)
+    assert [r[2:4] for r in run(conn, GATES)] == [(1, 1)] * 5
+    gate(conn, c, 3, False, D2)  # 候选多了，锁箱的门槛变高，这次没过
+    assert [r[2:4] + r[5:] for r in run(conn, GATES)] == [(1, 1, 6), (1, 1, 6), (1, 0, None), (0, 0, None), (0, 0, None)]  # fmt: skip
+    assert [r[0] for r in run(conn, "候选停在哪里")] == ["锁箱"]
+
+
+def test_the_paper_gate_does_not_hide_the_earlier_ones(conn):
+    """模拟盘跑满十几天才判门 5，那时数据更新过，环境和门 1 到 4 不一样。"""
+    allow_gate_5(conn)
+    c = candidate(conn, 1, D1, stage="PAPER")
+    for n in (1, 2, 3, 4):
+        gate(conn, c, n, True, D1, env="d1", score=0.8)
+    gate(conn, c, 5, False, D2, env="d2")
+    assert [r[2:4] for r in run(conn, GATES)] == [(1, 1)] * 4 + [(1, 0)]
+    assert [r[0] for r in run(conn, "候选停在哪里")] == ["模拟盘"]
+
+
 def firing(conn, uid: str) -> set[str]:
-    """按 Grafana 的规则算：每行一个告警实例，数字列大于 0 就是在报。"""
-    rows = conn.execute(alerts()[uid]["data"][0]["model"]["rawSql"]).fetchall()
+    """按规则文件里写的算：condition 指到阈值表达式，表达式指到查询。每行一个告警实例，数字列过了阈值就是在报。"""
+    rule = alerts()[uid]
+    steps = {d["refId"]: d for d in rule["data"]}
+    threshold = steps[rule["condition"]]
+    assert threshold["datasourceUid"] == "__expr__" and threshold["model"]["type"] == "threshold"
+    [condition] = threshold["model"]["conditions"]
+    [limit] = condition["evaluator"]["params"]
+    over = {"gt": operator.gt, "lt": operator.lt}[condition["evaluator"]["type"]]
+    rows = conn.execute(steps[threshold["model"]["expression"]]["model"]["rawSql"]).fetchall()
     assert all(isinstance(r["value"], int) for r in rows)
-    return {r.get("name", "*") for r in rows if r["value"] > 0}
+    return {r.get("name", "*") for r in rows if over(r["value"], limit)}
 
 
 def test_budget_alerts(conn):

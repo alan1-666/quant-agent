@@ -27,16 +27,25 @@ case " $extra " in *" agent "*) ;; *)
     ssh "$host" 'test ! -e /usr/local/sbin/quant-build' || { echo "这台机器装过 agent，部件里要写上 agent 或 evolve"; exit 1; } ;;
 esac
 uv export --no-dev $group --no-hashes --format requirements-txt -q > /tmp/quant-requirements.txt
+# /opt/quant 这一层归 root，quant 只拥有里面的几个目录。不然 quant 把 runs 之类的名字换成软链接，
+# 下面以 root 建目录、改属主、写文件，就都落到链接指的地方去了。先改属主再查，查完就换不了了
+ssh "$host" '
+  set -e
+  chown root:quant /opt/quant
+  chmod 750 /opt/quant
+  links=$(find /opt/quant -maxdepth 1 -type l)
+  [ -z "$links" ] || { echo "/opt/quant 下面不许有软链接（要放到别的盘就用 bind 挂载）：$links"; exit 1; }
+'
 # 先放进只有 root 能写的目录。装进系统的单元、脚本都从这里拿，不从 quant 能改的 /opt/quant/app 拿
-ssh "$host" 'rm -rf /opt/quant-build/src.new && install -d /opt/quant-build/src.new'
+ssh "$host" 'rm -rf /opt/quant-build/src.new && install -d -m 755 /opt/quant-build /opt/quant-build/src.new'
 git archive HEAD $paths | ssh "$host" 'tar -x --no-same-permissions -C /opt/quant-build/src.new'
-scp -q /tmp/quant-requirements.txt "$host":/opt/quant/requirements.txt
+scp -q /tmp/quant-requirements.txt "$host":/opt/quant-build/requirements.txt
 ssh "$host" '
   set -e
   rm -rf /opt/quant/app.new
-  cp -r /opt/quant-build/src.new /opt/quant/app.new
-  chown -R quant:quant /opt/quant/app.new
-  sudo -u quant /opt/quant/venv/bin/pip install -q -r /opt/quant/requirements.txt
+  install -d -o quant -g quant /opt/quant/app.new
+  sudo -u quant cp -r /opt/quant-build/src.new/. /opt/quant/app.new
+  sudo -u quant /opt/quant/venv/bin/pip install -q -r /opt/quant-build/requirements.txt
   rm -rf /opt/quant-build/src; mv /opt/quant-build/src.new /opt/quant-build/src
   rm -rf /opt/quant/app.old; [ -d /opt/quant/app ] && mv /opt/quant/app /opt/quant/app.old; mv /opt/quant/app.new /opt/quant/app
   install -d -o quant -g quant /opt/quant/data

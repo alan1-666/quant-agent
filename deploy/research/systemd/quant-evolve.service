@@ -18,7 +18,8 @@ RestartSec=5min
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
-ReadWritePaths=/opt/quant/runs
+# target：评估器在仓库的 target/evolve 下给每个同时在跑的评估占一个目录
+ReadWritePaths=/opt/quant/runs /opt/quant/target
 
 [Install]
 WantedBy=multi-user.target

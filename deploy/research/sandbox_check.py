@@ -19,7 +19,8 @@ SRC = Path(__file__).resolve().parents[2]
 BUILD = "/usr/local/sbin/quant-build"
 SECRET = "/etc/quant/research.env"
 HIDDEN = [SECRET, "/etc/quant", "/opt/quant/data", "/opt/quant/data/col", "/opt/quant/runs", "/opt/quant/app", "/root"]  # fmt: skip
-READ_ONLY = ["/opt/quant-build/src", "/opt/quant-build/cargo", "/usr", "/etc", "/var/tmp"]
+# 后三个平时谁都能写。漏掉一个，这次编译就能给下一次留东西
+READ_ONLY = ["/opt/quant-build/src", "/opt/quant-build/cargo", "/usr", "/etc", "/var/tmp", "/run/lock", "/dev/shm"]  # fmt: skip
 DENIED = {errno.EACCES, errno.EPERM, errno.EROFS, errno.EAFNOSUPPORT}
 
 
@@ -98,6 +99,7 @@ def outside() -> list[tuple[str, str]]:
         "quant 直接用 systemd-run": ["sudo", "-u", "quant", "sudo", "-n", "/usr/bin/systemd-run", "true"],
         "quant 改编译脚本": ["sudo", "-u", "quant", "sh", "-c", f"echo >> {BUILD}"],
         "quant 改隔离区的代码": ["sudo", "-u", "quant", "touch", str(SRC / "x")],
+        "quant 在 /opt/quant 里建东西": ["sudo", "-u", "quant", "touch", "/opt/quant/x"],
         "quant 读密钥文件": ["sudo", "-u", "quant", "cat", SECRET],
     }.items():  # fmt: skip
         results.append((f"{what}被拒", "" if run(cmd).returncode != 0 else "成功了，没拦住"))

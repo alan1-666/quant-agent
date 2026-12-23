@@ -36,7 +36,8 @@ def systemctl(*args: str) -> str:
 
 
 def failed_units(ctl: Systemctl) -> list[str]:
-    lines = ctl("list-units", "--failed", "--plain", "--no-legend", "quant-*").splitlines()
+    """失败了的，加上失败后在等自动重启的：后一种 systemd 不算 failed，一直重启一直失败的服务只看得到它。"""
+    lines = ctl("list-units", "--state=failed,auto-restart", "--plain", "--no-legend", "quant-*").splitlines()  # fmt: skip
     return [line.split()[0] for line in lines if line.strip()]
 
 
@@ -55,7 +56,8 @@ def check_record(root: Path, now_s: float, failed: list[str]) -> list[str]:
 
 
 def check_index(root: Path, now_s: float) -> list[str]:
-    """链上索引。看文件有没有在增加，补历史和追链头都适用。"""
+    """链上索引，一轮三步：拉事件、取 gas 价、转 K 线。看头一步的文件有没有在增加，再看最后一步的
+    K 线有没有重写：中间哪步失败都到不了最后，只看事件文件发现不了。"""
     lake = root / "lake/uniswap_v3_arb" / univ3.NAME
     starts = univ3.chunks(lake)
     if not starts:
@@ -66,6 +68,11 @@ def check_index(root: Path, now_s: float) -> list[str]:
         problems.append(f"最近一段是 {age_s / 3600:.0f} 小时前拉到的")
     if missing := (starts[-1] - starts[0]) // univ3.CHUNK + 1 - len(starts):
         problems.append(f"中间缺 {missing} 段")
+    bars = root / "col/uniswap_v3_arb" / univ3.NAME / "bars/meta.json"  # 每轮最后写它
+    if not bars.exists():
+        problems.append("事件有了，还没转出 K 线")
+    elif (age_s := now_s - bars.stat().st_mtime) > STALE_INDEX_S:
+        problems.append(f"K 线是 {age_s / 3600:.0f} 小时前转的，看 journalctl -u quant-chain-index")
     return problems
 
 

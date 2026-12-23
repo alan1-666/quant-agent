@@ -3,10 +3,12 @@ import os
 import time
 import uuid
 
+import numpy as np
 import psycopg
 import pytest
 
 from research.chain import univ3
+from research.data.colfile import write_dataset
 from research.ops import __main__ as ops
 from research.registry import store
 
@@ -27,7 +29,7 @@ def conn():
     c.close()
 
 
-def lake(tmp_path, record_age_h=1.0, index_age_h=1.0, chunks=3, now=None):
+def lake(tmp_path, record_age_h=1.0, index_age_h=1.0, bars_age_h=1.0, chunks=3, now=None):
     now = now or time.time()
     hl = tmp_path / "lake/hyperliquid"
     hl.mkdir(parents=True)
@@ -38,16 +40,24 @@ def lake(tmp_path, record_age_h=1.0, index_age_h=1.0, chunks=3, now=None):
         f = pool / f"{(100 + i) * univ3.CHUNK}.parquet"
         f.touch()
         os.utime(f, (now - index_age_h * 3600,) * 2)
+    bars = tmp_path / "col/uniswap_v3_arb" / univ3.NAME / "bars"
+    write_dataset(bars, {"close": np.array([1])})
+    os.utime(bars / "meta.json", (now - bars_age_h * 3600,) * 2)
     return tmp_path
 
 
 class FakeCtl:
-    def __init__(self, failed=(), state="active", enabled="enabled", started=0):
-        self.failed, self.state, self.enabled, self.started = failed, state, enabled, started
+    def __init__(self, failed=(), restarting=(), state="active", enabled="enabled", started=0):
+        self.units = {"failed": failed, "auto-restart": restarting}
+        self.state, self.enabled, self.started = state, enabled, started
 
     def __call__(self, *args):
         if args[0] == "list-units":
-            return "".join(f"{u} loaded failed failed 说明\n" for u in self.failed)
+            # 和 systemd 一样：在等自动重启的不算 failed，要按子状态点名才列出来
+            [states] = [a.removeprefix("--state=") for a in args if a.startswith("--state=")]
+            return "".join(
+                f"{u} loaded 状态 {s} 说明\n" for s in states.split(",") for u in self.units[s]
+            )
         assert args[0] == "show"
         return f"UnitFileState={self.enabled}\nActiveState={self.state}\nActiveEnterTimestamp=@{self.started}\n"
 
@@ -69,6 +79,18 @@ def test_record_and_index_gaps_are_seen(conn, tmp_path):
     assert t["hl-record"] == (False, "上次录制是 27 小时前；上一轮录制有洞或有品种失败，看 journalctl -u quant-hl-record")  # fmt: skip
     assert t["chain-index"] == (False, "最近一段是 30 小时前拉到的；中间缺 1 段")
     assert t["units-data"] == (False, "quant-backup.service 失败了")  # 录制的失败不重复报
+
+
+def test_later_index_steps_failing_forever_are_seen(conn, tmp_path):
+    """事件照常在增加，但取 gas 价或转 K 线一直失败：服务停在等自动重启，不是 failed。"""
+    root = lake(tmp_path, bars_age_h=30)
+    ops.check(conn, "data", root, FakeCtl(restarting=["quant-chain-index.service"]))
+    t = table(conn)
+    assert t["chain-index"] == (False, "K 线是 30 小时前转的，看 journalctl -u quant-chain-index")
+    assert t["units-data"] == (False, "quant-chain-index.service 失败了")
+    (root / "col/uniswap_v3_arb" / univ3.NAME / "bars/meta.json").unlink()
+    ops.check(conn, "data", root, FakeCtl())
+    assert table(conn)["chain-index"] == (False, "事件有了，还没转出 K 线")
 
 
 def test_nothing_recorded_yet_is_a_problem_and_a_broken_check_is_reported(conn, tmp_path):

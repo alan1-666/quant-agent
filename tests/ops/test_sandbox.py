@@ -69,7 +69,7 @@ def test_the_command_line_carries_every_limit(fake):
     argv = json.loads(log.read_text())
     p = props(argv)
     assert {k: p[k] for k in ("User", "InaccessiblePaths", "ProtectHome", "ProtectSystem", "PrivateNetwork", "RestrictAddressFamilies", "NoNewPrivileges", "CapabilityBoundingSet", "MemoryMax", "RuntimeMaxSec")} == {
-        "User": "quant-build", "InaccessiblePaths": "/etc/quant /opt/quant", "ProtectHome": "yes", "ProtectSystem": "strict",
+        "User": "quant-build", "InaccessiblePaths": "/etc/quant /opt/quant /dev/shm", "ProtectHome": "yes", "ProtectSystem": "strict",
         "PrivateNetwork": "yes", "RestrictAddressFamilies": "", "NoNewPrivileges": "yes", "CapabilityBoundingSet": "",
         "MemoryMax": "2G", "RuntimeMaxSec": "330",
     }  # fmt: skip
@@ -144,6 +144,11 @@ def test_the_probe_only_accepts_a_real_refusal(tmp_path):
     if os.getuid() != 0:
         secret.chmod(0)
         assert sandbox_check.denied(lambda: sandbox_check.read(str(secret))) == ""
+
+
+def test_the_probe_tries_every_shared_scratch_place():
+    """Linux 上谁都能写的地方，除了每次都是新的 /tmp。漏掉一个，候选之间就能留东西，自检还会全部通过。"""
+    assert {"/var/tmp", "/run/lock", "/dev/shm"} <= set(sandbox_check.READ_ONLY)
 
 
 def test_hidden_paths_are_the_ones_the_units_use():

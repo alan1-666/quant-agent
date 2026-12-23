@@ -48,9 +48,10 @@ agent() {
     [ -d /opt/quant/data/col ] || die "/opt/quant/data 里没有行情，先同步过来"
 
     # 运行时写的东西放在代码目录外面，重新部署不会丢。程序按仓库里的相对路径找，所以做成链接
-    install -d -o quant -g quant /opt/quant/runs /opt/quant/build
-    for d in runs data build; do ln -sfn "/opt/quant/$d" "/opt/quant/app/$d"; done
-    (cd /opt/quant/app/agent && sudo -u quant -H npm ci --silent --omit=dev)
+    install -d -o quant -g quant /opt/quant/runs /opt/quant/build /opt/quant/target
+    for d in runs data build target; do sudo -u quant ln -sfn "/opt/quant/$d" "/opt/quant/app/$d"; done
+    # quant 的家目录就是 /opt/quant，归 root，npm 的缓存要另外指个地方
+    (cd /opt/quant/app/agent && sudo -u quant -H npm ci --silent --omit=dev --cache /opt/quant/build/npm)
     (cd /opt/quant/app && sudo -u quant -H env CXX=clang++ cmake --preset release -DQUANT_BENCH=OFF >/dev/null &&
         sudo -u quant -H cmake --build --preset release --target backtest)
 
@@ -65,10 +66,16 @@ agent() {
     install -m 755 "$here/quant-agent" /usr/local/bin/quant-agent
     visudo -qcf "$here/quant-build.sudoers"
     install -m 440 "$here/quant-build.sudoers" /etc/sudoers.d/quant-build
-    # 隔离没拦住就到此为止：后面的服务一个都不启动，以前装的、会编译策略的也停掉
+    # 隔离没拦住就到此为止：后面的服务一个都不启动。先收回 sudo，这样不管谁来调都编不了；
+    # 以前装的、会编译策略的服务停掉并取消开机自启，不然重启一次又跑起来了
     python3 "$here/sandbox_check.py" || {
-        systemctl stop quant-evolve.service quant-agent-wake.timer quant-agent-wake.service 2>/dev/null || true
-        die "编译隔离的自检没过，看上面哪一项"
+        rm -f /etc/sudoers.d/quant-build
+        # 一个一个来：有一个没装过，systemctl disable 会整条命令都不做
+        for u in quant-evolve.service quant-{agent-wake,decay}.{timer,service}; do
+            systemctl cat "$u" >/dev/null 2>&1 || continue
+            systemctl disable -q --now "$u" || echo "$u 没停掉，要手工停" >&2
+        done
+        die "编译隔离的自检没过，看上面哪一项。会编译策略的服务都停用了，修好后重新部署；原来开着进化循环的，部件要写 evolve"
     }
 
     units quant-db-tunnel.service quant-check@.service quant-check@.timer quant-agent-export.service quant-agent-export.timer \
