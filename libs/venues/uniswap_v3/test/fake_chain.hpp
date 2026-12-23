@@ -340,6 +340,24 @@ struct FakeChain {
             swap_log(kFactory, b.pool, up ? s.out : s.in, up, up ? s.in : s.out, !up, b.number));
     }
 
+    // 有人在 [lower, upper) 里加流动性。包含现在的价格才影响池子。
+    void mint(std::int32_t lower, std::int32_t upper, std::uint64_t amount) {
+        Block& b = head();
+        if (lower <= b.pool.tick && b.pool.tick < upper)
+            b.pool.liquidity += amount;
+        const auto word = [](std::int64_t v) { return U256::from_i128(v).hex(); };
+        logs.push_back(
+            {{"address", evm::to_hex(kPool.bytes)},
+             {"topics",
+              {evm::event_topic("Mint(address,address,int24,int24,uint128,uint256,uint256)").hex(),
+               kRouter.word().hex(), word(lower), word(upper)}},
+             {"data", kRouter.word().hex() + U256::of(amount).hex().substr(2) + word(1).substr(2) +
+                          word(1).substr(2)},
+             {"blockNumber", hex_of(b.number)},
+             {"logIndex", hex_of(logs.size())},
+             {"removed", false}});
+    }
+
     // 出一个新块。advance_s 为空就用现在的时间。
     void mine(std::optional<std::int64_t> advance_s = {}) {
         Block b = head();

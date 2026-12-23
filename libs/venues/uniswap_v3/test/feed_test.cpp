@@ -166,6 +166,51 @@ TEST_F(FeedTest, LooksFurtherBackWhenPoolIsQuiet) {
     EXPECT_EQ(std::stoll(bars()[0]), t0 * 1'000'000'000 - 3 * kMinute);
 }
 
+// 想要的第一分钟里才有第一笔成交：开盘价要用更早的那笔，不能把半截的一分钟当成完整的。
+TEST_F(FeedTest, FirstBarIsNeverPartial) {
+    const std::int64_t t0 = 1'800'000'000;
+    chain.genesis(t0 - 5'000, kSqrtPrice);
+    chain.foreign_swap(true, 5'000);
+    chain.mine(4'000);
+    chain.mine(850); // t0 − 150 秒，在 t0 − 3 分钟开始的那一分钟的中间
+    chain.foreign_swap(false, 90'000);
+    for (int i = 0; i < 20; ++i)
+        chain.mine(10);
+    Feed f(config((t0 - 180) * 1'000'000'000));
+    catch_up(f);
+    std::vector<core::Kline> k;
+    for (const core::Msg& m : out)
+        if (const auto* x = std::get_if<core::Kline>(&m))
+            k.push_back(*x);
+    ASSERT_GE(k.size(), 2U);
+    EXPECT_EQ(k[0].open_time_ns, (t0 - 180) * 1'000'000'000);
+    EXPECT_GT(k[0].open, k[0].close); // 开盘是上一笔的价格，收盘是这一笔的
+    EXPECT_EQ(k[0].high, k[0].open);
+}
+
+// 区间是左闭右开：上界正好等于现在的 tick，不影响流动性；下界正好等于就影响。
+// 判错了，推出来的流动性会和合约的不一样，直接报错。
+TEST_F(FeedTest, MintCountsOnlyWhenRangeHoldsThePrice) {
+    const std::int64_t t0 = 1'800'000'000;
+    chain.genesis(t0 - 600, kSqrtPrice);
+    chain.foreign_swap(true, 5);
+    for (int i = 0; i < 60; ++i)
+        chain.mine(10);
+    Feed f(config((t0 - 300) * 1'000'000'000));
+    catch_up(f);
+    const std::int32_t tick = chain.head().pool.tick;
+    const auto before = chain.head().pool.liquidity;
+    chain.mint(tick - 10, tick, 1'000);
+    chain.mint(tick + 1, tick + 10, 1'000);
+    chain.mint(tick, tick + 1, 7);
+    EXPECT_TRUE(chain.head().pool.liquidity == before + 7);
+    for (int i = 0; i < 6; ++i) {
+        chain.mine(1);
+        catch_up(f);
+    }
+    EXPECT_EQ(f.request().calls, 2);
+}
+
 TEST_F(FeedTest, DetectsReorgAndMissedEvents) {
     const std::int64_t t0 = 1'800'000'000;
     chain.genesis(t0 - 600, kSqrtPrice);
