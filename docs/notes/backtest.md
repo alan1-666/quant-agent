@@ -30,6 +30,7 @@ backtest --strategy x.wasm --data data/col --refdata data/refdata.json --out run
 | `result.json` | 参数、时间范围、期初期末权益、手续费、资金费、绩效指标、交易统计、按年按月的收益 |
 | `equity/` | 每分钟一个点的权益曲线（列文件，Python 用 `read_dataset` 读） |
 | `fills/` | 每一笔成交：时间、方向、价格、数量、手续费、是挂单还是吃单 |
+| `targets/` | 策略给出的目标仓位，只在变化时记一条：时间、品种、仓位。评测用它比较两个策略（A1.5） |
 
 退出码：0 正常；1 出错；2 参数不对；3 跑完了但风控拦过单，或者池子里有单子因为冲击太大被拒（结果不能直接用，见下）。
 

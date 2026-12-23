@@ -129,6 +129,7 @@ Result run(const Params& p) {
     std::vector<oms::Command> cmds;
     std::vector<ExecReport> reports;
     std::vector<wasm::layout::BarInput> inputs;
+    std::map<std::uint32_t, double> standing; // 每个品种当前生效的目标
     inputs.reserve(feeds.size());
 
     // 把订单管理的命令交给成交模型，把回报送回去，直到两边都没有新东西。
@@ -226,6 +227,11 @@ Result run(const Params& p) {
             if (pool && target.weight < 0)
                 throw wasm::StrategyError("品种 " + std::to_string(target.instrument_id) +
                                           " 是现货，目标仓位不能是负数");
+            if (auto [last, first] = standing.try_emplace(target.instrument_id, target.weight);
+                first || last->second != target.weight) {
+                last->second = target.weight;
+                r.targets.push_back({now, target.instrument_id, target.weight});
+            }
             oms.on_target(target.instrument_id, target.weight, now, cmds);
         }
         oms.on_timer(now, cmds);
@@ -292,6 +298,21 @@ void write(const Result& r, const Params& p, const std::filesystem::path& out) {
         w.add("price", std::span<const std::int64_t>(price));
         w.add("qty", std::span<const std::int64_t>(qty));
         w.add("fee", std::span<const std::int64_t>(fee));
+        w.finish();
+    }
+
+    {
+        std::vector<std::int64_t> ts, id;
+        std::vector<double> weight;
+        for (const auto& t : r.targets) {
+            ts.push_back(t.ts_ns);
+            id.push_back(t.instrument_id);
+            weight.push_back(t.weight);
+        }
+        DatasetWriter w(out / "targets");
+        w.add("ts_ns", std::span<const std::int64_t>(ts));
+        w.add("instrument_id", std::span<const std::int64_t>(id));
+        w.add("weight", std::span<const double>(weight));
         w.finish();
     }
 

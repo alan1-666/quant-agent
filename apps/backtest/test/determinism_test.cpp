@@ -136,6 +136,12 @@ TEST(HandComputed, FourMinuteBacktestMatchesPenAndPaper) {
     EXPECT_EQ(r.equity[2], usd("10095.9995"));
     EXPECT_EQ(r.equity[3], usd("10095.9281102"));
 
+    // 策略每分钟都给 0.5，目标没变过，所以只记一条
+    ASSERT_EQ(r.targets.size(), 1u);
+    EXPECT_EQ(r.targets[0].ts_ns, kStart + kMin);
+    EXPECT_EQ(r.targets[0].instrument_id, 1u);
+    EXPECT_EQ(r.targets[0].weight, 0.5);
+
     ASSERT_EQ(r.fills.size(), 2u);
     EXPECT_EQ(r.fills[0].side, Side::Buy);
     EXPECT_EQ(r.fills[0].price, 5'001'000); // 50010.00

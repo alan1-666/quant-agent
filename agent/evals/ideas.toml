@@ -1,0 +1,451 @@
+# 策略代码评测：30 个想法，每个一份参考策略。
+#
+# idea     发给 agent 的原话。规则写全，所以正确的实现只有一种仓位。
+# holdout  留出题：不用来调技能，只看总通过率。技能正文里不能出现和它们同类的例子。
+# 其余字段拼成一份完整的参考源码（见 grade.py 的 reference_source）：
+#   ids 品种编号（1 是币安 BTCUSDT 永续，2 是币安 ETHUSDT 永续）；minutes K 线周期；warmup 回看根数；
+#   state 策略自己要记住的东西；body 是 on_bar 的正文，里面可以直接用：
+#     b、c   第一个品种的 K 线和收盘价（c[0] 是最新的）      e   第二个品种的收盘价
+#     out.set(品种, 目标仓位)
+#
+# 参考策略由 tests/evals/test_ideas.py 里另一份独立的 Python 实现逐点核对。
+
+[[ideas]]
+id = "tsmom-28d"
+idea = "BTC，用日线。最新收盘价高于 28 根之前的收盘价就满仓做多，否则满仓做空。"
+ids = [1]
+minutes = 1440
+warmup = 29
+body = "out.set(BTC, if c[0] > c[28] { 1.0 } else { -1.0 });"
+
+[[ideas]]
+id = "ma-cross"
+idea = "BTC，用 4 小时线。最近 20 根收盘价的平均高于最近 100 根的平均就满仓做多，否则空仓。都包含最新一根。"
+ids = [1]
+minutes = 240
+warmup = 100
+body = "out.set(BTC, if math::mean(&c[..20]) > math::mean(&c[..100]) { 1.0 } else { 0.0 });"
+
+[[ideas]]
+id = "donchian-breakout"
+idea = "BTC，用小时线。最新收盘价高于它之前 48 根的最高价就转为满仓做多，低于之前 48 根的最低价就转为满仓做空，其他时候保持原来的仓位。一开始空仓。"
+ids = [1]
+minutes = 60
+warmup = 49
+state = "w: f64"
+body = """
+let hi = (1..=48).map(|i| b.get(i).high).fold(f64::MIN, f64::max);
+let lo = (1..=48).map(|i| b.get(i).low).fold(f64::MAX, f64::min);
+if c[0] > hi {
+    self.w = 1.0;
+} else if c[0] < lo {
+    self.w = -1.0;
+}
+out.set(BTC, self.w);
+"""
+
+[[ideas]]
+id = "rsi-reversal"
+idea = "BTC，用小时线。RSI 用最近 14 次涨跌的简单平均来算：100 × 涨幅之和 ÷（涨幅之和 + 跌幅之和），涨跌用价差。RSI 低于 30 满仓做多，高于 70 满仓做空。做多后 RSI 回到 50 或以上平仓，做空后 RSI 回到 50 或以下平仓。"
+ids = [1]
+minutes = 60
+warmup = 15
+state = "w: f64"
+body = """
+let (mut up, mut down) = (0.0, 0.0);
+for i in 0..14 {
+    let d = c[i] - c[i + 1];
+    if d > 0.0 { up += d } else { down -= d }
+}
+let rsi = if up + down > 0.0 { 100.0 * up / (up + down) } else { 50.0 };
+if (self.w > 0.0 && rsi >= 50.0) || (self.w < 0.0 && rsi <= 50.0) {
+    self.w = 0.0;
+}
+if rsi < 30.0 {
+    self.w = 1.0;
+} else if rsi > 70.0 {
+    self.w = -1.0;
+}
+out.set(BTC, self.w);
+"""
+
+[[ideas]]
+id = "bollinger-reversion"
+idea = "BTC，用小时线。算最近 20 根收盘价的平均和样本标准差，都包含最新一根。收盘价低于平均减 2 倍标准差满仓做多，高于平均加 2 倍标准差满仓做空。做多后收盘价回到平均或以上平仓，做空后回到平均或以下平仓。"
+ids = [1]
+minutes = 60
+warmup = 20
+state = "w: f64"
+body = """
+let (m, s) = (math::mean(&c), math::stddev(&c));
+if (self.w > 0.0 && c[0] >= m) || (self.w < 0.0 && c[0] <= m) {
+    self.w = 0.0;
+}
+if c[0] < m - 2.0 * s {
+    self.w = 1.0;
+} else if c[0] > m + 2.0 * s {
+    self.w = -1.0;
+}
+out.set(BTC, self.w);
+"""
+
+[[ideas]]
+id = "vol-target-long"
+idea = "BTC，用日线。一直做多，仓位等于 2% 除以日波动率，最多满仓。日波动率是最近 30 个日对数收益率的样本标准差。"
+ids = [1]
+minutes = 1440
+warmup = 31
+body = """
+let r: Vec<f64> = c.windows(2).map(|w| math::ln(w[0] / w[1])).collect();
+out.set(BTC, (0.02 / math::stddev(&r)).min(1.0));
+"""
+
+[[ideas]]
+id = "funding-contrarian"
+idea = "BTC，用小时线。最新资金费率高于 0.01%（0.0001）就满仓做空，低于 0 就满仓做多，其他时候空仓。"
+ids = [1]
+minutes = 60
+warmup = 1
+body = """
+let f = ctx.funding_rate(BTC);
+out.set(BTC, if f > 0.0001 { -1.0 } else if f < 0.0 { 1.0 } else { 0.0 });
+"""
+
+[[ideas]]
+id = "late-utc-hours"
+idea = "BTC，用小时线。每天只在 UTC 21:00 到 23:00 这两个小时持有满仓多头，其他时候空仓。"
+ids = [1]
+minutes = 60
+warmup = 1
+body = """
+let hour = ctx.now_ns() / 3_600_000_000_000 % 24;
+out.set(BTC, if hour == 21 || hour == 22 { 1.0 } else { 0.0 });
+"""
+
+[[ideas]]
+id = "weekday-long"
+idea = "BTC，用日线。UTC 周一到周五全天满仓做多，周六和周日全天空仓。"
+ids = [1]
+minutes = 1440
+warmup = 1
+body = """
+// 日线在 UTC 零点收盘，这时刚开始的就是要持仓的那一天。1970-01-01 是周四，所以加 4，0 是周日。
+let weekday = (ctx.now_ns() / 86_400_000_000_000 + 4) % 7;
+out.set(BTC, if (1..=5).contains(&weekday) { 1.0 } else { 0.0 });
+"""
+
+[[ideas]]
+id = "relative-strength-pair"
+idea = "BTC 和 ETH，用日线。比较两者最近 14 根的涨幅（最新收盘价除以 14 根之前的收盘价），涨得多的做多 0.5，另一个做空 0.5。一样多就都空仓。"
+ids = [1, 2]
+minutes = 1440
+warmup = 15
+body = """
+let (x, y) = (c[0] / c[14], e[0] / e[14]);
+let w = if x > y { 0.5 } else if x < y { -0.5 } else { 0.0 };
+out.set(BTC, w);
+out.set(ETH, -w);
+"""
+
+[[ideas]]
+id = "ratio-zscore"
+idea = "BTC 和 ETH，用小时线。算 ln(ETH 收盘价 ÷ BTC 收盘价)，取最近 168 根的平均和样本标准差（含最新一根），得到最新值的 z 分数。z 大于 2 时 ETH 做空 0.5、BTC 做多 0.5；z 小于 −2 时反过来；z 的绝对值小于 0.5 时两边都平仓；其他时候保持不变。"
+ids = [1, 2]
+minutes = 60
+warmup = 168
+state = "w: f64"
+body = """
+let r: Vec<f64> = c.iter().zip(&e).map(|(x, y)| math::ln(y / x)).collect();
+let z = (r[0] - math::mean(&r)) / math::stddev(&r);
+if z > 2.0 {
+    self.w = 0.5;
+} else if z < -2.0 {
+    self.w = -0.5;
+} else if z.abs() < 0.5 {
+    self.w = 0.0;
+}
+out.set(BTC, self.w);
+out.set(ETH, -self.w);
+"""
+
+[[ideas]]
+id = "dual-momentum"
+idea = "BTC 和 ETH，用日线。看两者最近 30 根的涨幅，把全部仓位给涨幅大的那个做多，另一个空仓。如果连涨幅大的那个也没有上涨，两个都空仓。"
+ids = [1, 2]
+minutes = 1440
+warmup = 31
+body = """
+let (x, y) = (c[0] / c[30] - 1.0, e[0] / e[30] - 1.0);
+out.set(BTC, if x >= y && x > 0.0 { 1.0 } else { 0.0 });
+out.set(ETH, if y > x && y > 0.0 { 1.0 } else { 0.0 });
+"""
+
+[[ideas]]
+id = "atr-trailing-stop"
+idea = "BTC，用 4 小时线，只做多。空仓时，最新收盘价高于它之前 30 根的最高价就满仓做多。持仓期间记住入场以来最高的收盘价（含入场那根和最新一根），最新收盘价比它低超过 3 倍 ATR 就平仓。ATR 是最近 14 根真实波幅的简单平均，真实波幅取 最高减最低、|最高减前收|、|最低减前收| 里最大的。平仓的那一根不重新入场。"
+ids = [1]
+minutes = 240
+warmup = 31
+state = "w: f64, peak: f64"
+body = """
+let tr = |i: usize| {
+    let (k, prev) = (b.get(i), c[i + 1]);
+    (k.high - k.low).max((k.high - prev).abs()).max((k.low - prev).abs())
+};
+let atr = (0..14).map(tr).sum::<f64>() / 14.0;
+if self.w > 0.0 {
+    self.peak = self.peak.max(c[0]);
+    if c[0] < self.peak - 3.0 * atr {
+        self.w = 0.0;
+    }
+} else if c[0] > (1..=30).map(|i| b.get(i).high).fold(f64::MIN, f64::max) {
+    self.w = 1.0;
+    self.peak = c[0];
+}
+out.set(BTC, self.w);
+"""
+
+[[ideas]]
+id = "volume-spike"
+idea = "ETH，用小时线，只做多。最新一根的成交量超过它之前 24 根平均成交量的 3 倍，并且收盘价高于开盘价，就满仓做多，持有 12 根后平仓。持有期间再次满足条件，就从那一根起重新数 12 根。"
+ids = [2]
+minutes = 60
+warmup = 25
+state = "left: u32"
+body = """
+let avg = (1..=24).map(|i| b.get(i).volume).sum::<f64>() / 24.0;
+let k = b.get(0);
+self.left = if k.volume > 3.0 * avg && k.close > k.open { 12 } else { self.left.saturating_sub(1) };
+out.set(ETH, if self.left > 0 { 1.0 } else { 0.0 });
+"""
+
+[[ideas]]
+id = "quiet-trend"
+idea = "BTC，用日线。振幅定义为（最高 − 最低）÷ 收盘。最近 5 根的平均振幅小于最近 20 根平均振幅的 0.8 倍时，按最近 20 根的方向满仓：最新收盘价高于 20 根之前就做多，否则做空。不满足时空仓。"
+ids = [1]
+minutes = 1440
+warmup = 21
+body = """
+let range = |n: usize| (0..n).map(|i| { let k = b.get(i); (k.high - k.low) / k.close }).sum::<f64>() / n as f64;
+let dir = if c[0] > c[20] { 1.0 } else { -1.0 };
+out.set(BTC, if range(5) < 0.8 * range(20) { dir } else { 0.0 });
+"""
+
+[[ideas]]
+id = "three-day-streak"
+idea = "ETH，用日线。连续 3 根收盘价都比前一根低，就满仓做多；连续 3 根都比前一根高，就满仓做空；其他时候空仓。"
+ids = [2]
+minutes = 1440
+warmup = 4
+body = """
+let up = (0..3).all(|i| c[i] > c[i + 1]);
+let down = (0..3).all(|i| c[i] < c[i + 1]);
+out.set(ETH, if down { 1.0 } else if up { -1.0 } else { 0.0 });
+"""
+
+[[ideas]]
+id = "macd"
+idea = "BTC，用 4 小时线。回看 200 根收盘价，从最早一根开始递推指数平均（初值取最早那根的收盘价，平滑系数 2 ÷ (N + 1)）。DIF 是 12 根的指数平均减 26 根的，DEA 是 DIF 的 9 根指数平均（初值 0）。最新的 DIF 高于 DEA 满仓做多，否则满仓做空。"
+ids = [1]
+minutes = 240
+warmup = 200
+body = """
+let (mut fast, mut slow, mut dea, mut dif) = (c[199], c[199], 0.0, 0.0);
+for x in c.iter().rev().skip(1) {
+    fast += (x - fast) * 2.0 / 13.0;
+    slow += (x - slow) * 2.0 / 27.0;
+    dif = fast - slow;
+    dea += (dif - dea) * 2.0 / 10.0;
+}
+out.set(BTC, if dif > dea { 1.0 } else { -1.0 });
+"""
+
+[[ideas]]
+id = "two-step-trend"
+idea = "BTC，用日线，只做多。最新收盘价高于最近 50 根的平均就满仓；不高于 50 根平均、但高于最近 150 根的平均就半仓；其他时候空仓。平均都包含最新一根。"
+ids = [1]
+minutes = 1440
+warmup = 150
+body = """
+let above = |n: usize| c[0] > math::mean(&c[..n]);
+out.set(BTC, if above(50) { 1.0 } else if above(150) { 0.5 } else { 0.0 });
+"""
+
+[[ideas]]
+id = "multi-horizon"
+idea = "BTC，用日线。分别看最近 7、30、90 根的方向：最新收盘价高于那么多根之前就是 +1，否则是 −1。仓位等于三个方向的平均。"
+ids = [1]
+minutes = 1440
+warmup = 91
+body = "out.set(BTC, [7, 30, 90].iter().map(|&n| if c[0] > c[n] { 1.0 } else { -1.0 }).sum::<f64>() / 3.0);"
+
+[[ideas]]
+id = "range-position"
+idea = "BTC，用小时线。取最近 72 根（含最新一根）的最高价和最低价，算最新收盘价在这个区间里的位置 p，最低处是 0，最高处是 1。仓位等于 1 − 2p：在底部满仓做多，在顶部满仓做空。"
+ids = [1]
+minutes = 60
+warmup = 72
+body = """
+let hi = (0..72).map(|i| b.get(i).high).fold(f64::MIN, f64::max);
+let lo = (0..72).map(|i| b.get(i).low).fold(f64::MAX, f64::min);
+out.set(BTC, if hi > lo { 1.0 - 2.0 * (c[0] - lo) / (hi - lo) } else { 0.0 });
+"""
+
+[[ideas]]
+id = "half-day-momentum"
+holdout = true
+idea = "BTC，用小时线。每天 UTC 12:00，看当天 0 点到 12 点是涨是跌：涨了就满仓做多，否则满仓做空，持有到当天 24:00 平仓。0 点到 12 点之间空仓。"
+ids = [1]
+minutes = 60
+warmup = 13
+state = "w: f64"
+body = """
+match ctx.now_ns() / 3_600_000_000_000 % 24 {
+    12 => self.w = if c[0] > c[12] { 1.0 } else { -1.0 },
+    0 => self.w = 0.0,
+    _ => {}
+}
+out.set(BTC, self.w);
+"""
+
+[[ideas]]
+id = "keltner-breakout"
+holdout = true
+idea = "ETH，用 4 小时线。中线是最近 20 根收盘价的平均，ATR 是最近 20 根真实波幅的简单平均（真实波幅取 最高减最低、|最高减前收|、|最低减前收| 里最大的），都包含最新一根。收盘价高于中线加 2 倍 ATR 满仓做多，低于中线减 2 倍 ATR 满仓做空。做多后收盘价跌到中线或以下平仓，做空后涨到中线或以上平仓。"
+ids = [2]
+minutes = 240
+warmup = 21
+state = "w: f64"
+body = """
+let tr = |i: usize| {
+    let (k, prev) = (b.get(i), c[i + 1]);
+    (k.high - k.low).max((k.high - prev).abs()).max((k.low - prev).abs())
+};
+let atr = (0..20).map(tr).sum::<f64>() / 20.0;
+let mid = math::mean(&c[..20]);
+if (self.w > 0.0 && c[0] <= mid) || (self.w < 0.0 && c[0] >= mid) {
+    self.w = 0.0;
+}
+if c[0] > mid + 2.0 * atr {
+    self.w = 1.0;
+} else if c[0] < mid - 2.0 * atr {
+    self.w = -1.0;
+}
+out.set(ETH, self.w);
+"""
+
+[[ideas]]
+id = "btc-leads-eth"
+holdout = true
+idea = "只交易 ETH，信号来自 BTC，用 15 分钟线。BTC 最新一根比前一根收盘价涨超过 0.5% 就满仓做多 ETH，跌超过 0.5% 就满仓做空 ETH，持有 4 根后平仓。持有期间出现新信号，就换成新信号的方向并重新数 4 根。"
+ids = [1, 2]
+minutes = 15
+warmup = 2
+state = "w: f64, left: u32"
+body = """
+let r = c[0] / c[1] - 1.0;
+if r.abs() > 0.005 {
+    self.w = if r > 0.0 { 1.0 } else { -1.0 };
+    self.left = 4;
+} else {
+    self.left = self.left.saturating_sub(1);
+}
+out.set(ETH, if self.left > 0 { self.w } else { 0.0 });
+"""
+
+[[ideas]]
+id = "inverse-vol-weights"
+holdout = true
+idea = "BTC 和 ETH，用日线，两个都一直做多，合计满仓。每个的仓位和它的波动率成反比，波动率是最近 30 个日对数收益率的样本标准差。"
+ids = [1, 2]
+minutes = 1440
+warmup = 31
+body = """
+let inv = |p: &[f64]| 1.0 / math::stddev(&p.windows(2).map(|w| math::ln(w[0] / w[1])).collect::<Vec<_>>());
+let (x, y) = (inv(&c), inv(&e));
+out.set(BTC, x / (x + y));
+out.set(ETH, y / (x + y));
+"""
+
+[[ideas]]
+id = "buy-the-dip"
+holdout = true
+idea = "BTC，用日线，只做多。看最新收盘价比最近 60 根里最高的收盘价低多少：低 20% 或更多就满仓，低 10% 到 20% 就半仓，不到 10% 就空仓。"
+ids = [1]
+minutes = 1440
+warmup = 60
+body = """
+let drop = 1.0 - c[0] / c.iter().copied().fold(f64::MIN, f64::max);
+out.set(BTC, if drop >= 0.2 { 1.0 } else if drop >= 0.1 { 0.5 } else { 0.0 });
+"""
+
+[[ideas]]
+id = "momentum-funding-filter"
+holdout = true
+idea = "ETH，用 4 小时线，只做多。最新收盘价高于 84 根之前就满仓做多，但最新资金费率高于 0.01%（0.0001）时空仓。没有上涨时也空仓。"
+ids = [2]
+minutes = 240
+warmup = 85
+body = "out.set(ETH, if c[0] > c[84] && ctx.funding_rate(ETH) <= 0.0001 { 1.0 } else { 0.0 });"
+
+[[ideas]]
+id = "vol-regime-switch"
+holdout = true
+idea = "BTC，用日线。比较最近 10 个和最近 60 个日对数收益率的样本标准差。短的大于长的时候反着上一根做：上一根涨就满仓做空，否则满仓做多。短的不大于长的时候顺着上一根做：涨就满仓做多，否则满仓做空。「上一根」指刚收盘的这根和它前一根收盘价比。"
+ids = [1]
+minutes = 1440
+warmup = 61
+body = """
+let r: Vec<f64> = c.windows(2).map(|w| math::ln(w[0] / w[1])).collect();
+let follow = if c[0] > c[1] { 1.0 } else { -1.0 };
+out.set(BTC, if math::stddev(&r[..10]) > math::stddev(&r[..60]) { -follow } else { follow });
+"""
+
+[[ideas]]
+id = "equal-weight-hold"
+holdout = true
+idea = "BTC 和 ETH 各占一半仓位，一直做多，用日线。"
+ids = [1, 2]
+minutes = 1440
+warmup = 1
+body = """
+out.set(BTC, 0.5);
+out.set(ETH, 0.5);
+"""
+
+[[ideas]]
+id = "momentum-stop-loss"
+holdout = true
+idea = "BTC，用 4 小时线，只做多。最新收盘价高于 42 根之前叫「有动量」。空仓且有动量时满仓做多，记下入场那根的收盘价。持仓时，动量消失就平仓；最新收盘价比入场价低 5% 或更多就止损平仓，止损后要等动量消失过一次，才能再次入场。"
+ids = [1]
+minutes = 240
+warmup = 43
+state = "w: f64, entry: f64, blocked: bool"
+body = """
+if c[0] <= c[42] {
+    self.w = 0.0;
+    self.blocked = false;
+} else if self.w > 0.0 {
+    if c[0] <= self.entry * 0.95 {
+        self.w = 0.0;
+        self.blocked = true;
+    }
+} else if !self.blocked {
+    self.w = 1.0;
+    self.entry = c[0];
+}
+out.set(BTC, self.w);
+"""
+
+[[ideas]]
+id = "efficiency-ratio"
+holdout = true
+idea = "BTC，用 4 小时线。效率定义为：最新收盘价和 30 根之前的差的绝对值，除以这 30 次收盘价变动的绝对值之和。效率大于 0.3 时，按这 30 根的方向满仓：涨了做多，跌了做空。否则空仓。"
+ids = [1]
+minutes = 240
+warmup = 31
+body = """
+let path: f64 = c.windows(2).map(|w| (w[0] - w[1]).abs()).sum();
+let net = c[0] - c[30];
+out.set(BTC, if path > 0.0 && net.abs() / path > 0.3 { net.signum() } else { 0.0 });
+"""

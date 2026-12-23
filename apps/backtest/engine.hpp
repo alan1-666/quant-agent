@@ -41,6 +41,13 @@ struct Fill {
     Money fee{};
 };
 
+// 策略给出的目标仓位，只在变化时记一条。
+struct TargetChange {
+    std::int64_t ts_ns{}; // 策略看到的那根线收盘的时刻
+    std::uint32_t instrument_id{};
+    double weight{};
+};
+
 struct Result {
     Metrics metrics;
     std::int64_t first_ns{}, last_ns{}; // 实际跑到的时间范围：第一根线的开始、最后一根线的结束
@@ -62,13 +69,14 @@ struct Result {
     std::vector<std::int64_t> times_ns;                                // 每分钟一个点
     std::vector<Money> equity;
     std::vector<Fill> fills;
+    std::vector<TargetChange> targets;
 };
 
 // 出错抛异常：数据或品种信息有问题是 std::runtime_error / std::invalid_argument，
 // 策略模块有问题是 wasm::LoadError / wasm::StrategyError。
 Result run(const Params& params);
 
-// 把结果写到目录里：result.json、equity/（列文件）、fills/（列文件）。
+// 把结果写到目录里：result.json、equity/（列文件）、fills/、targets/（列文件）。
 void write(const Result& result, const Params& params, const std::filesystem::path& out_dir);
 
 } // namespace quant::backtest
