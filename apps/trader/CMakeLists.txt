@@ -21,12 +21,14 @@ add_dependencies(trader_test seed_wasm)
 
 # 真网关接各家测试用的假交易所。假交易所是各家网关自己的，这里按仓库里的路径引用。
 quant_test(trader_live_test test/live_binance_test.cpp test/live_hyperliquid_test.cpp
-    LIBS quant_trader wasmtime Boost::beast OpenSSL::Crypto
+    test/live_uniswap_test.cpp
+    LIBS quant_trader quant_sim bigint wasmtime Boost::beast OpenSSL::Crypto
     ENV TSAN_OPTIONS=report_signal_unsafe=0)
 target_include_directories(trader_live_test PRIVATE ${CMAKE_SOURCE_DIR}
     ${CMAKE_SOURCE_DIR}/libs/net/test ${CMAKE_SOURCE_DIR}/libs/net/src
     ${CMAKE_SOURCE_DIR}/libs/venues/hyperliquid/src)
 target_compile_definitions(trader_live_test PRIVATE
+    UNISWAP_FIXTURES="${CMAKE_SOURCE_DIR}/libs/venues/uniswap_v3/test"
     QUANT_SEED_WASM="${CMAKE_SOURCE_DIR}/target/wasm32-unknown-unknown/release/strategy_module.wasm")
 add_dependencies(trader_live_test seed_wasm)
 

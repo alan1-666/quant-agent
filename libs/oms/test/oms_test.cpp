@@ -553,7 +553,10 @@ TEST(Circuit, FlattenClosesThePositionImmediatelyAndIgnoresNewTargets) {
     EXPECT_EQ(close.kind, OrderKind::Ioc); // 不挂单，直接吃
     EXPECT_EQ(close.side, Side::Sell);
     EXPECT_EQ(close.qty, 100);
-    f.report(close, OrderStatus::Filled, 1 * kSec, 100);
+    f.report(close, OrderStatus::New, 1 * kSec); // 交易所说收到了：等它成交，不能撤自己的平仓单
+    f.oms.on_timer(2 * kSec, f.out);
+    EXPECT_TRUE(f.take().empty());
+    f.report(close, OrderStatus::Filled, 2 * kSec, 100);
     EXPECT_EQ(f.oms.position(1), 0);
     f.oms.on_target(1, 0.5, 2 * kSec, f.out);
     f.oms.on_timer(10 * kMin, f.out);

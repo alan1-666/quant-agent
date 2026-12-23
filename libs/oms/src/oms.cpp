@@ -178,7 +178,11 @@ void Oms::pump(Leg& l, std::int64_t now_ns, std::vector<Command>& out) {
         bool wanted = l.has_target && (o.order.side == Side::Buy) == (delta > 0) &&
                       (o.sliced ? remaining <= need : remaining == need);
         bool expired = now_ns - o.placed_ns >= config_.requote_ns || now_ns >= l.deadline_ns;
-        if (!wanted || expired || circuit >= CircuitState::Halted)
+        // 正在平仓的那张吃单不能撤：交易所报「已收到」也会走到这里。链上的单从收到到成交要好几秒，
+        // 撤掉就得过 retry_ns 才再试，平仓白白晚一分钟
+        bool halted = circuit == CircuitState::Halted ||
+                      (circuit == CircuitState::Flatten && o.order.kind != OrderKind::Ioc);
+        if (!wanted || expired || halted)
             cancel(l, now_ns, out);
         return;
     }
