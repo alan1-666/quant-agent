@@ -1,0 +1,1 @@
+{"channel":"userFills","data":{"isSnapshot":true,"user":"0x0","fills":[{"coin":"HYPE","px":"65.727","sz":"14.46","side":"B","time":1798040408219,"oid":641718722300,"crossed":false,"fee":"-0.009504","tid":647994946922358,"cloid":"0x7175616e74000001000000000000002a","feeToken":"USDC","twapId":null}]}}

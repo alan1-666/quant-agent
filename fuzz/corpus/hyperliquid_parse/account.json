@@ -1,0 +1,1 @@
+{"assetPositions":[{"position":{"coin":"HYPE","entryPx":"65.98605","leverage":{"type":"cross","value":20},"liquidationPx":"70.12345678","szi":"-0.33","unrealizedPnl":"-0.0134"},"type":"oneWay"}],"crossMaintenanceMarginUsed":"0.0","marginSummary":{"accountValue":"13109.482328"},"time":1708622398623}
