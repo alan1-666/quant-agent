@@ -12,15 +12,35 @@
 //   行情陈旧、恢复、场所不可用，都发 MdStatus。
 //   每个 New 至少有一条回报；拿不准订单状态时不猜，等 core 发 Query。
 //   重复的成交回报只发一次。
+//   Snapshot 的编号（order.cl_id）原样填进 snapshot_id；主动推送的账户更新不能当快照发。
+//   CancelAll 没成功就重试，或者报
+//   Unavailable，不能悄悄丢掉：恢复流程只能靠「没有动静」判断撤完了。 还没连上时先报场所
+//   Unavailable（instrument_id = 0），通了再报 Ok。 单个品种报过 Stale 或
+//   Unavailable，要由这个品种自己报 Ok；场所级的 Ok 不清它。
+//   查一张已经结束的单，要补发还没发过的成交和最终状态，否则它一直是 Unknown。
+//   账户是单向持仓，快照里同一品种只能有一条。
+//   order.reduce_only 为真的单，必须带上交易所的只减仓标记。
 //   凭证只在构造时传入，不出现在日志、异常信息和回报里。
 
 #include <cstdint>
+#include <functional>
 #include <span>
-#include <string_view>
+#include <string>
+#include <vector>
 
 #include "quant/core/msg.hpp"
+#include "quant/core/refdata.hpp"
 
 namespace quant::venues {
+
+// 各家共用的行情配置。每家自己的配置结构体里放一份，外加地址和账户凭证。
+struct MarketConfig {
+    std::vector<core::Instrument> instruments; // 只含这个场所的
+    // 1 分钟线从这个开盘时间开始给（整分钟，UTC 纳秒）：先用 REST 补到现在（backfill =
+    // 1），再接实时的。 策略预热要的历史就是这样来的。
+    std::int64_t bars_from_ns{};
+    bool raw = false; // 要不要把原始帧交给 on_raw
+};
 
 class EventSink {
 public:
@@ -39,7 +59,18 @@ public:
     virtual void start(EventSink& sink) = 0;
     // 停掉 io 线程再返回。可以重复调。
     virtual void stop() = 0;
+    // 可以在别的线程调。账户没配在这个网关里，抛 std::invalid_argument。
     virtual void send(const core::GatewayCmd& cmd) = 0;
+    // 把一个函数投递到 io
+    // 线程上跑，可以在别的线程调。模拟盘的撮合就包在网关外面，靠它和行情同线程。 stop
+    // 之后投递的直接丢掉。
+    virtual void post(std::function<void()> fn) = 0;
+    // io 线程最近一次活动的单调时钟时间。io
+    // 线程空闲时也至少每秒更新一次，看门狗靠它判断有没有卡死。
+    virtual std::int64_t heartbeat_ns() const = 0;
+    // 追加 Prometheus 文本：重连次数、限频等待、解析和签名耗时、下单往返等。可以在别的线程调。
+    // 指标名以 quant_gateway_ 开头，都带 venue 标签；同名指标的 # TYPE 行只写一次。
+    virtual void write_metrics(std::string& out) const = 0;
 };
 
 } // namespace quant::venues

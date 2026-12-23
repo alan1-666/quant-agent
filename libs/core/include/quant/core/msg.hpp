@@ -130,6 +130,7 @@ struct NotFound {
 };
 
 // 账户快照：一条 AccountState，紧跟 n_positions 条 snapshot_id 相同的 PositionState。
+// snapshot_id 等于那条 Snapshot 命令的 order.cl_id。
 // 中间不会插进同一个账户的回报；没有列出的品种就是没有持仓。
 struct AccountState {
     static constexpr MsgType kType = MsgType::AccountState;
@@ -218,7 +219,9 @@ struct GatewayCmd {
         Cancel = 1,    // 只用 order.cl_id 和 order.instrument_id
         CancelAll = 2, // 撤掉这个账户的全部挂单；撤完后对每张单照常发 Canceled 回报
         Query = 3,     // 查一张单：回 Exec 或 NotFound
-        Snapshot = 4,  // 拉账户快照：回 AccountState 加 PositionState
+        // 拉账户快照：回 AccountState 加 PositionState。order.cl_id 是这次请求的编号，
+        // 回的每一条都原样填进 snapshot_id，不然分不清是哪次请求的回答。
+        Snapshot = 4,
     };
     std::int64_t sent_ns{};
     Kind kind{};

@@ -200,7 +200,7 @@ def test_the_human_sees_why_a_backtest_is_not_to_be_trusted(world):
     text = "\n".join(world.shown)
     assert '"fee_mult": 0.0' in text and "！！注意：手续费算少了" in text and "滑点算少" not in text
     assert "风控拦下 12 次" in text and "绩效不可信" in text
-    assert "实际只有 2025-01-01 到 2026-01-01" in text and "X<U+001B> 在这段时间里缺 9 分钟" in text
+    assert "实际只有 2025-01-01 到 2026-01-01" in text and "X<U+001B> 缺 9 分钟" in text
 
 
 @pytest.mark.parametrize(

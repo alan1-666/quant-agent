@@ -128,6 +128,7 @@ void Oms::on_target(std::uint32_t id, double weight, std::int64_t now_ns,
     if (!l->has_target || qty != l->target_qty) {
         l->target_qty = qty;
         l->has_target = true;
+        l->paused = false;
         l->executing = false; // 新目标，执行的截止时间重新算
         l->next_try_ns = 0;
     }
@@ -182,7 +183,8 @@ void Oms::pump(Leg& l, std::int64_t now_ns, std::vector<Command>& out) {
         return;
     }
 
-    if (!l.has_target || circuit == CircuitState::Halted || now_ns < l.next_try_ns)
+    if (!l.has_target || circuit == CircuitState::Halted || now_ns < l.next_try_ns ||
+        (l.paused && circuit != CircuitState::Flatten))
         return;
     if (l.bid <= 0 || l.ask <= 0)
         return;
@@ -212,6 +214,8 @@ void Oms::pump(Leg& l, std::int64_t now_ns, std::vector<Command>& out) {
     order.instrument_id = l.info.id;
     order.side = buy ? Side::Buy : Side::Sell;
     order.qty = qty;
+    // 只切小、不放大，所以按切之前的数量判断就够了。现货没有这个标记，反正也不能做空
+    order.reduce_only = l.info.kind == Kind::Perp && (held > 0) != buy && qty <= std::llabs(held);
     if (passive) {
         order.kind = OrderKind::PostOnly;
         order.price = buy ? l.bid : l.ask;
@@ -271,21 +275,31 @@ void Oms::pump(Leg& l, std::int64_t now_ns, std::vector<Command>& out) {
             l.next_try_ns = venue_orders_->next_expiry(now_ns);
         else if (venue_orders_ && verdict == risk::Verdict::StrategyRate)
             l.next_try_ns = own_orders_.next_expiry(now_ns);
-        // 连续被拒：策略切到只许减仓。已经不是 Active 时不重复计。
+        // 一个品种连续被拒：先停这一个，等目标变了再试，不连累别的品种（几十个币的策略里，
+        // 总会有一个因为价格太低、名义太小之类的原因下不了单）。
+        // 全部品种都停了，才说明是策略有问题，切到只许减仓。已经不是 Active 时不重复计。
         // 行情断了不算：那是数据的问题，不是策略在乱下单，行情恢复后应当能接着交易。
         // 共用的场所频率被占满也不算：多半是别的账户占的。
         if (verdict != risk::Verdict::StaleMarketData && !crowded &&
             circuit == CircuitState::Active &&
-            ++consecutive_rejects_ >= config_.limits.max_consecutive_rejects)
-            // 计数清零：人工恢复之后重新数满才会再降
-            circuits().escalate(config_.strategy_id,
-                                {risk::Scope::Strategy, CircuitState::ReduceOnly,
-                                 risk::Reason::RiskRejects, std::exchange(consecutive_rejects_, 0),
-                                 config_.limits.max_consecutive_rejects},
-                                now_ns);
+            ++l.rejects >= config_.limits.max_consecutive_rejects) {
+            // 计数清零：恢复之后重新数满才会再停
+            const int count = std::exchange(l.rejects, 0);
+            l.paused = true;
+            ++counters_.pauses;
+            if (std::ranges::all_of(legs_, &Leg::paused)) {
+                for (auto& each : legs_)
+                    each.paused = false; // 往下由熔断状态管，减仓还要能做
+                circuits().escalate(config_.strategy_id,
+                                    {risk::Scope::Strategy, CircuitState::ReduceOnly,
+                                     risk::Reason::RiskRejects, count,
+                                     config_.limits.max_consecutive_rejects},
+                                    now_ns);
+            }
+        }
         return;
     }
-    consecutive_rejects_ = 0;
+    l.rejects = 0;
     own_orders_.add(now_ns);
     if (venue_orders_)
         venue_orders_->add(now_ns);

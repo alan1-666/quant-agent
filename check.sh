@@ -21,6 +21,7 @@ cargo clippy --workspace -q -- -D warnings
 cargo test --workspace -q 2>&1 | grep "test result" | head -2
 scripts/build_strategy.sh
 echo "== Agent"
-[ -d agent/node_modules ] || (cd agent && npm ci --silent)
+# 内核是打过补丁的本地包，装过官方版的机器也要重装；测试要连数据库，先设好 QUANT_DATABASE_URL
+(cd agent && npm ci --silent --ignore-scripts)
 (cd agent && npm test --silent 2>&1 | grep -E "^ℹ (pass|fail|skipped)")
 echo "全部通过"

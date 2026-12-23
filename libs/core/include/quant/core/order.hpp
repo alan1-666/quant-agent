@@ -23,6 +23,9 @@ struct OrderRequest {
     OrderKind kind{};
     std::int64_t price{}; // raw
     std::int64_t qty{};   // raw，正数
+    // 这张单只会让持仓变小。网关要带上交易所的只减仓标记：本地持仓万一和交易所不一样，也不会平过头。
+    // 成交模型不看它。
+    bool reduce_only{};
 };
 
 // PartiallyFilled 和 Filled 的回报都带这一笔成交的价格和数量（不是累计）。

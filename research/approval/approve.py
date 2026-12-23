@@ -14,7 +14,7 @@ from decimal import Decimal
 from pathlib import Path
 
 from research.approval import keys
-from research.mcp_server.server import DAY_NS, Config, _warnings
+from research.mcp_server.server import DAY_NS, Config, warnings_for
 from research.registry import store
 
 GATES = {1: "打分", 2: "稳健性", 3: "锁箱", 4: "去重", 5: "模拟盘"}
@@ -88,7 +88,7 @@ def demotions(conn, candidate_id: int) -> list[dict]:
 def cautions(params: dict, result: dict) -> list[str]:
     """这份回测哪里不能全信。和写策略的模型看到的是同一套提醒，做决定的人不能比它知道得少。"""
     cheap = [n for k, n in (("fee_mult", "手续费"), ("slip_mult", "滑点")) if params[k] < 1]
-    return _warnings(params, result) + ([f"{'、'.join(cheap)}算少了，绩效偏高"] if cheap else [])
+    return warnings_for(params, result) + ([f"{'、'.join(cheap)}算少了，绩效偏高"] if cheap else [])
 
 
 def approve(

@@ -232,10 +232,9 @@ def run_gates(
             break
     passed = sum(g["passed"] for g in out)
     # 只动门 1 到 4 管的阶段；已经在模拟盘或实盘的，由人来改
-    conn.execute(
-        "update candidate set stage = %s where id = %s and stage in ('CANDIDATE', 'ROBUST', 'LOCKBOX', 'DEDUP')",
-        (("CANDIDATE", "CANDIDATE", "ROBUST", "LOCKBOX", "DEDUP")[passed], candidate_id),
-    )
+    to = ("CANDIDATE", "CANDIDATE", "ROBUST", "LOCKBOX", "DEDUP")[passed]
+    if store.get(conn, candidate_id)["stage"] in store.GATE_STAGES:
+        store.set_stage(conn, candidate_id, to, who="gates", why=f"过了 {passed} 道门")
     return out
 
 

@@ -40,6 +40,9 @@ def cfg(tmp_path):
         return 0, ""
 
     (tmp_path / "refdata.json").write_text('{"instruments": []}')
+    # 训练段的起点从行情里取
+    first = np.array([(START - date(1970, 1, 1)).days * DAY_NS], dtype="<i8")
+    colfile.write_dataset(tmp_path / "binance_um/BTCUSDT/bars", {"open_time_ns": first})
     return Config(database_url="", lockbox_start=LOCKBOX, data_dir=tmp_path, refdata=tmp_path / "refdata.json", run_backtest=run)  # fmt: skip
 
 

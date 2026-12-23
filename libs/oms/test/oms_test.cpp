@@ -416,6 +416,62 @@ TEST(Reject, RiskRejectsAreCountedAndEventuallyForceReduceOnly) {
     EXPECT_EQ(f.oms.state(), CircuitState::Active);
 }
 
+// 几十个币里有一个下不了单，不能让整个策略从此只许减仓。
+TEST(Reject, OneBadInstrumentPausesOnlyItself) {
+    auto cfg = config();
+    cfg.limits.instruments[2] = cfg.limits.instruments[1];
+    cfg.limits.instruments[2].max_order_qty = 0;
+    cfg.algo = Algo::Immediate;
+    cfg.retry_ns = kSec;
+    Instrument two[] = {btc(), btc()};
+    two[1].id = 2;
+    Oms oms(two, cfg);
+    std::vector<Command> out;
+    for (std::uint32_t id : {1u, 2u})
+        oms.on_market(id, 499'999, 500'001, 500'000, 0);
+    oms.on_equity(10'000 * kUsd);
+    oms.on_target(2, 0.3, 0, out);
+    for (int s = 1; s < 20; ++s)
+        oms.on_timer(s * kSec, out);
+    EXPECT_TRUE(out.empty());
+    EXPECT_EQ(oms.counters().risk_rejects, 3u); // 第 3 次之后不再试
+    EXPECT_EQ(oms.counters().pauses, 1u);
+    EXPECT_EQ(oms.state(), CircuitState::Active);
+
+    oms.on_target(1, 0.3, 20 * kSec, out); // 另一个照常加仓
+    ASSERT_EQ(out.size(), 1u);
+    EXPECT_EQ(out[0].order.instrument_id, 1u);
+
+    oms.on_target(2, 0.3, 21 * kSec, out); // 目标没变，继续停着
+    EXPECT_EQ(oms.counters().risk_rejects, 3u);
+    oms.on_target(2, 0.2, 22 * kSec, out); // 目标变了，再试
+    EXPECT_EQ(oms.counters().risk_rejects, 4u);
+}
+
+TEST(Sizing, OnlyOrdersThatShrinkThePositionAreReduceOnly) {
+    auto cfg = config();
+    cfg.algo = Algo::Immediate;
+    Fixture f(cfg);
+    f.oms.on_target(1, 0.5, 0, f.out);
+    auto c = f.only();
+    EXPECT_FALSE(c.order.reduce_only); // 开仓
+    f.report(c.order, OrderStatus::Filled, 0, 100);
+    f.take();
+    f.oms.on_target(1, 0.2, kSec, f.out);
+    c = f.only();
+    EXPECT_TRUE(c.order.reduce_only); // 减到一半
+    f.report(c.order, OrderStatus::Filled, kSec, 60);
+    f.take();
+    f.oms.on_target(1, -0.2, 2 * kSec, f.out);
+    c = f.only();
+    EXPECT_EQ(c.order.qty, 80);
+    EXPECT_FALSE(c.order.reduce_only); // 反手：穿过零，带了标记就开不出空头
+    f.report(c.order, OrderStatus::Filled, 2 * kSec, 80);
+    f.take();
+    f.oms.on_target(1, 0, 3 * kSec, f.out);
+    EXPECT_TRUE(f.only().order.reduce_only); // 平空头
+}
+
 TEST(Reject, OrderRateLimitUsesASlidingWindow) {
     auto cfg = config();
     cfg.algo = Algo::Immediate;

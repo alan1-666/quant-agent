@@ -17,5 +17,14 @@
     "deflated_sharpe": 0.9,
     "lockbox_sharpe": 0.5,
     "max_correlation": 0.7
+  },
+  "align": {
+    "comment": "门 5 和对齐测试第 3 项的阈值：模拟盘和同期回测最多差多少。暂定，没有依据，等模拟盘有几天数据后由人定。含义见 docs/notes/replay-align.md。",
+    "match_minutes": 5,
+    "max_unmatched": 0.2,
+    "max_price_bp": 5,
+    "max_position_gap": 0.05,
+    "max_fee_bp": 1,
+    "max_return_bp": 20
   }
 }

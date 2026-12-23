@@ -72,6 +72,7 @@ struct Counters {
     std::uint64_t venue_rejects = 0;
     std::uint64_t unexpected_reports = 0; // 对不上订单，或者状态机不接受的回报
     std::uint64_t timeouts = 0;           // 回报超时、转去查单的订单数
+    std::uint64_t pauses = 0;             // 单个品种连续被事前风控拒，停到目标变了为止的次数
     risk::Verdict last_risk_verdict = risk::Verdict::Ok;
     std::array<std::uint64_t, 16> risk_rejects_by_verdict{}; // 下标是 risk::Verdict 的值
 };
@@ -160,6 +161,8 @@ private:
         std::int64_t deadline_ns = 0; // 这次执行的截止时间
         std::int64_t next_try_ns = 0; // 在这之前不发新单
         bool flattening = false;      // 这次熔断平仓的目标已经设好了
+        int rejects = 0;              // 连续被事前风控拒了几次
+        bool paused = false;          // 被拒太多次，等目标数量变了再试
         core::MdStatus::State md{};
         std::optional<Live> live;
     };
@@ -186,7 +189,6 @@ private:
     core::MdStatus::State venue_md_{};
     Money equity_ = 0;
     std::uint32_t seq_ = 0;
-    int consecutive_rejects_ = 0;
     Counters counters_;
 };
 

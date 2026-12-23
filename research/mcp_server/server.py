@@ -42,6 +42,10 @@ def run_backtest(cfg: "Config", wasm: Path, params: dict, out: Path) -> tuple[in
     cmd = [cfg.backtest_bin, "--strategy", wasm, "--data", cfg.data_dir, "--refdata", cfg.refdata, "--out", out,
            "--from", params["from"], "--to", params["to"], "--fee-mult", str(params["fee_mult"]),
            "--slip-mult", str(params["slip_mult"]), "--algo", params["algo"]]  # fmt: skip
+    # 只有门 5 会给：要和模拟盘的资金、杠杆一致。库里存整数，命令行收小数
+    for flag, name, exp in (("--capital", "capital", -8), ("--leverage", "leverage_bp", -4)):
+        if name in params:
+            cmd += [flag, f"{Decimal(params[name]).scaleb(exp):f}"]
     proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
     return proc.returncode, proc.stderr
 
@@ -244,7 +248,7 @@ def _candidate(row: dict) -> dict:
     }  # fmt: skip
 
 
-def _warnings(params: dict, result: dict) -> list[str]:
+def warnings_for(params: dict, result: dict) -> list[str]:
     out = []
     first, last = (
         datetime.fromtimestamp(result["range"][k] / 1e9, UTC) for k in ("first_ns", "last_ns")
@@ -277,7 +281,7 @@ def _warnings(params: dict, result: dict) -> list[str]:
 
 def _job(row: dict, env: str) -> Job:
     done = row["status"] == "done"
-    warnings = _warnings(row["params"], row["result"]) if done else []
+    warnings = warnings_for(row["params"], row["result"]) if done else []
     if done and row["env_sha256"] != env:
         warnings.insert(
             0,

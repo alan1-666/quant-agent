@@ -16,6 +16,13 @@ begin
     execute format('grant all on schema %I to research', current_schema());
     execute format('grant all on all tables in schema %I to research', current_schema());
     execute format('grant all on all sequences in schema %I to research', current_schema());
+    -- 程序启动时会补建索引、换视图，这要求是表的属主。研究机上表都归普通账号 quant，让 research 以它的身份干活。
+    -- 属主是超级用户时（本机、CI）不给：那等于把整个数据库交出去。
+    select tableowner into strict role from pg_tables where schemaname = current_schema() and tablename = 'candidate';
+    if not (select rolsuper from pg_roles where rolname = role) and role <> 'research' then
+        execute format('grant %I to research', role);
+        execute format('alter role research in database %I set role %I', current_database(), role);
+    end if;
 end $$;
 
 -- trader：交易机。登记库只读，实盘结果只能追加：不能改、不能删，也不能读回来。
