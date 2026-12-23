@@ -1,0 +1,9 @@
+[Unit]
+Description=从登记库拉策略到本地目录
+
+[Timer]
+OnCalendar=*-*-* *:*:10
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

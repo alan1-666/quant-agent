@@ -1,0 +1,1214 @@
+{
+  "apiVersion": 1,
+  "groups": [
+    {
+      "orgId": 1,
+      "name": "process",
+      "folder": "交易机",
+      "interval": "10s",
+      "rules": [
+        {
+          "uid": "trader-down",
+          "title": "trader 没有应答",
+          "condition": "B",
+          "for": "30s",
+          "noDataState": "OK",
+          "execErrState": "KeepLast",
+          "labels": {"from": "trader", "severity": "page"},
+          "annotations": {
+            "summary": "抓不到 trader 的指标超过半分钟。它在反复重启、卡死，或者停着没起来。交易所那边的持仓还在。",
+            "action": "先看守护进程有没有告警（它还在看着账户就不急）。journalctl -u quant-trader -n 50：退出码 2 是配置或凭证不对，改好再 systemctl restart quant-trader；磁盘满了先腾空间；刚换过版本就 deploy.sh --rollback。十分钟内修不好、又不想留着持仓：qctl.sh trip，由守护进程平掉。"
+          },
+          "data": [
+            {
+              "refId": "A",
+              "datasourceUid": "prometheus",
+              "relativeTimeRange": {"from": 600, "to": 0},
+              "model": {"refId": "A", "datasource": {"type": "prometheus", "uid": "prometheus"}, "instant": true, "range": false, "editorMode": "code", "expr": "up{job=\"trader\"} == bool 0"}
+            },
+            {
+              "refId": "B",
+              "datasourceUid": "__expr__",
+              "relativeTimeRange": {"from": 0, "to": 0},
+              "model": {"refId": "B", "datasource": {"type": "__expr__", "uid": "__expr__"}, "type": "threshold", "expression": "A", "conditions": [{"type": "query", "evaluator": {"type": "gt", "params": [0]}}]}
+            }
+          ]
+        },
+        {
+          "uid": "trader-restarted",
+          "title": "trader 重启了",
+          "condition": "B",
+          "for": "0s",
+          "noDataState": "OK",
+          "execErrState": "KeepLast",
+          "labels": {"from": "trader", "severity": "ticket"},
+          "annotations": {"summary": "trader 在最近 10 分钟里重新启动过。", "action": "刚部署过就不用管。不是的话看 journalctl -u quant-trader，找上一次最后几行：队列满、时钟回拨、看门狗超时都会写原因。再用 qctl.sh status 确认持仓和熔断和之前一样。"},
+          "data": [
+            {
+              "refId": "A",
+              "datasourceUid": "prometheus",
+              "relativeTimeRange": {"from": 600, "to": 0},
+              "model": {"refId": "A", "datasource": {"type": "prometheus", "uid": "prometheus"}, "instant": true, "range": false, "editorMode": "code", "expr": "changes(quant_trader_boot_seconds[10m]) > bool 0"}
+            },
+            {
+              "refId": "B",
+              "datasourceUid": "__expr__",
+              "relativeTimeRange": {"from": 0, "to": 0},
+              "model": {"refId": "B", "datasource": {"type": "__expr__", "uid": "__expr__"}, "type": "threshold", "expression": "A", "conditions": [{"type": "query", "evaluator": {"type": "gt", "params": [0]}}]}
+            }
+          ]
+        },
+        {
+          "uid": "trader-flapping",
+          "title": "trader 反复重启",
+          "condition": "B",
+          "for": "0s",
+          "noDataState": "OK",
+          "execErrState": "KeepLast",
+          "labels": {"from": "trader", "severity": "page"},
+          "annotations": {"summary": "半小时里重启了 3 次以上，说明原因还在。", "action": "journalctl -u quant-trader 看每次退出前最后几行是不是同一个原因。刚换过版本就 deploy.sh --rollback。看不懂就先 qctl.sh halt --scope all，持仓留着，天亮再查。"},
+          "data": [
+            {
+              "refId": "A",
+              "datasourceUid": "prometheus",
+              "relativeTimeRange": {"from": 600, "to": 0},
+              "model": {"refId": "A", "datasource": {"type": "prometheus", "uid": "prometheus"}, "instant": true, "range": false, "editorMode": "code", "expr": "changes(quant_trader_boot_seconds[30m]) > bool 2"}
+            },
+            {
+              "refId": "B",
+              "datasourceUid": "__expr__",
+              "relativeTimeRange": {"from": 0, "to": 0},
+              "model": {"refId": "B", "datasource": {"type": "__expr__", "uid": "__expr__"}, "type": "threshold", "expression": "A", "conditions": [{"type": "query", "evaluator": {"type": "gt", "params": [0]}}]}
+            }
+          ]
+        },
+        {
+          "uid": "thread-stuck",
+          "title": "线程心跳停了",
+          "condition": "B",
+          "for": "0s",
+          "noDataState": "OK",
+          "execErrState": "KeepLast",
+          "labels": {"from": "trader", "severity": "page"},
+          "annotations": {"summary": "线程 {{ $labels.thread }} 超过 5 秒没有动静。trader 会停止喂狗，systemd 在 10 秒后杀掉重启。", "action": "等一分钟，看它是不是自己重启好了。反复出现：io 开头的多半是网络，recorder 是磁盘，core 或 strategy 是程序卡住，把 state 目录里这次启动的 core 日志留下来，可以重放。"},
+          "data": [
+            {
+              "refId": "A",
+              "datasourceUid": "prometheus",
+              "relativeTimeRange": {"from": 600, "to": 0},
+              "model": {"refId": "A", "datasource": {"type": "prometheus", "uid": "prometheus"}, "instant": true, "range": false, "editorMode": "code", "expr": "max by (thread) (max_over_time(quant_trader_heartbeat_age_seconds[1m])) > bool 5"}
+            },
+            {
+              "refId": "B",
+              "datasourceUid": "__expr__",
+              "relativeTimeRange": {"from": 0, "to": 0},
+              "model": {"refId": "B", "datasource": {"type": "__expr__", "uid": "__expr__"}, "type": "threshold", "expression": "A", "conditions": [{"type": "query", "evaluator": {"type": "gt", "params": [0]}}]}
+            }
+          ]
+        },
+        {
+          "uid": "queue-dropped",
+          "title": "队列丢了消息",
+          "condition": "B",
+          "for": "0s",
+          "noDataState": "OK",
+          "execErrState": "KeepLast",
+          "labels": {"from": "trader", "severity": "ticket"},
+          "annotations": {"summary": "{{ $labels.from }} 到 {{ $labels.to }} 的队列满过，丢了消息。只有录制的队列会丢，别的队列满了进程会退出。", "action": "录制的数据缺了一小段，交易不受影响。看看磁盘是不是太忙。"},
+          "data": [
+            {
+              "refId": "A",
+              "datasourceUid": "prometheus",
+              "relativeTimeRange": {"from": 600, "to": 0},
+              "model": {"refId": "A", "datasource": {"type": "prometheus", "uid": "prometheus"}, "instant": true, "range": false, "editorMode": "code", "expr": "sum by (from, to) (increase(quant_trader_queue_dropped_total[10m])) > bool 0"}
+            },
+            {
+              "refId": "B",
+              "datasourceUid": "__expr__",
+              "relativeTimeRange": {"from": 0, "to": 0},
+              "model": {"refId": "B", "datasource": {"type": "__expr__", "uid": "__expr__"}, "type": "threshold", "expression": "A", "conditions": [{"type": "query", "evaluator": {"type": "gt", "params": [0]}}]}
+            }
+          ]
+        },
+        {
+          "uid": "state-save",
+          "title": "trader 存不了盘",
+          "condition": "B",
+          "for": "1m",
+          "noDataState": "OK",
+          "execErrState": "KeepLast",
+          "labels": {"from": "trader", "severity": "page"},
+          "annotations": {"summary": "熔断和停用名单写不进磁盘。现在重启的话，刚下的停机会丢。", "action": "df -h 看磁盘。不要重启 trader。腾出空间以后它会自己重试。"},
+          "data": [
+            {
+              "refId": "A",
+              "datasourceUid": "prometheus",
+              "relativeTimeRange": {"from": 600, "to": 0},
+              "model": {"refId": "A", "datasource": {"type": "prometheus", "uid": "prometheus"}, "instant": true, "range": false, "editorMode": "code", "expr": "quant_trader_state_save_failing > bool 0"}
+            },
+            {
+              "refId": "B",
+              "datasourceUid": "__expr__",
+              "relativeTimeRange": {"from": 0, "to": 0},
+              "model": {"refId": "B", "datasource": {"type": "__expr__", "uid": "__expr__"}, "type": "threshold", "expression": "A", "conditions": [{"type": "query", "evaluator": {"type": "gt", "params": [0]}}]}
+            }
+          ]
+        },
+        {
+          "uid": "results-pending",
+          "title": "成交记录写不进文件",
+          "condition": "B",
+          "for": "5m",
+          "noDataState": "OK",
+          "execErrState": "KeepLast",
+          "labels": {"from": "trader", "severity": "ticket"},
+          "annotations": {"summary": "成交、权益、事件攒在内存里，写不进结果文件。", "action": "df -h 看磁盘，再看 /var/lib/quant/results 的权限。交易照常，但这时重启会丢掉攒着的这些行。"},
+          "data": [
+            {
+              "refId": "A",
+              "datasourceUid": "prometheus",
+              "relativeTimeRange": {"from": 600, "to": 0},
+              "model": {"refId": "A", "datasource": {"type": "prometheus", "uid": "prometheus"}, "instant": true, "range": false, "editorMode": "code", "expr": "quant_trader_results_pending > bool 0"}
+            },
+            {
+              "refId": "B",
+              "datasourceUid": "__expr__",
+              "relativeTimeRange": {"from": 0, "to": 0},
+              "model": {"refId": "B", "datasource": {"type": "__expr__", "uid": "__expr__"}, "type": "threshold", "expression": "A", "conditions": [{"type": "query", "evaluator": {"type": "gt", "params": [0]}}]}
+            }
+          ]
+        },
+        {
+          "uid": "recorder-stopped",
+          "title": "行情录制停了",
+          "condition": "B",
+          "for": "1m",
+          "noDataState": "OK",
+          "execErrState": "KeepLast",
+          "labels": {"from": "trader", "severity": "ticket"},
+          "annotations": {"summary": "磁盘剩余低于下限（min_free_gb），trader 停了录制，交易照常。", "action": "journalctl -u quant-cleanup 看清理有没有跑、删了多少；du -xh /var/lib | sort -h | tail -30 看是什么占的。空间回来以后录制会自己接着录。"},
+          "data": [
+            {
+              "refId": "A",
+              "datasourceUid": "prometheus",
+              "relativeTimeRange": {"from": 600, "to": 0},
+              "model": {"refId": "A", "datasource": {"type": "prometheus", "uid": "prometheus"}, "instant": true, "range": false, "editorMode": "code", "expr": "quant_trader_recorder_stopped > bool 0"}
+            },
+            {
+              "refId": "B",
+              "datasourceUid": "__expr__",
+              "relativeTimeRange": {"from": 0, "to": 0},
+              "model": {"refId": "B", "datasource": {"type": "__expr__", "uid": "__expr__"}, "type": "threshold", "expression": "A", "conditions": [{"type": "query", "evaluator": {"type": "gt", "params": [0]}}]}
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "orgId": 1,
+      "name": "risk",
+      "folder": "交易机",
+      "interval": "10s",
+      "rules": [
+        {
+          "uid": "circuit-stopped",
+          "title": "账户停机或平仓",
+          "condition": "B",
+          "for": "0s",
+          "noDataState": "OK",
+          "execErrState": "KeepLast",
+          "labels": {"from": "trader", "severity": "page"},
+          "annotations": {"summary": "账户 {{ $labels.account }}（策略 {{ $labels.strategy }}）锁在停机或平仓：回撤超限、对不上账、离强平太近、人工命令，或者策略被停用。", "action": "qctl.sh status 看「熔断」那张表的原因。原因查清之前不要 resume。是自己停的，在 Grafana 里静音；长期停用的策略，在登记库里下线。"},
+          "data": [
+            {
+              "refId": "A",
+              "datasourceUid": "prometheus",
+              "relativeTimeRange": {"from": 600, "to": 0},
+              "model": {"refId": "A", "datasource": {"type": "prometheus", "uid": "prometheus"}, "instant": true, "range": false, "editorMode": "code", "expr": "((quant_trader_circuit == bool 2) + (quant_trader_circuit == bool 3)) * (quant_trader_phase > bool 0)"}
+            },
+            {
+              "refId": "B",
+              "datasourceUid": "__expr__",
+              "relativeTimeRange": {"from": 0, "to": 0},
+              "model": {"refId": "B", "datasource": {"type": "__expr__", "uid": "__expr__"}, "type": "threshold", "expression": "A", "conditions": [{"type": "query", "evaluator": {"type": "gt", "params": [0]}}]}
+            }
+          ]
+        },
+        {
+          "uid": "circuit-reduce-only",
+          "title": "账户只许减仓",
+          "condition": "B",
+          "for": "0s",
+          "noDataState": "OK",
+          "execErrState": "KeepLast",
+          "labels": {"from": "trader", "severity": "page"},
+          "annotations": {
+            "summary": "账户 {{ $labels.account }}（策略 {{ $labels.strategy }}）只许减仓：当日亏损超限、策略模块崩溃、订单查不到状态、连续被拒单，或者人工命令。",
+            "action": "qctl.sh status 看原因。持仓还在，不会自动平。day_loss：看持仓，决定是留着还是 flatten；strategy_trap：先不要 enable，把 state/inputs 里的日志拿去重放；unknown_order：到交易所网页上核对挂单。"
+          },
+          "data": [
+            {
+              "refId": "A",
+              "datasourceUid": "prometheus",
+              "relativeTimeRange": {"from": 600, "to": 0},
+              "model": {"refId": "A", "datasource": {"type": "prometheus", "uid": "prometheus"}, "instant": true, "range": false, "editorMode": "code", "expr": "(quant_trader_circuit == bool 1) * (quant_trader_phase == bool 2)"}
+            },
+            {
+              "refId": "B",
+              "datasourceUid": "__expr__",
+              "relativeTimeRange": {"from": 0, "to": 0},
+              "model": {"refId": "B", "datasource": {"type": "__expr__", "uid": "__expr__"}, "type": "threshold", "expression": "A", "conditions": [{"type": "query", "evaluator": {"type": "gt", "params": [0]}}]}
+            }
+          ]
+        },
+        {
+          "uid": "venue-unavailable",
+          "title": "交易所不可用",
+          "condition": "B",
+          "for": "1m",
+          "noDataState": "OK",
+          "execErrState": "KeepLast",
+          "labels": {"from": "trader", "severity": "page"},
+          "annotations": {"summary": "账户 {{ $labels.account }}所在的交易所断线、维护或封了 IP 超过一分钟，什么单都发不出去。", "action": "先看交易所的状态页。是维护就等，恢复以后自己会好。不是的话在交易机上 ping 一下外网。持仓在此期间没人管，仓位大就到交易所网页上手工处理。"},
+          "data": [
+            {
+              "refId": "A",
+              "datasourceUid": "prometheus",
+              "relativeTimeRange": {"from": 600, "to": 0},
+              "model": {"refId": "A", "datasource": {"type": "prometheus", "uid": "prometheus"}, "instant": true, "range": false, "editorMode": "code", "expr": "quant_trader_circuit == bool 4"}
+            },
+            {
+              "refId": "B",
+              "datasourceUid": "__expr__",
+              "relativeTimeRange": {"from": 0, "to": 0},
+              "model": {"refId": "B", "datasource": {"type": "__expr__", "uid": "__expr__"}, "type": "threshold", "expression": "A", "conditions": [{"type": "query", "evaluator": {"type": "gt", "params": [0]}}]}
+            }
+          ]
+        },
+        {
+          "uid": "equity-drop",
+          "title": "权益比今天开始时跌了 2%",
+          "condition": "B",
+          "for": "0s",
+          "noDataState": "OK",
+          "execErrState": "KeepLast",
+          "labels": {"from": "trader", "severity": "page"},
+          "annotations": {"summary": "账户 {{ $labels.account }}（策略 {{ $labels.strategy }}）比 UTC 当日开始时跌了 2% 以上。跌到 3%（day_loss 的默认值）会自动只许减仓。", "action": "看看板上的持仓和权益曲线：是行情，还是手续费、滑点在流血。行情正常波动就不动；不对劲就 qctl.sh reduce-only 或 flatten。"},
+          "data": [
+            {
+              "refId": "A",
+              "datasourceUid": "prometheus",
+              "relativeTimeRange": {"from": 600, "to": 0},
+              "model": {"refId": "A", "datasource": {"type": "prometheus", "uid": "prometheus"}, "instant": true, "range": false, "editorMode": "code", "expr": "(quant_trader_day_start - quant_trader_equity) / (quant_trader_day_start > 0) > bool 0.02"}
+            },
+            {
+              "refId": "B",
+              "datasourceUid": "__expr__",
+              "relativeTimeRange": {"from": 0, "to": 0},
+              "model": {"refId": "B", "datasource": {"type": "__expr__", "uid": "__expr__"}, "type": "threshold", "expression": "A", "conditions": [{"type": "query", "evaluator": {"type": "gt", "params": [0]}}]}
+            }
+          ]
+        },
+        {
+          "uid": "position-diff",
+          "title": "持仓和交易所对不上",
+          "condition": "B",
+          "for": "1m",
+          "noDataState": "OK",
+          "execErrState": "KeepLast",
+          "labels": {"from": "trader", "severity": "page"},
+          "annotations": {"summary": "账户 {{ $labels.account }} 的品种 {{ $labels.instrument }}，本地记的和交易所报的不一样，超过一分钟。确认以后账户会自动停机。", "action": "先想是不是有人在交易所网页上手动动过这个账户。到网页上核对持仓和成交。差额查清以后 resume，它会按交易所的实际持仓接管。"},
+          "data": [
+            {
+              "refId": "A",
+              "datasourceUid": "prometheus",
+              "relativeTimeRange": {"from": 600, "to": 0},
+              "model": {"refId": "A", "datasource": {"type": "prometheus", "uid": "prometheus"}, "instant": true, "range": false, "editorMode": "code", "expr": "max by (account, instrument) (abs(quant_trader_position_diff)) > bool 0"}
+            },
+            {
+              "refId": "B",
+              "datasourceUid": "__expr__",
+              "relativeTimeRange": {"from": 0, "to": 0},
+              "model": {"refId": "B", "datasource": {"type": "__expr__", "uid": "__expr__"}, "type": "threshold", "expression": "A", "conditions": [{"type": "query", "evaluator": {"type": "gt", "params": [0]}}]}
+            }
+          ]
+        },
+        {
+          "uid": "reconcile-blind",
+          "title": "很久没有对成账",
+          "condition": "B",
+          "for": "5m",
+          "noDataState": "OK",
+          "execErrState": "KeepLast",
+          "labels": {"from": "trader", "severity": "ticket"},
+          "annotations": {"summary": "账户 {{ $labels.account }} 连续二十多次对账没有结论（快照来的时候总有单在途）。持仓可能对不上而没人知道。", "action": "到交易所网页上核对一次持仓。一直这样，说明策略下单太密。"},
+          "data": [
+            {
+              "refId": "A",
+              "datasourceUid": "prometheus",
+              "relativeTimeRange": {"from": 600, "to": 0},
+              "model": {"refId": "A", "datasource": {"type": "prometheus", "uid": "prometheus"}, "instant": true, "range": false, "editorMode": "code", "expr": "quant_trader_reconcile_skipped_in_a_row > bool 20"}
+            },
+            {
+              "refId": "B",
+              "datasourceUid": "__expr__",
+              "relativeTimeRange": {"from": 0, "to": 0},
+              "model": {"refId": "B", "datasource": {"type": "__expr__", "uid": "__expr__"}, "type": "threshold", "expression": "A", "conditions": [{"type": "query", "evaluator": {"type": "gt", "params": [0]}}]}
+            }
+          ]
+        },
+        {
+          "uid": "venue-rejects",
+          "title": "交易所拒单太多",
+          "condition": "B",
+          "for": "0s",
+          "noDataState": "OK",
+          "execErrState": "KeepLast",
+          "labels": {"from": "trader", "severity": "ticket"},
+          "annotations": {"summary": "账户 {{ $labels.account }} 最近 15 分钟有五张以上、超过两成的单被交易所拒了。连续 10 次会自动只许减仓。", "action": "journalctl -u quant-trader | grep 拒 看交易所给的原因。常见的：保证金不够、品种精度变了（重新生成品种表）、时钟偏了。"},
+          "data": [
+            {
+              "refId": "A",
+              "datasourceUid": "prometheus",
+              "relativeTimeRange": {"from": 600, "to": 0},
+              "model": {
+                "refId": "A",
+                "datasource": {"type": "prometheus", "uid": "prometheus"},
+                "instant": true,
+                "range": false,
+                "editorMode": "code",
+                "expr": "(sum by (account, strategy) (increase(quant_trader_venue_rejects_total[15m])) > bool 4) * (sum by (account, strategy) (increase(quant_trader_venue_rejects_total[15m])) / clamp_min(sum by (account, strategy) (increase(quant_trader_orders_total[15m])), 1) > bool 0.2)"
+              }
+            },
+            {
+              "refId": "B",
+              "datasourceUid": "__expr__",
+              "relativeTimeRange": {"from": 0, "to": 0},
+              "model": {"refId": "B", "datasource": {"type": "__expr__", "uid": "__expr__"}, "type": "threshold", "expression": "A", "conditions": [{"type": "query", "evaluator": {"type": "gt", "params": [0]}}]}
+            }
+          ]
+        },
+        {
+          "uid": "risk-rejects",
+          "title": "风控拒单太多",
+          "condition": "B",
+          "for": "0s",
+          "noDataState": "OK",
+          "execErrState": "KeepLast",
+          "labels": {"from": "trader", "severity": "ticket"},
+          "annotations": {"summary": "账户 {{ $labels.account }} 最近 15 分钟被我们自己的风控拒了十几次。", "action": "多半是策略要的仓位超过上限，或者行情陈旧。看 qctl.sh status 和行情那一排看板。风控在起作用，不急，但要查清为什么一直在要。"},
+          "data": [
+            {
+              "refId": "A",
+              "datasourceUid": "prometheus",
+              "relativeTimeRange": {"from": 600, "to": 0},
+              "model": {"refId": "A", "datasource": {"type": "prometheus", "uid": "prometheus"}, "instant": true, "range": false, "editorMode": "code", "expr": "sum by (account, strategy) (increase(quant_trader_risk_rejects_total[15m])) > bool 10"}
+            },
+            {
+              "refId": "B",
+              "datasourceUid": "__expr__",
+              "relativeTimeRange": {"from": 0, "to": 0},
+              "model": {"refId": "B", "datasource": {"type": "__expr__", "uid": "__expr__"}, "type": "threshold", "expression": "A", "conditions": [{"type": "query", "evaluator": {"type": "gt", "params": [0]}}]}
+            }
+          ]
+        },
+        {
+          "uid": "unknown-order",
+          "title": "有订单查不到状态",
+          "condition": "B",
+          "for": "0s",
+          "noDataState": "OK",
+          "execErrState": "KeepLast",
+          "labels": {"from": "trader", "severity": "ticket"},
+          "annotations": {"summary": "账户 {{ $labels.account }} 有订单 5 秒没有回报，已经按我们的单号去查了。", "action": "30 秒还查不到会自动只许减仓，另有一条响铃的告警。只有这一条就是已经查到了；常常出现说明网络或交易所不稳。"},
+          "data": [
+            {
+              "refId": "A",
+              "datasourceUid": "prometheus",
+              "relativeTimeRange": {"from": 600, "to": 0},
+              "model": {"refId": "A", "datasource": {"type": "prometheus", "uid": "prometheus"}, "instant": true, "range": false, "editorMode": "code", "expr": "sum by (account, strategy) (increase(quant_trader_order_timeouts_total[5m])) > bool 0"}
+            },
+            {
+              "refId": "B",
+              "datasourceUid": "__expr__",
+              "relativeTimeRange": {"from": 0, "to": 0},
+              "model": {"refId": "B", "datasource": {"type": "__expr__", "uid": "__expr__"}, "type": "threshold", "expression": "A", "conditions": [{"type": "query", "evaluator": {"type": "gt", "params": [0]}}]}
+            }
+          ]
+        },
+        {
+          "uid": "unexpected-reports",
+          "title": "收到不认识的订单回报",
+          "condition": "B",
+          "for": "0s",
+          "noDataState": "OK",
+          "execErrState": "KeepLast",
+          "labels": {"from": "trader", "severity": "ticket"},
+          "annotations": {"summary": "账户 {{ $labels.account }} 收到了对不上号的回报。", "action": "先想有没有人手动在这个账户下过单，或者有别的程序共用了这个账户。都没有就把 core 日志留下来查。"},
+          "data": [
+            {
+              "refId": "A",
+              "datasourceUid": "prometheus",
+              "relativeTimeRange": {"from": 600, "to": 0},
+              "model": {"refId": "A", "datasource": {"type": "prometheus", "uid": "prometheus"}, "instant": true, "range": false, "editorMode": "code", "expr": "sum by (account, strategy) (increase(quant_trader_unexpected_reports_total[15m])) > bool 0"}
+            },
+            {
+              "refId": "B",
+              "datasourceUid": "__expr__",
+              "relativeTimeRange": {"from": 0, "to": 0},
+              "model": {"refId": "B", "datasource": {"type": "__expr__", "uid": "__expr__"}, "type": "threshold", "expression": "A", "conditions": [{"type": "query", "evaluator": {"type": "gt", "params": [0]}}]}
+            }
+          ]
+        },
+        {
+          "uid": "stuck-recovering",
+          "title": "账户一直在接管",
+          "condition": "B",
+          "for": "5m",
+          "noDataState": "OK",
+          "execErrState": "KeepLast",
+          "labels": {"from": "trader", "severity": "page"},
+          "annotations": {"summary": "账户 {{ $labels.account }} 启动以后 5 分钟还没接管完，一直不能交易。", "action": "接管的第一步是撤掉旧单，第二步是读持仓。看 quant_trader_recovery_retries_total 在不在涨，journalctl -u quant-trader 看是哪一步。多半是 Key 没权限、IP 不在白名单，或者交易所不通。"},
+          "data": [
+            {
+              "refId": "A",
+              "datasourceUid": "prometheus",
+              "relativeTimeRange": {"from": 600, "to": 0},
+              "model": {"refId": "A", "datasource": {"type": "prometheus", "uid": "prometheus"}, "instant": true, "range": false, "editorMode": "code", "expr": "quant_trader_phase == bool 0"}
+            },
+            {
+              "refId": "B",
+              "datasourceUid": "__expr__",
+              "relativeTimeRange": {"from": 0, "to": 0},
+              "model": {"refId": "B", "datasource": {"type": "__expr__", "uid": "__expr__"}, "type": "threshold", "expression": "A", "conditions": [{"type": "query", "evaluator": {"type": "gt", "params": [0]}}]}
+            }
+          ]
+        },
+        {
+          "uid": "waiting-target",
+          "title": "策略一直没有给目标",
+          "condition": "B",
+          "for": "3h",
+          "noDataState": "OK",
+          "execErrState": "KeepLast",
+          "labels": {"from": "trader", "severity": "ticket"},
+          "annotations": {"summary": "账户 {{ $labels.account }}（策略 {{ $labels.strategy }}）启动 3 小时了还没给过目标，只许减仓。", "action": "只在变化时才输出的策略会这样，等它下一次开口。应该每小时都有输出的，看 journalctl 里有没有 short_history。"},
+          "data": [
+            {
+              "refId": "A",
+              "datasourceUid": "prometheus",
+              "relativeTimeRange": {"from": 600, "to": 0},
+              "model": {"refId": "A", "datasource": {"type": "prometheus", "uid": "prometheus"}, "instant": true, "range": false, "editorMode": "code", "expr": "quant_trader_phase == bool 1"}
+            },
+            {
+              "refId": "B",
+              "datasourceUid": "__expr__",
+              "relativeTimeRange": {"from": 0, "to": 0},
+              "model": {"refId": "B", "datasource": {"type": "__expr__", "uid": "__expr__"}, "type": "threshold", "expression": "A", "conditions": [{"type": "query", "evaluator": {"type": "gt", "params": [0]}}]}
+            }
+          ]
+        },
+        {
+          "uid": "bad-targets",
+          "title": "策略目标没有执行",
+          "condition": "B",
+          "for": "0s",
+          "noDataState": "OK",
+          "execErrState": "KeepLast",
+          "labels": {"from": "trader", "severity": "ticket"},
+          "annotations": {"summary": "账户 {{ $labels.account }} 有目标不合规矩或者来得太晚，被丢掉了。", "action": "看「线程和延迟」那几块看板：bar_frame_to_gateway 变慢了就是算不过来。不慢就是策略给了没登记的品种或者不合理的权重。"},
+          "data": [
+            {
+              "refId": "A",
+              "datasourceUid": "prometheus",
+              "relativeTimeRange": {"from": 600, "to": 0},
+              "model": {
+                "refId": "A",
+                "datasource": {"type": "prometheus", "uid": "prometheus"},
+                "instant": true,
+                "range": false,
+                "editorMode": "code",
+                "expr": "sum by (account, strategy) (increase(quant_trader_bad_targets_total[1h]) + increase(quant_trader_late_targets_total[1h])) > bool 0"
+              }
+            },
+            {
+              "refId": "B",
+              "datasourceUid": "__expr__",
+              "relativeTimeRange": {"from": 0, "to": 0},
+              "model": {"refId": "B", "datasource": {"type": "__expr__", "uid": "__expr__"}, "type": "threshold", "expression": "A", "conditions": [{"type": "query", "evaluator": {"type": "gt", "params": [0]}}]}
+            }
+          ]
+        },
+        {
+          "uid": "instrument-paused",
+          "title": "品种被暂停下单",
+          "condition": "B",
+          "for": "0s",
+          "noDataState": "OK",
+          "execErrState": "KeepLast",
+          "labels": {"from": "trader", "severity": "ticket"},
+          "annotations": {"summary": "账户 {{ $labels.account }} 有一个品种连续被拒，先停了这一个，别的品种照常。", "action": "journalctl -u quant-trader 看是哪个品种、什么原因。常见的是品种下线或者改了精度，要重新生成品种表。"},
+          "data": [
+            {
+              "refId": "A",
+              "datasourceUid": "prometheus",
+              "relativeTimeRange": {"from": 600, "to": 0},
+              "model": {"refId": "A", "datasource": {"type": "prometheus", "uid": "prometheus"}, "instant": true, "range": false, "editorMode": "code", "expr": "sum by (account, strategy) (increase(quant_trader_instrument_pauses_total[15m])) > bool 0"}
+            },
+            {
+              "refId": "B",
+              "datasourceUid": "__expr__",
+              "relativeTimeRange": {"from": 0, "to": 0},
+              "model": {"refId": "B", "datasource": {"type": "__expr__", "uid": "__expr__"}, "type": "threshold", "expression": "A", "conditions": [{"type": "query", "evaluator": {"type": "gt", "params": [0]}}]}
+            }
+          ]
+        },
+        {
+          "uid": "snapshot-timeouts",
+          "title": "账户快照拿不到",
+          "condition": "B",
+          "for": "0s",
+          "noDataState": "OK",
+          "execErrState": "KeepLast",
+          "labels": {"from": "trader", "severity": "ticket"},
+          "annotations": {"summary": "账户 {{ $labels.account }} 最近 10 分钟有好几次拿不到账户快照，或者快照内容不对。对账和按保证金算的风控暂时没有新数据。", "action": "看交易所是不是在限频（「网关」那一排）。守护进程是另外查的，看它查得到查不到。"},
+          "data": [
+            {
+              "refId": "A",
+              "datasourceUid": "prometheus",
+              "relativeTimeRange": {"from": 600, "to": 0},
+              "model": {
+                "refId": "A",
+                "datasource": {"type": "prometheus", "uid": "prometheus"},
+                "instant": true,
+                "range": false,
+                "editorMode": "code",
+                "expr": "sum by (account, strategy) (increase(quant_trader_snapshot_timeouts_total[10m]) + increase(quant_trader_bad_snapshots_total[10m])) > bool 3"
+              }
+            },
+            {
+              "refId": "B",
+              "datasourceUid": "__expr__",
+              "relativeTimeRange": {"from": 0, "to": 0},
+              "model": {"refId": "B", "datasource": {"type": "__expr__", "uid": "__expr__"}, "type": "threshold", "expression": "A", "conditions": [{"type": "query", "evaluator": {"type": "gt", "params": [0]}}]}
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "orgId": 1,
+      "name": "venue",
+      "folder": "交易机",
+      "interval": "10s",
+      "rules": [
+        {
+          "uid": "market-silent",
+          "title": "行情停了",
+          "condition": "B",
+          "for": "0s",
+          "noDataState": "OK",
+          "execErrState": "KeepLast",
+          "labels": {"from": "trader", "severity": "page"},
+          "annotations": {"summary": "{{ $labels.venue }} 两分钟一条行情都没收到。行情陈旧的品种只许减仓。", "action": "看 qctl.sh status 里账户是不是「场所不可用」。再看交易所状态页、交易机的网络。连接还在但没有数据，重启 trader 会重新订阅。"},
+          "data": [
+            {
+              "refId": "A",
+              "datasourceUid": "prometheus",
+              "relativeTimeRange": {"from": 600, "to": 0},
+              "model": {"refId": "A", "datasource": {"type": "prometheus", "uid": "prometheus"}, "instant": true, "range": false, "editorMode": "code", "expr": "max by (venue) (rate(quant_trader_latency_seconds_count{stage=\"frame_to_queue\"}[2m]) == bool 0)"}
+            },
+            {
+              "refId": "B",
+              "datasourceUid": "__expr__",
+              "relativeTimeRange": {"from": 0, "to": 0},
+              "model": {"refId": "B", "datasource": {"type": "__expr__", "uid": "__expr__"}, "type": "threshold", "expression": "A", "conditions": [{"type": "query", "evaluator": {"type": "gt", "params": [0]}}]}
+            }
+          ]
+        },
+        {
+          "uid": "gateway-reconnect",
+          "title": "交易所连接断过",
+          "condition": "B",
+          "for": "0s",
+          "noDataState": "OK",
+          "execErrState": "KeepLast",
+          "labels": {"from": "trader", "severity": "ticket"},
+          "annotations": {"summary": "{{ $labels.venue }} 的 {{ $labels.stream }} 连接在最近 10 分钟断过，已经重连。漏掉的 K 线会自己补上。", "action": "偶尔一次不用管。"},
+          "data": [
+            {
+              "refId": "A",
+              "datasourceUid": "prometheus",
+              "relativeTimeRange": {"from": 600, "to": 0},
+              "model": {"refId": "A", "datasource": {"type": "prometheus", "uid": "prometheus"}, "instant": true, "range": false, "editorMode": "code", "expr": "sum by (venue, stream) (increase(quant_gateway_reconnects_total[10m])) > bool 0"}
+            },
+            {
+              "refId": "B",
+              "datasourceUid": "__expr__",
+              "relativeTimeRange": {"from": 0, "to": 0},
+              "model": {"refId": "B", "datasource": {"type": "__expr__", "uid": "__expr__"}, "type": "threshold", "expression": "A", "conditions": [{"type": "query", "evaluator": {"type": "gt", "params": [0]}}]}
+            }
+          ]
+        },
+        {
+          "uid": "gateway-flapping",
+          "title": "交易所连接反复断",
+          "condition": "B",
+          "for": "0s",
+          "noDataState": "OK",
+          "execErrState": "KeepLast",
+          "labels": {"from": "trader", "severity": "page"},
+          "annotations": {"summary": "{{ $labels.venue }} 的 {{ $labels.stream }} 连接 10 分钟断了 5 次以上。", "action": "看交易所状态页和交易机网络。别的交易所也在断就是我们的网络。只有这一家、而且持续：先 qctl.sh reduce-only --scope venue:{{ $labels.venue }}。"},
+          "data": [
+            {
+              "refId": "A",
+              "datasourceUid": "prometheus",
+              "relativeTimeRange": {"from": 600, "to": 0},
+              "model": {"refId": "A", "datasource": {"type": "prometheus", "uid": "prometheus"}, "instant": true, "range": false, "editorMode": "code", "expr": "sum by (venue, stream) (increase(quant_gateway_reconnects_total[10m])) > bool 5"}
+            },
+            {
+              "refId": "B",
+              "datasourceUid": "__expr__",
+              "relativeTimeRange": {"from": 0, "to": 0},
+              "model": {"refId": "B", "datasource": {"type": "__expr__", "uid": "__expr__"}, "type": "threshold", "expression": "A", "conditions": [{"type": "query", "evaluator": {"type": "gt", "params": [0]}}]}
+            }
+          ]
+        },
+        {
+          "uid": "rate-limited",
+          "title": "被交易所限频",
+          "condition": "B",
+          "for": "0s",
+          "noDataState": "OK",
+          "execErrState": "KeepLast",
+          "labels": {"from": "trader", "severity": "ticket"},
+          "annotations": {"summary": "{{ $labels.venue }} 说我们请求太快。程序已经自己等着了。", "action": "币安继续撞会封 IP。看是不是同一台机器上还有别的程序在用这个 IP（守护进程、手工脚本）。刚重启过、正在补历史时偶尔出现是正常的。"},
+          "data": [
+            {
+              "refId": "A",
+              "datasourceUid": "prometheus",
+              "relativeTimeRange": {"from": 600, "to": 0},
+              "model": {"refId": "A", "datasource": {"type": "prometheus", "uid": "prometheus"}, "instant": true, "range": false, "editorMode": "code", "expr": "sum by (venue) (increase(quant_gateway_rate_limited_total[10m])) > bool 0"}
+            },
+            {
+              "refId": "B",
+              "datasourceUid": "__expr__",
+              "relativeTimeRange": {"from": 0, "to": 0},
+              "model": {"refId": "B", "datasource": {"type": "__expr__", "uid": "__expr__"}, "type": "threshold", "expression": "A", "conditions": [{"type": "query", "evaluator": {"type": "gt", "params": [0]}}]}
+            }
+          ]
+        },
+        {
+          "uid": "account-not-ready",
+          "title": "账户没有准备好",
+          "condition": "B",
+          "for": "2m",
+          "noDataState": "OK",
+          "execErrState": "KeepLast",
+          "labels": {"from": "trader", "severity": "page"},
+          "annotations": {"summary": "{{ $labels.venue }} 有实盘账户被网关拒绝或者没准备好，下不了单。", "action": "journalctl -u quant-trader 里有原因：持仓模式、杠杆、多资产模式不对，或者 Key 没有权限。改好交易所那边的设置以后重启 trader。"},
+          "data": [
+            {
+              "refId": "A",
+              "datasourceUid": "prometheus",
+              "relativeTimeRange": {"from": 600, "to": 0},
+              "model": {
+                "refId": "A",
+                "datasource": {"type": "prometheus", "uid": "prometheus"},
+                "instant": true,
+                "range": false,
+                "editorMode": "code",
+                "expr": "(max by (venue) (quant_gateway_account_ready == bool 0) > 0) or (max by (venue) (quant_gateway_accounts_refused) > 0)"
+              }
+            },
+            {
+              "refId": "B",
+              "datasourceUid": "__expr__",
+              "relativeTimeRange": {"from": 0, "to": 0},
+              "model": {"refId": "B", "datasource": {"type": "__expr__", "uid": "__expr__"}, "type": "threshold", "expression": "A", "conditions": [{"type": "query", "evaluator": {"type": "gt", "params": [0]}}]}
+            }
+          ]
+        },
+        {
+          "uid": "dead-man",
+          "title": "死人开关续不上",
+          "condition": "B",
+          "for": "0s",
+          "noDataState": "OK",
+          "execErrState": "KeepLast",
+          "labels": {"from": "trader", "severity": "page"},
+          "annotations": {"summary": "{{ $labels.venue }} 的倒计时撤单没有续上。这时程序要是断线，挂着的单不会被自动撤掉。", "action": "看网络和限频。持续出现就 qctl.sh halt --scope venue:{{ $labels.venue }}，把挂单撤掉。"},
+          "data": [
+            {
+              "refId": "A",
+              "datasourceUid": "prometheus",
+              "relativeTimeRange": {"from": 600, "to": 0},
+              "model": {"refId": "A", "datasource": {"type": "prometheus", "uid": "prometheus"}, "instant": true, "range": false, "editorMode": "code", "expr": "sum by (venue) (increase(quant_gateway_deadman_failures_total[10m])) > bool 0"}
+            },
+            {
+              "refId": "B",
+              "datasourceUid": "__expr__",
+              "relativeTimeRange": {"from": 0, "to": 0},
+              "model": {"refId": "B", "datasource": {"type": "__expr__", "uid": "__expr__"}, "type": "threshold", "expression": "A", "conditions": [{"type": "query", "evaluator": {"type": "gt", "params": [0]}}]}
+            }
+          ]
+        },
+        {
+          "uid": "no-dead-man",
+          "title": "账户没有死人开关",
+          "condition": "B",
+          "for": "0s",
+          "noDataState": "OK",
+          "execErrState": "KeepLast",
+          "labels": {"from": "trader", "severity": "ticket"},
+          "annotations": {"summary": "{{ $labels.venue }} 有账户没有死人开关（Hyperliquid 要成交额够了才给开），所以不挂限价单，只发吃单。", "action": "知道就行。成交额够了以后会自己开上，这条随之解除。"},
+          "data": [
+            {
+              "refId": "A",
+              "datasourceUid": "prometheus",
+              "relativeTimeRange": {"from": 600, "to": 0},
+              "model": {"refId": "A", "datasource": {"type": "prometheus", "uid": "prometheus"}, "instant": true, "range": false, "editorMode": "code", "expr": "max by (venue) (quant_gateway_accounts_without_dead_man) > bool 0"}
+            },
+            {
+              "refId": "B",
+              "datasourceUid": "__expr__",
+              "relativeTimeRange": {"from": 0, "to": 0},
+              "model": {"refId": "B", "datasource": {"type": "__expr__", "uid": "__expr__"}, "type": "threshold", "expression": "A", "conditions": [{"type": "query", "evaluator": {"type": "gt", "params": [0]}}]}
+            }
+          ]
+        },
+        {
+          "uid": "bad-data",
+          "title": "收到看不懂或前后矛盾的行情",
+          "condition": "B",
+          "for": "0s",
+          "noDataState": "OK",
+          "execErrState": "KeepLast",
+          "labels": {"from": "trader", "severity": "ticket"},
+          "annotations": {"summary": "{{ $labels.venue }} 有消息解析不了、同一根 K 线前后不一样，或者链上数据回滚重来。", "action": "看「网关」看板是哪一种。解析不了的突然变多，多半是交易所改了格式：先 reduce-only，把 record_raw 打开录一段原始帧。"},
+          "data": [
+            {
+              "refId": "A",
+              "datasourceUid": "prometheus",
+              "relativeTimeRange": {"from": 600, "to": 0},
+              "model": {
+                "refId": "A",
+                "datasource": {"type": "prometheus", "uid": "prometheus"},
+                "instant": true,
+                "range": false,
+                "editorMode": "code",
+                "expr": "(sum by (venue) (increase(quant_gateway_bad_frames_total[30m])) > 0) or (sum by (venue) (increase(quant_gateway_parse_errors_total[30m])) > 0) or (sum by (venue) (increase(quant_gateway_bar_conflicts_total[30m])) > 0) or (sum by (venue) (increase(quant_gateway_feed_resets_total[30m])) > 0)"
+              }
+            },
+            {
+              "refId": "B",
+              "datasourceUid": "__expr__",
+              "relativeTimeRange": {"from": 0, "to": 0},
+              "model": {"refId": "B", "datasource": {"type": "__expr__", "uid": "__expr__"}, "type": "threshold", "expression": "A", "conditions": [{"type": "query", "evaluator": {"type": "gt", "params": [0]}}]}
+            }
+          ]
+        },
+        {
+          "uid": "events-page",
+          "title": "降级没有记下来",
+          "condition": "B",
+          "for": "0s",
+          "noDataState": "OK",
+          "execErrState": "KeepLast",
+          "labels": {"from": "trader", "severity": "page"},
+          "annotations": {"summary": "{{ $labels.scope }} 该降级，但是降级记录没写进磁盘。旧的批准有可能重新生效。", "action": "qctl.sh disable 停用这个策略，再看 /var/lib/quant/strategies/demotions 的权限和磁盘空间。"},
+          "data": [
+            {
+              "refId": "A",
+              "datasourceUid": "prometheus",
+              "relativeTimeRange": {"from": 600, "to": 0},
+              "model": {"refId": "A", "datasource": {"type": "prometheus", "uid": "prometheus"}, "instant": true, "range": false, "editorMode": "code", "expr": "sum by (kind, scope) (quant_events_recent{kind=\"demotion_not_recorded\"}) > bool 0"}
+            },
+            {
+              "refId": "B",
+              "datasourceUid": "__expr__",
+              "relativeTimeRange": {"from": 0, "to": 0},
+              "model": {"refId": "B", "datasource": {"type": "__expr__", "uid": "__expr__"}, "type": "threshold", "expression": "A", "conditions": [{"type": "query", "evaluator": {"type": "gt", "params": [0]}}]}
+            }
+          ]
+        },
+        {
+          "uid": "events",
+          "title": "策略或行情的异常事件",
+          "condition": "B",
+          "for": "0s",
+          "noDataState": "OK",
+          "execErrState": "KeepLast",
+          "labels": {"from": "trader", "severity": "ticket"},
+          "annotations": {
+            "summary": "{{ $labels.scope }} 最近 10 分钟有 {{ $labels.kind }}。",
+            "action": "详情在 journalctl -u quant-trader 里搜这个名字。trapped 策略崩了；rejected 签名、哈希或清单不对，没有加载；orphan_account 停机期间策略被删，正在平掉；leftover_position 剩下的零头平不掉；funding_missed 停机时错过了资金费；funding_late、bar_* 行情晚到或缺了；short_history 历史不够长就开跑了。"
+          },
+          "data": [
+            {
+              "refId": "A",
+              "datasourceUid": "prometheus",
+              "relativeTimeRange": {"from": 600, "to": 0},
+              "model": {
+                "refId": "A",
+                "datasource": {"type": "prometheus", "uid": "prometheus"},
+                "instant": true,
+                "range": false,
+                "editorMode": "code",
+                "expr": "sum by (kind, scope) (quant_events_recent{kind=~\"strategy_trapped|strategy_rejected|orphan_account|leftover_position|funding_missed|funding_late|bar_out_of_order|bar_too_late|short_history\"}) > bool 0"
+              }
+            },
+            {
+              "refId": "B",
+              "datasourceUid": "__expr__",
+              "relativeTimeRange": {"from": 0, "to": 0},
+              "model": {"refId": "B", "datasource": {"type": "__expr__", "uid": "__expr__"}, "type": "threshold", "expression": "A", "conditions": [{"type": "query", "evaluator": {"type": "gt", "params": [0]}}]}
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "orgId": 1,
+      "name": "guard",
+      "folder": "交易机",
+      "interval": "10s",
+      "rules": [
+        {
+          "uid": "guard-down",
+          "title": "守护进程没有应答",
+          "condition": "B",
+          "for": "30s",
+          "noDataState": "OK",
+          "execErrState": "KeepLast",
+          "labels": {"from": "trader", "severity": "page"},
+          "annotations": {"summary": "抓不到守护进程的指标超过半分钟。现在没有第二双眼睛看着账户。", "action": "journalctl -u quant-guard -n 50。退出码 2 是配置或凭证不对。trader 正常就不用停交易，但今晚要修好；trader 也不正常，就到交易所网页上手工处理。"},
+          "data": [
+            {
+              "refId": "A",
+              "datasourceUid": "prometheus",
+              "relativeTimeRange": {"from": 600, "to": 0},
+              "model": {"refId": "A", "datasource": {"type": "prometheus", "uid": "prometheus"}, "instant": true, "range": false, "editorMode": "code", "expr": "up{job=\"guard\"} == bool 0"}
+            },
+            {
+              "refId": "B",
+              "datasourceUid": "__expr__",
+              "relativeTimeRange": {"from": 0, "to": 0},
+              "model": {"refId": "B", "datasource": {"type": "__expr__", "uid": "__expr__"}, "type": "threshold", "expression": "A", "conditions": [{"type": "query", "evaluator": {"type": "gt", "params": [0]}}]}
+            }
+          ]
+        },
+        {
+          "uid": "guard-restarted",
+          "title": "守护进程重启了",
+          "condition": "B",
+          "for": "0s",
+          "noDataState": "OK",
+          "execErrState": "KeepLast",
+          "labels": {"from": "trader", "severity": "ticket"},
+          "annotations": {"summary": "守护进程在最近 10 分钟里重新启动过。", "action": "刚部署过就不用管。不是的话看 journalctl -u quant-guard。锁和当日参照点存在磁盘上，重启不会丢。"},
+          "data": [
+            {
+              "refId": "A",
+              "datasourceUid": "prometheus",
+              "relativeTimeRange": {"from": 600, "to": 0},
+              "model": {"refId": "A", "datasource": {"type": "prometheus", "uid": "prometheus"}, "instant": true, "range": false, "editorMode": "code", "expr": "changes(quant_guard_start_time_seconds[10m]) > bool 0"}
+            },
+            {
+              "refId": "B",
+              "datasourceUid": "__expr__",
+              "relativeTimeRange": {"from": 0, "to": 0},
+              "model": {"refId": "B", "datasource": {"type": "__expr__", "uid": "__expr__"}, "type": "threshold", "expression": "A", "conditions": [{"type": "query", "evaluator": {"type": "gt", "params": [0]}}]}
+            }
+          ]
+        },
+        {
+          "uid": "guard-blind",
+          "title": "守护进程查不到账户",
+          "condition": "B",
+          "for": "0s",
+          "noDataState": "OK",
+          "execErrState": "KeepLast",
+          "labels": {"from": "trader", "severity": "page"},
+          "annotations": {"summary": "账户 {{ $labels.account }} 有一分钟以上没有查成功。查不到时它不动手，只告警。", "action": "qctl.sh status 里有报错原文。Key 过期、IP 不在白名单、交易所维护都会这样。trader 那边正常，就是守护进程自己的 Key 有问题。"},
+          "data": [
+            {
+              "refId": "A",
+              "datasourceUid": "prometheus",
+              "relativeTimeRange": {"from": 600, "to": 0},
+              "model": {"refId": "A", "datasource": {"type": "prometheus", "uid": "prometheus"}, "instant": true, "range": false, "editorMode": "code", "expr": "quant_guard_last_ok_age_seconds > bool 60"}
+            },
+            {
+              "refId": "B",
+              "datasourceUid": "__expr__",
+              "relativeTimeRange": {"from": 0, "to": 0},
+              "model": {"refId": "B", "datasource": {"type": "__expr__", "uid": "__expr__"}, "type": "threshold", "expression": "A", "conditions": [{"type": "query", "evaluator": {"type": "gt", "params": [0]}}]}
+            }
+          ]
+        },
+        {
+          "uid": "guard-cannot-act",
+          "title": "守护进程真出事时可能平不了",
+          "condition": "B",
+          "for": "0s",
+          "noDataState": "OK",
+          "execErrState": "KeepLast",
+          "labels": {"from": "trader", "severity": "page"},
+          "annotations": {"summary": "账户 {{ $labels.account }} 的定时核对没过：Key 没有交易权限、账户模式不对、白名单里的品种没了，或者 gas 不够。", "action": "journalctl -u quant-guard | grep 核对。改好以后一分钟内会自己重查。"},
+          "data": [
+            {
+              "refId": "A",
+              "datasourceUid": "prometheus",
+              "relativeTimeRange": {"from": 600, "to": 0},
+              "model": {"refId": "A", "datasource": {"type": "prometheus", "uid": "prometheus"}, "instant": true, "range": false, "editorMode": "code", "expr": "quant_guard_check_ok == bool 0"}
+            },
+            {
+              "refId": "B",
+              "datasourceUid": "__expr__",
+              "relativeTimeRange": {"from": 0, "to": 0},
+              "model": {"refId": "B", "datasource": {"type": "__expr__", "uid": "__expr__"}, "type": "threshold", "expression": "A", "conditions": [{"type": "query", "evaluator": {"type": "gt", "params": [0]}}]}
+            }
+          ]
+        },
+        {
+          "uid": "guard-tripped",
+          "title": "守护进程触发了",
+          "condition": "B",
+          "for": "0s",
+          "noDataState": "OK",
+          "execErrState": "KeepLast",
+          "labels": {"from": "trader", "severity": "page"},
+          "annotations": {"summary": "账户 {{ $labels.account }} 越线了。守护进程已经撤单、平仓、叫停 trader，并且锁住。", "action": "先看 quant_guard_open_positions 是不是 0：是，钱已经安全，慢慢查；不是，看下一条告警。qctl.sh status 有触发原因。查清以后先 qctl.sh reset，再 qctl.sh resume。"},
+          "data": [
+            {
+              "refId": "A",
+              "datasourceUid": "prometheus",
+              "relativeTimeRange": {"from": 600, "to": 0},
+              "model": {"refId": "A", "datasource": {"type": "prometheus", "uid": "prometheus"}, "instant": true, "range": false, "editorMode": "code", "expr": "quant_guard_tripped > bool 0"}
+            },
+            {
+              "refId": "B",
+              "datasourceUid": "__expr__",
+              "relativeTimeRange": {"from": 0, "to": 0},
+              "model": {"refId": "B", "datasource": {"type": "__expr__", "uid": "__expr__"}, "type": "threshold", "expression": "A", "conditions": [{"type": "query", "evaluator": {"type": "gt", "params": [0]}}]}
+            }
+          ]
+        },
+        {
+          "uid": "guard-not-flat",
+          "title": "守护进程平不掉",
+          "condition": "B",
+          "for": "2m",
+          "noDataState": "OK",
+          "execErrState": "KeepLast",
+          "labels": {"from": "trader", "severity": "page"},
+          "annotations": {"summary": "账户 {{ $labels.account }} 触发两分钟了还有持仓。它每一轮都在重试，价格放得越来越宽。", "action": "马上到交易所网页上手工平掉。然后看 journalctl -u quant-guard 为什么平不掉：没有对手盘、Key 没有交易权限，还是交易所在维护。"},
+          "data": [
+            {
+              "refId": "A",
+              "datasourceUid": "prometheus",
+              "relativeTimeRange": {"from": 600, "to": 0},
+              "model": {"refId": "A", "datasource": {"type": "prometheus", "uid": "prometheus"}, "instant": true, "range": false, "editorMode": "code", "expr": "(quant_guard_tripped > bool 0) * (quant_guard_open_positions > bool 0)"}
+            },
+            {
+              "refId": "B",
+              "datasourceUid": "__expr__",
+              "relativeTimeRange": {"from": 0, "to": 0},
+              "model": {"refId": "B", "datasource": {"type": "__expr__", "uid": "__expr__"}, "type": "threshold", "expression": "A", "conditions": [{"type": "query", "evaluator": {"type": "gt", "params": [0]}}]}
+            }
+          ]
+        },
+        {
+          "uid": "guard-flatten-failed",
+          "title": "守护进程平仓失败过",
+          "condition": "B",
+          "for": "0s",
+          "noDataState": "OK",
+          "execErrState": "KeepLast",
+          "labels": {"from": "trader", "severity": "page"},
+          "annotations": {"summary": "账户 {{ $labels.account }} 平仓的时候有单没成。", "action": "同上一条：看还有没有持仓。有就上网页手工平。"},
+          "data": [
+            {
+              "refId": "A",
+              "datasourceUid": "prometheus",
+              "relativeTimeRange": {"from": 600, "to": 0},
+              "model": {"refId": "A", "datasource": {"type": "prometheus", "uid": "prometheus"}, "instant": true, "range": false, "editorMode": "code", "expr": "increase(quant_guard_flatten_failures_total[5m]) > bool 0"}
+            },
+            {
+              "refId": "B",
+              "datasourceUid": "__expr__",
+              "relativeTimeRange": {"from": 0, "to": 0},
+              "model": {"refId": "B", "datasource": {"type": "__expr__", "uid": "__expr__"}, "type": "threshold", "expression": "A", "conditions": [{"type": "query", "evaluator": {"type": "gt", "params": [0]}}]}
+            }
+          ]
+        },
+        {
+          "uid": "guard-near-limit",
+          "title": "守护进程看到亏损接近上限",
+          "condition": "B",
+          "for": "0s",
+          "noDataState": "OK",
+          "execErrState": "KeepLast",
+          "labels": {"from": "trader", "severity": "page"},
+          "annotations": {"summary": "账户 {{ $labels.account }} 按守护进程自己的算法，今天亏了 4% 以上。到上限（默认 5%）它会全部平掉。", "action": "trader 应该在 3% 时就已经只许减仓了。没有的话，说明 trader 的数不对，不要信它的看板。自己决定要不要现在 flatten。刚出金也会这样：qctl.sh reset 让它重新算。"},
+          "data": [
+            {
+              "refId": "A",
+              "datasourceUid": "prometheus",
+              "relativeTimeRange": {"from": 600, "to": 0},
+              "model": {"refId": "A", "datasource": {"type": "prometheus", "uid": "prometheus"}, "instant": true, "range": false, "editorMode": "code", "expr": "(quant_guard_day_loss_ratio > bool 0.04) * (quant_guard_tripped == bool 0)"}
+            },
+            {
+              "refId": "B",
+              "datasourceUid": "__expr__",
+              "relativeTimeRange": {"from": 0, "to": 0},
+              "model": {"refId": "B", "datasource": {"type": "__expr__", "uid": "__expr__"}, "type": "threshold", "expression": "A", "conditions": [{"type": "query", "evaluator": {"type": "gt", "params": [0]}}]}
+            }
+          ]
+        },
+        {
+          "uid": "guard-save",
+          "title": "守护进程存不了盘",
+          "condition": "B",
+          "for": "1m",
+          "noDataState": "OK",
+          "execErrState": "KeepLast",
+          "labels": {"from": "trader", "severity": "page"},
+          "annotations": {"summary": "锁和当日参照点写不进磁盘。现在重启它，会忘掉已经触发过。", "action": "df -h 看磁盘，再看 /var/lib/quant-guard 的权限。不要重启它。"},
+          "data": [
+            {
+              "refId": "A",
+              "datasourceUid": "prometheus",
+              "relativeTimeRange": {"from": 600, "to": 0},
+              "model": {"refId": "A", "datasource": {"type": "prometheus", "uid": "prometheus"}, "instant": true, "range": false, "editorMode": "code", "expr": "quant_guard_state_save_failing > bool 0"}
+            },
+            {
+              "refId": "B",
+              "datasourceUid": "__expr__",
+              "relativeTimeRange": {"from": 0, "to": 0},
+              "model": {"refId": "B", "datasource": {"type": "__expr__", "uid": "__expr__"}, "type": "threshold", "expression": "A", "conditions": [{"type": "query", "evaluator": {"type": "gt", "params": [0]}}]}
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "orgId": 1,
+      "name": "host",
+      "folder": "交易机",
+      "interval": "30s",
+      "rules": [
+        {
+          "uid": "monitoring-down",
+          "title": "监控自己抓不到数据",
+          "condition": "B",
+          "for": "1m",
+          "noDataState": "Alerting",
+          "execErrState": "Alerting",
+          "labels": {"from": "trader", "severity": "page"},
+          "annotations": {"summary": "Prometheus 查不到，或者抓不到本机的指标。别的告警现在都不可靠。", "action": "systemctl status prometheus prometheus-node-exporter。同时用 qctl.sh status 直接看交易正不正常。"},
+          "data": [
+            {
+              "refId": "A",
+              "datasourceUid": "prometheus",
+              "relativeTimeRange": {"from": 600, "to": 0},
+              "model": {"refId": "A", "datasource": {"type": "prometheus", "uid": "prometheus"}, "instant": true, "range": false, "editorMode": "code", "expr": "1 - min(up{job=\"node\"})"}
+            },
+            {
+              "refId": "B",
+              "datasourceUid": "__expr__",
+              "relativeTimeRange": {"from": 0, "to": 0},
+              "model": {"refId": "B", "datasource": {"type": "__expr__", "uid": "__expr__"}, "type": "threshold", "expression": "A", "conditions": [{"type": "query", "evaluator": {"type": "gt", "params": [0]}}]}
+            }
+          ]
+        },
+        {
+          "uid": "disk-low",
+          "title": "磁盘快满了",
+          "condition": "B",
+          "for": "0s",
+          "noDataState": "OK",
+          "execErrState": "KeepLast",
+          "labels": {"from": "trader", "severity": "page"},
+          "annotations": {"summary": "{{ $labels.mountpoint }} 只剩不到 5 GB。写满以后 trader 会退出，而且起不来。", "action": "du -xh /var /opt | sort -h | tail -30。最先可以删的是 /var/lib/quant/record 里旧的录制。journal、state.json、paper-*.json 不能删。"},
+          "data": [
+            {
+              "refId": "A",
+              "datasourceUid": "prometheus",
+              "relativeTimeRange": {"from": 600, "to": 0},
+              "model": {
+                "refId": "A",
+                "datasource": {"type": "prometheus", "uid": "prometheus"},
+                "instant": true,
+                "range": false,
+                "editorMode": "code",
+                "expr": "min by (mountpoint) (node_filesystem_avail_bytes{fstype=~\"ext4|xfs|btrfs\", mountpoint!~\"/boot.*\"}) < bool 5e9"
+              }
+            },
+            {
+              "refId": "B",
+              "datasourceUid": "__expr__",
+              "relativeTimeRange": {"from": 0, "to": 0},
+              "model": {"refId": "B", "datasource": {"type": "__expr__", "uid": "__expr__"}, "type": "threshold", "expression": "A", "conditions": [{"type": "query", "evaluator": {"type": "gt", "params": [0]}}]}
+            }
+          ]
+        },
+        {
+          "uid": "clock",
+          "title": "时钟没有对上",
+          "condition": "B",
+          "for": "10m",
+          "noDataState": "OK",
+          "execErrState": "KeepLast",
+          "labels": {"from": "trader", "severity": "page"},
+          "annotations": {"summary": "chrony 有 10 分钟没对上时间了。偏得多了，签名会被交易所拒绝，K 线的收盘时刻也不准。", "action": "chronyc tracking 和 chronyc sources 看是不是连不上时间服务器。不要手动把时间往回拨：回拨 5 秒以上 trader 会重启。"},
+          "data": [
+            {
+              "refId": "A",
+              "datasourceUid": "prometheus",
+              "relativeTimeRange": {"from": 600, "to": 0},
+              "model": {"refId": "A", "datasource": {"type": "prometheus", "uid": "prometheus"}, "instant": true, "range": false, "editorMode": "code", "expr": "node_timex_sync_status == bool 0"}
+            },
+            {
+              "refId": "B",
+              "datasourceUid": "__expr__",
+              "relativeTimeRange": {"from": 0, "to": 0},
+              "model": {"refId": "B", "datasource": {"type": "__expr__", "uid": "__expr__"}, "type": "threshold", "expression": "A", "conditions": [{"type": "query", "evaluator": {"type": "gt", "params": [0]}}]}
+            }
+          ]
+        },
+        {
+          "uid": "unit-failed",
+          "title": "后台任务一直失败",
+          "condition": "B",
+          "for": "0s",
+          "noDataState": "OK",
+          "execErrState": "KeepLast",
+          "labels": {"from": "trader", "severity": "ticket"},
+          "annotations": {"summary": "{{ $labels.name }} 最近 10 分钟大部分时间是失败的。", "action": "journalctl -u {{ $labels.name }} -n 20。pull、ship 失败多半是数据库隧道断了：交易照常，新策略和降级要等它恢复才会到，成交先留在本地，之后会补上。ship 说有半行：是写到一半断电留下的，把那个文件最后半行删掉。cleanup 失败是删完空间还是不够。"},
+          "data": [
+            {
+              "refId": "A",
+              "datasourceUid": "prometheus",
+              "relativeTimeRange": {"from": 600, "to": 0},
+              "model": {
+                "refId": "A",
+                "datasource": {"type": "prometheus", "uid": "prometheus"},
+                "instant": true,
+                "range": false,
+                "editorMode": "code",
+                "expr": "max by (name) (avg_over_time(node_systemd_unit_state{state=\"failed\", name=~\"quant-.*\"}[10m])) > bool 0.5"
+              }
+            },
+            {
+              "refId": "B",
+              "datasourceUid": "__expr__",
+              "relativeTimeRange": {"from": 0, "to": 0},
+              "model": {"refId": "B", "datasource": {"type": "__expr__", "uid": "__expr__"}, "type": "threshold", "expression": "A", "conditions": [{"type": "query", "evaluator": {"type": "gt", "params": [0]}}]}
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

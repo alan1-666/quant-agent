@@ -1,0 +1,34 @@
+# 告警都发 Telegram。令牌和会话编号来自 /etc/quant/grafana.env，不写在这里。
+# page 响铃：现在就要看。ticket 不响铃：天亮再看。
+apiVersion: 1
+contactPoints:
+  - orgId: 1
+    name: page
+    receivers:
+      - uid: telegram-page
+        type: telegram
+        settings:
+          bottoken: $TELEGRAM_BOT_TOKEN
+          chatid: $TELEGRAM_CHAT_ID
+  - orgId: 1
+    name: ticket
+    receivers:
+      - uid: telegram-ticket
+        type: telegram
+        settings:
+          bottoken: $TELEGRAM_BOT_TOKEN
+          chatid: $TELEGRAM_CHAT_ID
+          disable_notifications: true
+policies:
+  - orgId: 1
+    receiver: page # 没写级别的也响铃，宁可多响
+    group_by: [alertname]
+    group_wait: 10s
+    group_interval: 1m
+    repeat_interval: 1h # 没修好就一小时提醒一次。要睡就在 Grafana 里静音，写清为什么
+    routes:
+      - receiver: ticket
+        object_matchers: [[severity, '=', ticket]]
+        group_wait: 1m
+        group_interval: 10m
+        repeat_interval: 24h

@@ -1,0 +1,40 @@
+[Unit]
+Description=把成交、权益、事件灌进库
+After=quant-db-tunnel.service
+
+[Service]
+Type=oneshot
+# 和 trader 同一个用户：它写的文件别的用户读不到。所以另外把凭证目录挡掉，
+# 再单独开一个用户空间，不能从 /proc 里摸到 trader 进程
+User=quant-trader
+WorkingDirectory=/opt/quant/app
+ExecStart=/opt/quant/venv/bin/python -m research.live.ship /var/lib/quant/results
+ReadWritePaths=/var/lib/quant/results
+InaccessiblePaths=/etc/quant/secrets /var/lib/quant-guard
+PrivateUsers=yes
+EnvironmentFile=/etc/quant/sync.env
+TimeoutStartSec=50
+# 只许连本机，也就是只能走数据库隧道
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+IPAddressDeny=any
+IPAddressAllow=localhost
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectClock=yes
+ProtectProc=invisible
+ProtectHostname=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+CapabilityBoundingSet=
+UMask=0077

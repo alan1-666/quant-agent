@@ -1,0 +1,9 @@
+[Unit]
+Description=把最近的事件变成指标，给告警用
+
+[Timer]
+OnCalendar=*-*-* *:*:25
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target
