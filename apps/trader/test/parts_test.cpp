@@ -2,8 +2,12 @@
 
 #include "world.hpp"
 
+#include <cstdio>
+#include <cstdlib>
+#include <string_view>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <utility>
 
 #include "paper_gateway.hpp"
 #include "recorder.hpp"

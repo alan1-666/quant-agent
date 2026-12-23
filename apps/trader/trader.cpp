@@ -1,11 +1,16 @@
 #include "trader.hpp"
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <filesystem>
+#include <optional>
 #include <set>
+#include <span>
 #include <stdexcept>
 #include <system_error>
+#include <type_traits>
+#include <variant>
 
 #include <fcntl.h>
 #include <sys/file.h>

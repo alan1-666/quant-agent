@@ -4,8 +4,12 @@
 
 #include <bit>
 #include <csignal>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <map>
 #include <set>
+#include <sstream>
 #include <tuple>
 
 #include <spawn.h>

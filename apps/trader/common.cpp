@@ -5,8 +5,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
+#include <filesystem>
 #include <fstream>
-#include <iterator>
 #include <stdexcept>
 #include <system_error>
 
@@ -80,13 +80,19 @@ void write_atomically(const std::string& path, const std::string& content) {
 }
 
 std::string read_all(const std::string& path) {
-    std::ifstream in(path, std::ios::binary);
+    std::ifstream in(path, std::ios::binary | std::ios::ate);
     if (!in)
         throw std::runtime_error("打不开 " + path);
-    return {std::istreambuf_iterator<char>(in), {}};
+    // 长度从已经打开的这个文件上取。按路径再问一次，可能问到刚换上来的另一份
+    const auto size = static_cast<std::streamoff>(in.tellg());
+    std::string out(size > 0 ? static_cast<std::size_t>(size) : 0, '\0');
+    in.seekg(0);
+    if (size < 0 || !in.read(out.data(), size))
+        throw std::runtime_error("读 " + path + " 失败");
+    return out;
 }
 
-std::string build_hash() {
+static std::string hash_of_self() {
 #ifdef __APPLE__
     std::uint32_t size = 0;
     ::_NSGetExecutablePath(nullptr, &size);
@@ -107,6 +113,11 @@ std::string build_hash() {
         hex += kDigits[b & 15];
     }
     return hex;
+}
+
+std::string build_hash() {
+    static const std::string hash = hash_of_self(); // 程序文件上百兆，只算一次
+    return hash;
 }
 
 std::string scope_name(core::AdminCmd::Scope scope, std::uint32_t id) {
