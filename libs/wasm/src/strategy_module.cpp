@@ -168,6 +168,7 @@ StrategyModule::StrategyModule(std::span<const std::uint8_t> wasm, Limits limits
                                    4ull * header.n_instruments, "品种列表");
     s.spec.bar_minutes = header.bar_minutes;
     s.spec.warmup_bars = header.warmup_bars;
+    s.spec.rolling = (header.flags & layout::kFlagRolling) != 0;
     s.spec.instruments.resize(header.n_instruments);
     s.standing.resize(header.n_instruments);
     std::memcpy(s.spec.instruments.data(), ids.data(), ids.size());

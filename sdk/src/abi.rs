@@ -19,10 +19,13 @@
 use core::mem::{offset_of, size_of};
 
 /// 宿主加载模块时核对，不一致就拒绝加载。
-pub const ABI_VERSION: u32 = 1;
+pub const ABI_VERSION: u32 = 2;
 
 /// [`InputHeader::flags`]：正在预热。策略照常更新内部状态，但这次的输出会被丢弃。
 pub const FLAG_WARMUP: u32 = 1;
+
+/// [`SpecHeader::flags`]：成员会变，见 [`crate::Strategy::rolling_members`]。
+pub const FLAG_ROLLING: u32 = 1;
 
 #[repr(C)]
 pub struct SpecHeader {
@@ -32,6 +35,7 @@ pub struct SpecHeader {
     /// 每个品种攒够这么多根 K 线之后，才开始调用策略。
     pub warmup_bars: u32,
     pub n_instruments: u32,
+    pub flags: u32,
 }
 
 #[repr(C)]
@@ -74,8 +78,8 @@ pub struct Target {
 }
 
 const _: () = {
-    assert!(size_of::<SpecHeader>() == 16);
-    assert!(offset_of!(SpecHeader, n_instruments) == 12);
+    assert!(size_of::<SpecHeader>() == 20);
+    assert!(offset_of!(SpecHeader, n_instruments) == 12 && offset_of!(SpecHeader, flags) == 16);
 
     assert!(size_of::<InputHeader>() == 16);
     assert!(offset_of!(InputHeader, n_bars) == 8 && offset_of!(InputHeader, flags) == 12);

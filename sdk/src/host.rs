@@ -3,8 +3,8 @@
 
 use std::sync::Mutex;
 
-use crate::abi::{self, BAR_INPUT, FLAG_WARMUP, INPUT_HEADER, SPEC_HEADER};
-use crate::bars::{Aggregator, Bar, BarSeries};
+use crate::abi::{self, BAR_INPUT, FLAG_ROLLING, FLAG_WARMUP, INPUT_HEADER, SPEC_HEADER};
+use crate::bars::{Aggregator, Bar, BarSeries, MINUTE_NS};
 use crate::strategy::{Context, Slot, Spec, Strategy, Targets};
 
 const PANIC_TEXT_MAX: usize = 1024;
@@ -29,6 +29,7 @@ pub fn panic_buf_ptr() -> *const u8 {
 pub struct Host<S: Strategy> {
     strategy: S,
     spec: Spec,
+    rolling: bool,
     spec_bytes: Vec<u8>,
     input: Vec<u8>,
     output: Vec<u8>,
@@ -49,6 +50,7 @@ impl<S: Strategy> Host<S> {
         std::panic::set_hook(Box::new(|info| record_panic(&info.to_string())));
         let strategy = S::default();
         let spec = strategy.spec();
+        let rolling = strategy.rolling_members();
         assert!(!spec.instruments.is_empty(), "spec().instruments 不能为空");
         assert!(spec.bar_minutes >= 1, "spec().bar_minutes 至少是 1");
         assert!(spec.warmup_bars >= 1, "spec().warmup_bars 至少是 1");
@@ -65,6 +67,7 @@ impl<S: Strategy> Host<S> {
             spec.bar_minutes,
             spec.warmup_bars,
             spec.instruments.len() as u32,
+            if rolling { FLAG_ROLLING } else { 0 },
         ] {
             spec_bytes.extend_from_slice(&v.to_le_bytes());
         }
@@ -80,6 +83,7 @@ impl<S: Strategy> Host<S> {
                 series: BarSeries::new(spec.warmup_bars as usize),
                 funding_rate: 0.0,
                 position_weight: 0.0,
+                active: !rolling,
             })
             .collect();
         let aggregators = spec
@@ -91,6 +95,7 @@ impl<S: Strategy> Host<S> {
         Self {
             strategy,
             spec,
+            rolling,
             spec_bytes,
             input: Vec::new(),
             output: Vec::new(),
@@ -130,13 +135,17 @@ impl<S: Strategy> Host<S> {
         );
 
         self.closed.fill(None);
+        let mut from = 0; // 宿主按声明的顺序给，从上一个的后面找起；找不到再从头找
         for i in 0..n_bars {
             let at = INPUT_HEADER + i * BAR_INPUT;
             let id = abi::u32_at(input, at);
-            let index = match self.slots.iter().position(|s| s.id == id) {
-                Some(index) => index,
-                None => panic!("输入里的品种 {id} 不在 spec().instruments 里"),
+            let index = (from..self.slots.len())
+                .chain(0..from)
+                .find(|&k| self.slots[k].id == id);
+            let Some(index) = index else {
+                panic!("输入里的品种 {id} 不在 spec().instruments 里")
             };
+            from = index + 1;
             let minute = Bar {
                 open_time_ns: abi::i64_at(input, at + 8),
                 open: abi::f64_at(input, at + 16),
@@ -150,40 +159,14 @@ impl<S: Strategy> Host<S> {
             self.closed[index] = self.aggregators[index].push(minute);
         }
 
-        // 每个品种都有这个窗口的 K 线才收下，缺一个就都不要。
-        // 这样 bars(a).get(i) 和 bars(b).get(i) 永远是同一个窗口，按下标比较不会错位。
-        let window = self.closed[0].map(|b| b.open_time_ns);
-        let closed = window.is_some()
-            && self
-                .closed
-                .iter()
-                .all(|b| b.map(|b| b.open_time_ns) == window);
-        if closed {
-            for (slot, bar) in self.slots.iter_mut().zip(&self.closed) {
-                slot.series.push(bar.expect("上面核对过都有"));
-            }
-        }
-
         self.targets.items.clear();
-        let ready = self
-            .slots
-            .iter()
-            .all(|s| s.series.len() >= self.spec.warmup_bars as usize);
-        if closed && ready {
-            let ctx = Context {
-                slots: &self.slots,
-                now_ns,
-            };
-            self.strategy.on_bar(&ctx, &mut self.targets);
-            for (id, _) in &self.targets.items {
-                assert!(
-                    self.spec.instruments.contains(id),
-                    "策略给品种 {id} 设了目标，但它不在 spec().instruments 里"
-                );
-            }
-            if warmup {
-                self.targets.items.clear(); // 预热：状态照常更新，输出不算数
-            }
+        if self.rolling {
+            self.step_rolling(now_ns);
+        } else {
+            self.step_fixed(now_ns);
+        }
+        if warmup {
+            self.targets.items.clear(); // 预热：状态照常更新，输出不算数
         }
 
         self.output.clear();
@@ -196,6 +179,71 @@ impl<S: Strategy> Host<S> {
             self.output.extend_from_slice(&weight.to_le_bytes());
         }
         &self.output
+    }
+
+    /// 成员固定：每个品种都有这个窗口的 K 线才收下，缺一个就都不要。
+    /// 这样 bars(a).get(i) 和 bars(b).get(i) 永远是同一个窗口，按下标比较不会错位。
+    fn step_fixed(&mut self, now_ns: i64) {
+        let window = self.closed[0].map(|b| b.open_time_ns);
+        let same = |b: &Option<Bar>| b.map(|b| b.open_time_ns) == window;
+        if window.is_none() || !self.closed.iter().all(same) {
+            return;
+        }
+        for (slot, bar) in self.slots.iter_mut().zip(&self.closed) {
+            slot.series.push(bar.expect("上面核对过都有"));
+        }
+        let need = self.spec.warmup_bars as usize;
+        if self.slots.iter().all(|s| s.series.len() >= need) {
+            self.call_strategy(now_ns);
+        }
+    }
+
+    /// 成员会变：每个品种各自攒。缺了一个窗口的品种从头攒，所以能交易的品种，
+    /// 最近 `warmup_bars` 根一定首尾相接，按下标比较同样不会错位。
+    fn step_rolling(&mut self, now_ns: i64) {
+        let Some(window) = self.closed.iter().flatten().map(|b| b.open_time_ns).max() else {
+            return;
+        };
+        let period = i64::from(self.spec.bar_minutes) * MINUTE_NS;
+        let need = self.spec.warmup_bars as usize;
+        let mut dropped = Vec::new();
+        for (slot, bar) in self.slots.iter_mut().zip(&self.closed) {
+            let broken =
+                !slot.series.is_empty() && slot.series.get(0).open_time_ns + period != window;
+            if bar.is_none() || broken {
+                slot.series.clear();
+            }
+            if let Some(bar) = bar {
+                slot.series.push(*bar);
+            }
+            let was = std::mem::replace(&mut slot.active, slot.series.len() >= need);
+            if was && !slot.active {
+                dropped.push(slot.id);
+            }
+        }
+        if self.slots.iter().any(|s| s.active) {
+            self.call_strategy(now_ns);
+        }
+        for id in dropped {
+            self.targets.set(id, 0.0);
+        }
+    }
+
+    fn call_strategy(&mut self, now_ns: i64) {
+        let ctx = Context {
+            slots: &self.slots,
+            now_ns,
+        };
+        self.strategy.on_bar(&ctx, &mut self.targets);
+        for &(id, weight) in &self.targets.items {
+            let Some(slot) = self.slots.iter().find(|s| s.id == id) else {
+                panic!("策略给品种 {id} 设了目标，但它不在 spec().instruments 里")
+            };
+            assert!(
+                slot.active || weight == 0.0,
+                "品种 {id} 现在不能交易（没上线、已下线或还没攒够 K 线），目标只能是 0"
+            );
+        }
     }
 }
 
@@ -258,7 +306,7 @@ mod tests {
             .chunks(4)
             .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
             .collect();
-        assert_eq!(words, vec![abi::ABI_VERSION, 2, 2, 2, 1, 2]);
+        assert_eq!(words, vec![abi::ABI_VERSION, 2, 2, 2, 0, 1, 2]);
     }
 
     #[test]
@@ -325,6 +373,69 @@ mod tests {
             // 两边都是第 4 个和第 2 个窗口，没有错位
             assert_eq!(slot.series.closes().collect::<Vec<_>>(), vec![7.0, 3.0]);
         }
+    }
+
+    /// 成员会变：回看 2 根 1 分钟线，给每个能交易的品种同样的仓位。`force` 时给品种 3 硬设目标。
+    #[derive(Default)]
+    struct Basket {
+        force: bool,
+    }
+    impl Strategy for Basket {
+        fn spec(&self) -> Spec {
+            Spec {
+                instruments: vec![1, 2, 3],
+                bar_minutes: 1,
+                warmup_bars: 2,
+            }
+        }
+        fn rolling_members(&self) -> bool {
+            true
+        }
+        fn on_bar(&mut self, ctx: &Context, out: &mut Targets) {
+            let n = ctx.active_ids().count() as f64;
+            for id in ctx.active_ids() {
+                let (now, before) = (ctx.bars(id).get(0), ctx.bars(id).get(1));
+                assert_eq!(now.open_time_ns + MINUTE_NS, ctx.now_ns()); // 都是同一个窗口
+                assert_eq!(before.open_time_ns + MINUTE_NS, now.open_time_ns); // 首尾相接
+                out.set(id, 1.0 / n);
+            }
+            if self.force {
+                out.set(3, 0.1);
+            }
+        }
+    }
+
+    fn basket(host: &mut Host<Basket>, minute: i64, ids: &[u32]) -> Vec<(u32, f64)> {
+        let bars: Vec<_> = ids.iter().map(|&i| bar(i, minute, 1.0, 0.0, 0.0)).collect();
+        let bytes = encode_input((minute + 1) * MINUTE_NS, 0, &bars);
+        host.input_buffer(bytes.len())[..bytes.len()].copy_from_slice(&bytes);
+        decode_output(host.on_bar(bytes.len()))
+    }
+
+    #[test]
+    fn members_join_and_leave_one_by_one() {
+        let mut host = Host::<Basket>::new();
+        assert_eq!(host.spec_bytes()[16], 1); // 声明里带着标志
+        let h = &mut host;
+        assert_eq!(basket(h, 0, &[1]), vec![]);
+        assert_eq!(basket(h, 1, &[1]), vec![(1, 1.0)]); // 只有一个在线也开始
+        assert_eq!(basket(h, 2, &[1, 2]), vec![(1, 1.0)]); // 新来的还没攒够
+        assert_eq!(basket(h, 3, &[2, 1]), vec![(1, 0.5), (2, 0.5)]); // 输入的顺序不影响
+        assert_eq!(basket(h, 4, &[1]), vec![(1, 1.0), (2, 0.0)]); // 下线：目标归零，只报一次
+        assert_eq!(basket(h, 5, &[1, 2]), vec![(1, 1.0)]); // 回来以后从头攒
+        assert_eq!(basket(h, 6, &[1, 2]), vec![(1, 0.5), (2, 0.5)]);
+        // 所有品种一起断了一分钟：都从头攒，没有品种能交易时也要把目标归零
+        assert_eq!(basket(h, 8, &[1, 2]), vec![(1, 0.0), (2, 0.0)]);
+        assert_eq!(basket(h, 9, &[1, 2]), vec![(1, 0.5), (2, 0.5)]);
+    }
+
+    #[test]
+    #[should_panic(expected = "品种 3 现在不能交易")]
+    fn a_target_on_an_inactive_member_panics() {
+        let mut host = Host::<Basket>::new();
+        host.strategy.force = true;
+        basket(&mut host, 0, &[1]);
+        basket(&mut host, 1, &[1]);
     }
 
     #[test]

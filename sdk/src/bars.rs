@@ -41,6 +41,12 @@ impl BarSeries {
         self.len = (self.len + 1).min(capacity);
     }
 
+    pub(crate) fn clear(&mut self) {
+        self.bars.clear(); // 容量不变
+        self.head = 0;
+        self.len = 0;
+    }
+
     pub fn len(&self) -> usize {
         self.len
     }

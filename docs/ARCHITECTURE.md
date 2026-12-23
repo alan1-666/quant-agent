@@ -208,6 +208,7 @@ extern "C" fn qs_panic_buf() -> u32;       // 返回 panic 信息缓冲区的地
 
 - **两个 crate**：LLM 写的策略文件单独成一个 crate，开头固定加 `#![forbid(unsafe_code)]`，越界访问一定 panic。导出宏放在固定模板的外壳 crate 里（`strategies/template`），它依赖策略 crate 并调用 `export_strategy!(策略类型)`。编译用 `panic = "abort"`。
 - **ABI 核对**：两边各写一组大小和字段偏移的断言，Rust 用 const 断言，C++ 用 `static_assert`，数字相同。改 ABI 必须两边一起改，并升 `abi_version`。
+- **成员会变**（第 2 版约定，12-23）：策略可以声明 `rolling_members`，用在几十个币之间比强弱。币可以中途上线、下线，规则见 `docs/notes/backtest.md`。没声明的策略行为不变。
 - **加载检查**：模块的导入表必须为空，`qs_spec` 里的 `abi_version` 必须和宿主一致，否则拒绝加载。这个编译目标没有 WASI，标准库里取时间、读文件的接口运行时直接报错，正常不会产生导入；检查是为了挡住手写的 `extern` 块。
 - **panic 信息**：sdk 装一个 panic hook，把报错原文写进模块里的固定缓冲区。trap 之后宿主直接读这块内存，评估器把原文反馈给模型。整个过程不需要任何导入。
 - **限额**（D10）：每次调用给固定额度的 fuel，用完就 trap；线性内存上限 64MB。

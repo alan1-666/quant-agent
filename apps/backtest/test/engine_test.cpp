@@ -203,14 +203,15 @@ TEST(Engine, FailsClearlyOnBadInputs) {
 
 namespace {
 
-constexpr int kListed = 3 * 24 * 60;                       // 第二个品种晚 3 天上市
-constexpr int kDelisted = 19 * 24 * 60;                    // 早 1 天结束
-constexpr int kHole = (10 * 24 + 15) * 60, kHoleLen = 120; // 中间缺 2 小时，里面有一次资金费
+constexpr int kListed = 3 * 24 * 60;                        // 第二个品种晚 3 天上市
+constexpr int kDelisted = 19 * 24 * 60;                     // 早 1 天结束
+constexpr int kHole = (10 * 24 + 15) * 60, kHoleLen = 120;  // 中间缺 2 小时，里面有一次资金费
+constexpr int kAway = 13 * 24 * 60, kAwayLen = 3 * 24 * 60; // 有 3 天不在名单里
 
 // 两个品种，每 30 分钟在 {0.5, -0.5} 和 {-0.25, 0.5} 之间切换一次目标。
-std::vector<std::uint8_t> flip_flop() {
-    return wasmtime::wat2wasm(R"((module (memory (export "memory") 1)
-      (data (i32.const 0) "\01\00\00\00\01\00\00\00\01\00\00\00\02\00\00\00\01\00\00\00\02\00\00\00")
+std::vector<std::uint8_t> flip_flop(bool rolling) {
+    std::string text = R"((module (memory (export "memory") 1)
+      (data (i32.const 0) "\02\00\00\00\01\00\00\00\01\00\00\00\02\00\00\00\0R\00\00\00\01\00\00\00\02\00\00\00")
       (data (i32.const 512) "\02\00\00\00\00\00\00\00\01\00\00\00\00\00\00\00\00\00\00\00\00\00\e0\3f\02\00\00\00\00\00\00\00\00\00\00\00\00\00\e0\bf")
       (data (i32.const 600) "\02\00\00\00\00\00\00\00\01\00\00\00\00\00\00\00\00\00\00\00\00\00\d0\bf\02\00\00\00\00\00\00\00\00\00\00\00\00\00\e0\3f")
       (func (export "qs_spec") (result i32) i32.const 0)
@@ -219,14 +220,16 @@ std::vector<std::uint8_t> flip_flop() {
       (func (export "qs_on_bar") (param i32) (result i32)
         (i32.store (i32.const 1000) (i32.add (i32.load (i32.const 1000)) (i32.const 1)))
         (select (i32.const 512) (i32.const 600)
-          (i32.and (i32.div_u (i32.load (i32.const 1000)) (i32.const 30)) (i32.const 1))))))")
-        .unwrap();
+          (i32.and (i32.div_u (i32.load (i32.const 1000)) (i32.const 30)) (i32.const 1))))))";
+    text[text.find('R')] = rolling ? '1' : '0';
+    return wasmtime::wat2wasm(text).unwrap();
 }
 
 struct PairWorld : World {
     std::vector<std::int64_t> t2, c2, fp; // fp：每次资金费的结算价格，故意和成交价不一样
 
-    PairWorld() {
+    // rolling：声明成员会变，另外中间有 3 天不在名单里（没有数据）
+    explicit PairWorld(bool rolling = false) {
         std::vector<std::int64_t> o, h, l, ft, fr;
         std::vector<double> v;
         std::mt19937_64 rng(20261223);
@@ -237,6 +240,8 @@ struct PairWorld : World {
             fp.push_back(31'000'000 + i);
         }
         for (int i = kListed; i < kDelisted; ++i) {
+            if (rolling && i >= kAway && i < kAway + kAwayLen)
+                continue;
             if (i >= kHole && i < kHole + kHoleLen) {
                 price += 25'000; // 缺数据的两小时里涨了 10%
                 continue;
@@ -269,7 +274,7 @@ struct PairWorld : World {
             "qty_exp":4,"tick":"0.0001","lot":"0.0001","min_notional":"10","maker_fee":"0.00015",
             "taker_fee":"0.00045","slippage":"0.0002"})");
         std::ofstream(root / "refdata.json", std::ios::trunc) << text;
-        auto wasm = flip_flop();
+        auto wasm = flip_flop(rolling);
         std::ofstream(root / "pair.wasm", std::ios::binary)
             .write(reinterpret_cast<const char*>(wasm.data()),
                    static_cast<std::streamsize>(wasm.size()));
@@ -308,6 +313,60 @@ TEST(Engine, RunsOnlyTheSharedPeriodAndTreatsAHoleAsATradingHalt) {
 
     write(r, w.params(), w.root / "out");
     EXPECT_NE(slurp(w.root / "out/result.json").find("\"missing_minutes\""), std::string::npos);
+}
+
+// 成员会变：从第一个品种上线跑到最后一个下线；品种 2 晚上线、中间离开 3 天、提前下线。
+TEST(Engine, MembersComeAndGoAndLeaveWithNoPosition) {
+    PairWorld w(true);
+    auto r = run(w.params());
+    EXPECT_TRUE(r.rolling);
+    EXPECT_EQ(r.first_ns, kStart);
+    EXPECT_EQ(r.last_ns, kStart + kMinutes * kMin);
+    EXPECT_EQ(r.bars, static_cast<std::size_t>(kMinutes));
+    ASSERT_EQ(r.missing_minutes.size(), 1u); // 两小时的洞算缺，离开的 3 天不算
+    EXPECT_EQ(r.missing_minutes.at("ETH"), static_cast<std::size_t>(kHoleLen));
+    EXPECT_EQ(r.close_outs, 2u);
+    EXPECT_TRUE(r.ended_active);
+
+    std::int64_t left = kStart + kAway * kMin, back = left + kAwayLen * kMin;
+    std::int64_t gone = kStart + kDelisted * kMin;
+    std::int64_t position = 0, position1 = 0;
+    std::size_t before = 0, after = 0, one_alone = 0;
+    Money cash = r.initial;
+    for (const auto& f : r.fills) {
+        bool eth = f.instrument_id == 2;
+        std::int64_t signed_qty = f.side == Side::Buy ? f.qty : -f.qty;
+        cash +=
+            (f.side == Side::Buy ? -1 : 1) * notional(f.price, eth ? 4 : 2, f.qty, eth ? 4 : 3) -
+            f.fee;
+        one_alone += !eth && f.ts_ns < kStart + kListed * kMin;
+        if (!eth) {
+            position1 += signed_qty;
+            continue;
+        }
+        EXPECT_GE(f.ts_ns, kStart + kListed * kMin);
+        EXPECT_TRUE(f.ts_ns <= left || f.ts_ns > back) << (f.ts_ns - kStart) / kMin;
+        EXPECT_LE(f.ts_ns, gone);
+        before += f.ts_ns < left;
+        after += f.ts_ns > back;
+        position += signed_qty;
+        if (f.ts_ns == left || f.ts_ns == gone) { // 离开的那一刻：吃单平掉，价格比收盘价差
+            std::int64_t close = w.c2[static_cast<std::size_t>(
+                std::lower_bound(w.t2.begin(), w.t2.end(), f.ts_ns - kMin) - w.t2.begin())];
+            if (!f.is_maker) {
+                EXPECT_EQ(position, 0);
+                EXPECT_TRUE(f.side == Side::Buy ? f.price > close : f.price < close);
+            }
+        }
+    }
+    EXPECT_GT(one_alone, 10u); // 品种 2 上线之前，品种 1 已经在交易
+    EXPECT_GT(before, 50u);
+    EXPECT_GT(after, 20u);
+    EXPECT_EQ(position, 0);
+    EXPECT_EQ(cash - r.funding + notional(w.close.back(), 2, position1, 3), r.final_equity);
+
+    write(r, w.params(), w.root / "out");
+    EXPECT_NE(slurp(w.root / "out/result.json").find("\"close_outs\": 2"), std::string::npos);
 }
 
 // 两个品种共用一个现金账户，仍然能从成交明细一分不差地重算出来。资金费也独立重算，

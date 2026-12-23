@@ -21,6 +21,8 @@ using namespace core;
 namespace {
 
 constexpr std::int64_t kMinuteNs = 60'000'000'000;
+// 成员会变时，数据断开超过这么久就算下线：选币每半年一次，掉出名单的那段没有数据。
+constexpr std::int64_t kOfflineNs = kDayNs;
 
 struct Feed {
     Instrument info;
@@ -33,6 +35,7 @@ struct Feed {
     std::size_t next = 0, end = 0; // 下一根还没用的行；用到哪一行为止
     std::int64_t close = 0;        // 最近一根的收盘价，0 表示还没有
     bool present = false;          // 当前这一分钟有没有数据
+    bool online = false;           // 上线了，还没下线
     std::size_t next_funding = 0;
     std::int64_t last_rate = 0;
 
@@ -80,17 +83,25 @@ Result run(const Params& p) {
     if (pool && p.leverage_bp > 10'000)
         throw std::invalid_argument("现货没有杠杆，--leverage 不能大于 1");
 
-    // 只跑所有品种都已上市、都还有数据的那一段。中间缺的分钟在主循环里处理。
+    bool rolling = strategy.spec().rolling;
+    if (pool && rolling)
+        throw wasm::StrategyError("成员会变的策略只能用永续");
+
+    // 成员固定：只跑所有品种都已上市、都还有数据的那一段。
+    // 成员会变：从第一个品种上线跑到最后一个下线。中间缺的分钟都在主循环里处理。
     auto row = [](std::span<const std::int64_t> t, std::int64_t at) {
         return static_cast<std::size_t>(std::lower_bound(t.begin(), t.end(), at) - t.begin());
     };
-    std::int64_t start = p.from_ns, stop = p.to_ns;
+    std::int64_t start = rolling ? INT64_MAX : p.from_ns, stop = rolling ? 0 : p.to_ns;
     for (const auto& f : feeds) {
         std::size_t first = row(f.t, p.from_ns), end = row(f.t, p.to_ns);
+        if (first >= end && rolling)
+            continue; // 这段时间它不在名单里
         if (first >= end)
             throw wasm::StrategyError(f.info.symbol + "：指定的时间范围内没有数据");
-        start = std::max(start, f.t[first]);
-        stop = std::min(stop, f.t[end - 1] + kMinuteNs);
+        std::int64_t from = f.t[first], to = f.t[end - 1] + kMinuteNs;
+        start = rolling ? std::min(start, from) : std::max(start, from);
+        stop = rolling ? std::max(stop, to) : std::min(stop, to);
     }
     if (start >= stop)
         throw wasm::StrategyError("这几个品种没有共同的时间段");
@@ -132,6 +143,24 @@ Result run(const Params& p) {
     std::map<std::uint32_t, double> standing; // 每个品种当前生效的目标
     inputs.reserve(feeds.size());
 
+    auto record_fill = [&](const ExecReport& e) {
+        const Instrument& info = std::find_if(feeds.begin(), feeds.end(), [&](const Feed& f) {
+                                     return f.info.id == e.instrument_id;
+                                 })->info;
+        r.traded_notional += notional(e.fill_price, info.price_exp, e.fill_qty, info.qty_exp);
+        ++(e.is_maker ? r.maker_fills : r.taker_fills);
+        r.fills.push_back(
+            {e.ts_ns, e.instrument_id, e.side, e.is_maker, e.fill_price, e.fill_qty, e.fee});
+    };
+    // 目标只在变化时记一条
+    auto record_target = [&](std::int64_t now, std::uint32_t id, double weight) {
+        if (auto [last, first] = standing.try_emplace(id, weight);
+            first || last->second != weight) {
+            last->second = weight;
+            r.targets.push_back({now, id, weight});
+        }
+    };
+
     // 把订单管理的命令交给成交模型，把回报送回去，直到两边都没有新东西。
     auto settle = [&](std::int64_t now) {
         while (!cmds.empty() || !reports.empty()) {
@@ -144,26 +173,23 @@ Result run(const Params& p) {
                     throw std::logic_error("回测里不该出现查单：成交模型的回报是立刻给的");
             }
             for (const auto& e : std::exchange(reports, {})) {
-                if (e.status == OrderStatus::Filled || e.status == OrderStatus::PartiallyFilled) {
-                    const Instrument& info =
-                        std::find_if(feeds.begin(), feeds.end(), [&](const Feed& f) {
-                            return f.info.id == e.instrument_id;
-                        })->info;
-                    r.traded_notional +=
-                        notional(e.fill_price, info.price_exp, e.fill_qty, info.qty_exp);
-                    ++(e.is_maker ? r.maker_fills : r.taker_fills);
-                    r.fills.push_back({e.ts_ns, e.instrument_id, e.side, e.is_maker, e.fill_price,
-                                       e.fill_qty, e.fee});
-                }
+                if (e.status == OrderStatus::Filled || e.status == OrderStatus::PartiallyFilled)
+                    record_fill(e);
                 oms.on_report(e, now, cmds);
             }
         }
     };
 
     auto minutes = static_cast<std::size_t>((stop - start) / kMinuteNs);
-    for (const auto& f : feeds)
-        if (std::size_t have = f.end - f.next; have < minutes)
-            r.missing_minutes[f.info.symbol] = minutes - have;
+    for (const auto& f : feeds) {
+        std::size_t missing = rolling ? 0 : minutes - (f.end - f.next);
+        if (rolling) // 不在名单里的那几段不算缺，只数在线时的洞
+            for (std::size_t i = f.next + 1; i < f.end; ++i)
+                if (std::int64_t gap = f.t[i] - f.t[i - 1]; gap <= kOfflineNs)
+                    missing += static_cast<std::size_t>(gap / kMinuteNs - 1);
+        if (missing)
+            r.missing_minutes[f.info.symbol] = missing;
+    }
     r.times_ns.reserve(minutes);
     r.equity.reserve(minutes);
     for (;;) {
@@ -192,6 +218,7 @@ Result run(const Params& p) {
                 bar.gas_price_wei = f.gas[i];
             }
             f.close = f.c[i];
+            f.online = true;
             sim.on_bar(f.info.id, bar, reports);
         }
         settle(now);
@@ -203,9 +230,25 @@ Result run(const Params& p) {
                 sim.on_funding(f.info.id, f.last_rate, f.fp[f.next_funding]);
             }
 
+        // 成员会变时，这是它下线前的最后一根：持仓强制平掉。一直到回测结束都有数据的不算下线。
+        if (rolling)
+            for (auto& f : feeds) {
+                std::int64_t next = f.next < f.t.size() ? f.t[f.next] : INT64_MAX;
+                if (!f.present || now >= stop || next - open_time <= kOfflineNs)
+                    continue;
+                f.online = false;
+                sim.close_out(f.info.id, now, reports);
+                oms.on_closed_out(f.info.id);
+                for (const auto& e : std::exchange(reports, {})) {
+                    record_fill(e);
+                    ++r.close_outs;
+                }
+                record_target(now, f.info.id, 0.0);
+            }
+
         // 3. 行情和权益交给订单管理
         for (const auto& f : feeds) {
-            if (!f.present)
+            if (!f.present || !f.online)
                 continue;
             auto q = sim.bbo(f.info.id);
             oms.on_market(f.info.id, q.bid, q.ask, f.close, now);
@@ -227,11 +270,11 @@ Result run(const Params& p) {
             if (pool && target.weight < 0)
                 throw wasm::StrategyError("品种 " + std::to_string(target.instrument_id) +
                                           " 是现货，目标仓位不能是负数");
-            if (auto [last, first] = standing.try_emplace(target.instrument_id, target.weight);
-                first || last->second != target.weight) {
-                last->second = target.weight;
-                r.targets.push_back({now, target.instrument_id, target.weight});
-            }
+            if (!std::find_if(feeds.begin(), feeds.end(), [&](const Feed& f) {
+                     return f.info.id == target.instrument_id;
+                 })->online)
+                continue; // 刚下线，或者还没上线：目标不生效
+            record_target(now, target.instrument_id, target.weight);
             oms.on_target(target.instrument_id, target.weight, now, cmds);
         }
         oms.on_timer(now, cmds);
@@ -251,6 +294,7 @@ Result run(const Params& p) {
     r.risk_rejects = oms.counters().risk_rejects;
     r.venue_rejects = oms.counters().venue_rejects;
     r.pool = pool;
+    r.rolling = rolling;
     for (const auto& i : instruments)
         if (!i.price_from.empty())
             r.price_proxy[i.symbol] = i.price_from;
@@ -368,6 +412,8 @@ void write(const Result& r, const Params& p, const std::filesystem::path& out) {
         doc["price_proxy"][symbol] = source;
     for (const auto& [symbol, minutes] : r.missing_minutes)
         doc["missing_minutes"][symbol] = minutes;
+    if (r.rolling)
+        doc["rolling"] = {{"close_outs", r.close_outs}};
     if (r.pool)
         doc["pool"] = {
             {"gas", money(r.gas)}, {"reverts", r.reverts}, {"impact_rejects", r.impact_rejects}};

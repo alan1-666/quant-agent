@@ -3,6 +3,7 @@
 #include "quant/sim/univ3.hpp"
 
 #include <algorithm>
+#include <cstdlib>
 #include <stdexcept>
 
 namespace quant::sim {
@@ -216,11 +217,37 @@ void Sim::swap(Book& b, const OrderRequest& o, const Bar& bar, std::vector<ExecR
     out.push_back(r);
 }
 
+std::int64_t Sim::slipped(const Book& b, std::int64_t price, bool buy) const {
+    // 先精确算出 价格 × (1 ± 滑点)，再往不利方向取整到 tick。
+    // 买价只会往上取、卖价只会往下取，不会因为舍入少算滑点。
+    std::int64_t rate = mul_div_round(b.info.slippage, config_.slip_mult_bp, kMultOne);
+    __int128 exact = static_cast<__int128>(price) * (kMoneyOne + (buy ? rate : -rate));
+    std::int64_t whole = static_cast<std::int64_t>(exact / kMoneyOne); // 向下取整
+    bool has_fraction = exact % kMoneyOne != 0;
+    return buy ? ceil_to_step(whole + (has_fraction ? 1 : 0), b.info.tick)
+               : floor_to_step(whole, b.info.tick);
+}
+
+void Sim::close_out(std::uint32_t id, std::int64_t now_ns, std::vector<ExecReport>& out) {
+    Book* b = book(id);
+    if (!b)
+        return;
+    if (b->info.kind == Kind::Spot)
+        throw std::logic_error("池子没有下线结算");
+    std::erase_if(orders_, [&](const Resting& r) { return r.order.instrument_id == id; });
+    if (b->position == 0)
+        return;
+    OrderRequest o;
+    o.instrument_id = id;
+    o.side = b->position > 0 ? Side::Sell : Side::Buy;
+    o.qty = std::llabs(b->position);
+    fill(*b, o, slipped(*b, b->last_close, o.side == Side::Buy), false, now_ns, out);
+}
+
 void Sim::on_bar(std::uint32_t id, const Bar& bar, std::vector<ExecReport>& out) {
     Book* b = book(id);
     if (!b)
         return;
-    std::int64_t slip_rate = mul_div_round(b->info.slippage, config_.slip_mult_bp, kMultOne);
 
     for (auto it = orders_.begin(); it != orders_.end();) {
         const OrderRequest& o = it->order;
@@ -234,14 +261,7 @@ void Sim::on_bar(std::uint32_t id, const Bar& bar, std::vector<ExecReport>& out)
             swap(*b, o, bar, out);
             it = orders_.erase(it);
         } else if (o.kind == OrderKind::Ioc) {
-            // 开盘价往不利方向加滑点：先精确算出 开盘价 × (1 ± 滑点)，再往不利方向取整到 tick。
-            // 买价只会往上取、卖价只会往下取，不会因为舍入少算滑点。
-            __int128 exact =
-                static_cast<__int128>(bar.open) * (kMoneyOne + (buy ? slip_rate : -slip_rate));
-            std::int64_t whole = static_cast<std::int64_t>(exact / kMoneyOne); // 向下取整
-            bool has_fraction = exact % kMoneyOne != 0;
-            std::int64_t price = buy ? ceil_to_step(whole + (has_fraction ? 1 : 0), b->info.tick)
-                                     : floor_to_step(whole, b->info.tick);
+            std::int64_t price = slipped(*b, bar.open, buy);
             if (buy ? price <= o.price : price >= o.price)
                 fill(*b, o, price, false, bar.open_time_ns, out);
             else

@@ -61,8 +61,10 @@ struct Result {
     std::map<std::string, std::string> price_proxy; // 品种 → 价格的真正来源。空表示都是自己的价格
     // 品种 → 这段时间里缺了几分钟的数据。空表示都不缺。
     std::map<std::string, std::size_t> missing_minutes;
-    bool pool{}; // 是不是在池子里交易。是的话下面三个有意义
-    Money gas{}; // 已经算在 fees 里
+    bool rolling{};           // 成员会变：范围是各品种时间段的并集，品种中途上线、下线
+    std::size_t close_outs{}; // 下线时强制平掉了几次持仓
+    bool pool{};              // 是不是在池子里交易。是的话下面三个有意义
+    Money gas{};              // 已经算在 fees 里
     std::uint64_t reverts{}, impact_rejects{};
     std::vector<std::pair<std::string, std::uint64_t>> reject_reasons; // 风控拒绝的原因和次数
     bool ended_active{};                                               // 结束时策略是否还在正常状态

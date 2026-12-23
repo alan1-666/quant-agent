@@ -115,7 +115,7 @@ TEST(HandComputed, FourMinuteBacktestMatchesPenAndPaper) {
     d.funding({kStart + 2 * kMin}, {10'000}, {5'000'000});
     // 声明：约定版本 1、1 分钟线、回看 1 根、一个品种（编号 1）。输出永远是「品种 1 → 0.5」。
     auto wasm = wasmtime::wat2wasm(R"((module (memory (export "memory") 1)
-        (data (i32.const 0) "\01\00\00\00\01\00\00\00\01\00\00\00\01\00\00\00\01\00\00\00")
+        (data (i32.const 0) "\02\00\00\00\01\00\00\00\01\00\00\00\01\00\00\00\00\00\00\00\01\00\00\00")
         (data (i32.const 512) "\01\00\00\00\00\00\00\00\01\00\00\00\00\00\00\00\00\00\00\00\00\00\e0\3f")
         (func (export "qs_spec") (result i32) i32.const 0)
         (func (export "qs_input") (param i32) (result i32) i32.const 128)

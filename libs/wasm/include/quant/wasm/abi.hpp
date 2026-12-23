@@ -9,14 +9,16 @@
 
 namespace quant::wasm::layout {
 
-inline constexpr std::uint32_t kAbiVersion = 1;
+inline constexpr std::uint32_t kAbiVersion = 2;
 inline constexpr std::uint32_t kFlagWarmup = 1;
+inline constexpr std::uint32_t kFlagRolling = 1; // SpecHeader::flags：成员会变
 
 struct SpecHeader {
     std::uint32_t abi_version;
     std::uint32_t bar_minutes;
     std::uint32_t warmup_bars;
     std::uint32_t n_instruments;
+    std::uint32_t flags;
 };
 
 struct InputHeader {
@@ -49,7 +51,8 @@ struct Target {
     double weight;
 };
 
-static_assert(sizeof(SpecHeader) == 16 && offsetof(SpecHeader, n_instruments) == 12);
+static_assert(sizeof(SpecHeader) == 20 && offsetof(SpecHeader, n_instruments) == 12 &&
+              offsetof(SpecHeader, flags) == 16);
 static_assert(sizeof(InputHeader) == 16 && offsetof(InputHeader, n_bars) == 8 &&
               offsetof(InputHeader, flags) == 12);
 static_assert(sizeof(BarInput) == 72 && offsetof(BarInput, open_time_ns) == 8);

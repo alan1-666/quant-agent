@@ -20,6 +20,7 @@ pub(crate) struct Slot {
     pub series: BarSeries,
     pub funding_rate: f64,
     pub position_weight: f64,
+    pub active: bool,
 }
 
 /// 只读视图。
@@ -36,8 +37,20 @@ impl Context<'_> {
         }
     }
 
-    /// 已收盘的 K 线，`get(0)` 是最新的。保证至少有 `warmup_bars` 根。
-    /// 不同品种的 `get(i)` 是同一个窗口；某个品种缺了一个窗口，其他品种的那一根也不会出现。
+    /// 这个品种现在能不能交易：在线，而且攒够了 `warmup_bars` 根。
+    /// 只有声明了 [`Strategy::rolling_members`] 的策略才需要看；其他策略里永远是 true。
+    pub fn active(&self, id: InstrumentId) -> bool {
+        self.slot(id).active
+    }
+
+    /// 现在能交易的品种，按声明的顺序。
+    pub fn active_ids(&self) -> impl Iterator<Item = InstrumentId> + '_ {
+        self.slots.iter().filter(|s| s.active).map(|s| s.id)
+    }
+
+    /// 已收盘的 K 线，`get(0)` 是最新的。`active` 的品种保证至少有 `warmup_bars` 根。
+    /// 不同品种的 `get(i)` 是同一个窗口；某个品种缺了一个窗口，其他品种的那一根也不会出现
+    /// （成员会变的策略：缺的那个品种从头攒，其他品种不受影响）。
     pub fn bars(&self, id: InstrumentId) -> &BarSeries {
         &self.slot(id).series
     }
@@ -83,6 +96,15 @@ impl Targets {
 
 pub trait Strategy: Default {
     fn spec(&self) -> Spec;
+
+    /// 成员会不会变。默认 false：要等所有品种都有数据才开始，一个缺数据，整个策略都等着。
+    ///
+    /// true 用在几十个币之间比强弱：币可以中途上线、下线。每个品种各自攒 `warmup_bars` 根；
+    /// 只要有一个能交易就会调用 `on_bar`。策略只能给 `ctx.active(id)` 的品种设非零目标；
+    /// 掉出去的品种，目标自动归零。
+    fn rolling_members(&self) -> bool {
+        false
+    }
 
     /// 每当一根 `bar_minutes` 分钟的 K 线收盘时调用一次。
     fn on_bar(&mut self, ctx: &Context, out: &mut Targets);

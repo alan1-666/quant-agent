@@ -71,6 +71,11 @@ public:
     // 资金费结算。返回这次付出的金额（负数是收到）。
     Money on_funding(std::uint32_t instrument_id, std::int64_t rate, std::int64_t mark_price);
 
+    // 品种下线：撤掉它的挂单（不发回报），持仓按最近收盘价加滑点、付吃单手续费全部平掉。
+    // 有持仓时回报里有一笔 Filled，订单号是 0。交易所下架永续也是这样强制结算的。
+    void close_out(std::uint32_t instrument_id, std::int64_t now_ns,
+                   std::vector<core::ExecReport>& out);
+
     // 估计的盘口：最近一根 K 线的 close ± half_spread_ticks 个 tick。还没有 K 线时返回 {0, 0}。
     Bbo bbo(std::uint32_t instrument_id) const;
 
@@ -109,6 +114,8 @@ private:
     std::optional<PoolSwap> quote(const Book& b, const core::OrderRequest& o) const;
     void swap(Book& b, const core::OrderRequest& o, const Bar& bar,
               std::vector<core::ExecReport>& out);
+    // 价格往不利方向加滑点。
+    std::int64_t slipped(const Book& b, std::int64_t price, bool buy) const;
     void fill(Book& b, const core::OrderRequest& o, std::int64_t price, bool maker, std::int64_t ts,
               std::vector<core::ExecReport>& out);
 

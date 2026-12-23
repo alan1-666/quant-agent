@@ -42,6 +42,7 @@ struct Spec {
     std::uint32_t bar_minutes{};
     std::uint32_t warmup_bars{};
     std::vector<std::uint32_t> instruments;
+    bool rolling = false; // 成员会变：不要求所有品种同时有数据
 };
 
 struct Target {

@@ -79,6 +79,9 @@ public:
     void on_report(const core::ExecReport& report, std::int64_t now_ns, std::vector<Command>& out);
     // 查单结果：交易所没有这张单。
     void on_not_found(std::uint64_t cl_id, std::int64_t now_ns, std::vector<Command>& out);
+    // 品种下线，持仓已经由交易所强制结算：忘掉它的挂单、持仓、目标和行情。
+    // 行情再来之前，给它的目标都不生效。
+    void on_closed_out(std::uint32_t instrument_id);
     // 定时。实盘每秒若干次，回测每分钟一次。
     void on_timer(std::int64_t now_ns, std::vector<Command>& out);
 

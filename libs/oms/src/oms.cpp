@@ -272,6 +272,11 @@ void Oms::on_not_found(std::uint64_t cl_id, std::int64_t now_ns, std::vector<Com
     ++counters_.unexpected_reports;
 }
 
+void Oms::on_closed_out(std::uint32_t id) {
+    if (Leg* l = leg(id))
+        *l = Leg{.info = std::move(l->info), .live = std::nullopt};
+}
+
 void Oms::on_timer(std::int64_t now_ns, std::vector<Command>& out) {
     for (auto& l : legs_) {
         if (l.live && now_ns - l.live->last_event_ns >= config_.report_timeout_ns &&
