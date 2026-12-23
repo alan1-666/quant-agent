@@ -12,7 +12,7 @@
 import json
 import shutil
 import sys
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_EXCEPTION, ThreadPoolExecutor, wait
 from decimal import Decimal
 from pathlib import Path
 
@@ -89,7 +89,9 @@ def list_files(client: httpx.Client, root: Path, members: dict[str, list[str]]) 
     finally:
         pool.shutdown(cancel_futures=True)
         cache.parent.mkdir(parents=True, exist_ok=True)
-        cache.write_text(json.dumps(sizes, indent=0, sort_keys=True))
+        tmp = cache.with_suffix(".part")
+        tmp.write_text(json.dumps(sizes, indent=0, sort_keys=True))
+        tmp.rename(cache)
     missing = [url.rsplit("/", 1)[1] for _, url in todo if sizes[url] is None]
     total = sum(sizes[url] or 0 for _, url in todo)
     n_months = sum(map(len, members.values()))
@@ -108,17 +110,21 @@ def download(client: httpx.Client, root: Path, jobs: list[tuple[str, str, str]])
         bn.to_lake(root, *job, bn.download(client, root, *job))
 
     pool = ThreadPoolExecutor(WORKERS)
+    futures = [pool.submit(one, job) for job in jobs]
     try:
-        for _ in pool.map(one, jobs):
-            pass
+        wait(futures, return_when=FIRST_EXCEPTION)
     finally:
         pool.shutdown(cancel_futures=True)  # 一个失败，排着队的都不再发
+    errors = [e for f in futures if not f.cancelled() and (e := f.exception())]
+    # 几个文件同时失败时先报限频：报成别的，外面会只排除这个币，接着发下一个的请求
+    if errors:
+        raise next((e for e in errors if isinstance(e, bn.RateLimited)), errors[0])
 
 
 def settle(client: httpx.Client, root: Path, symbol: str, spans: list[Span]) -> None:
     """取结算用的价格。已经盖住所有结算的就跳过。"""
     path = root / "lake/binance_um/funding_mark" / f"{symbol}.parquet"
-    if path.exists():
+    if path.exists() and (root / "lake/binance_um/index_1h" / path.name).exists():
         times = pl.concat([load_months(root, "funding", symbol, s) for s in spans])["calc_time_ms"]
         have, need = (bn.snap_funding_time(t.to_numpy(), symbol) for t in (pl.read_parquet(path)["calc_time_ms"], times))  # fmt: skip
         if np.isin(need, have).all():
@@ -213,8 +219,9 @@ def run(client: httpx.Client, root: Path, members: dict[str, list[str]], prune: 
             settle(client, root, symbol, spans)
             done = convert(root, symbol, spans, entry["price_exp"], cut)
             entry["slippage"] = slippage_for(quietest_month(root, symbol, span, lockbox, cut))
-        except bn.DataError as e:
-            bad[symbol] = str(e)
+        except (bn.DataError, httpx.HTTPError, pl.exceptions.PolarsError) as e:
+            # 一直连不上、4xx、内容解析不了，都只算这一个币的。限频不在里面，它要整个停下
+            bad[symbol] = str(e) if isinstance(e, bn.DataError) else f"{type(e).__name__}：{e}"
             shutil.rmtree(root / "col/binance_um" / symbol, ignore_errors=True)  # 不留半份数据
             print(f"[{i}/{len(members)}] {symbol} 排除：{e}", flush=True)
             continue

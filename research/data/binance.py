@@ -38,6 +38,7 @@ REST = "https://fapi.binance.com/fapi/v1"
 MINUTE_MS = 60_000
 HOUR_MS = 3_600_000
 REST_GAP_S = 0.7  # 两次 REST 请求至少隔这么久，见 rest()
+IDLE_TAIL_MIN = 120  # 见 check_traded()
 RATE_EXP = 8  # 资金费率和费率类的数都放大 10^8，和 C++ 的 Money 一致
 
 COMPLETE = ("BTCUSDT", "ETHUSDT")  # 有从头到尾的完整历史，不按名单的月份切
@@ -188,9 +189,13 @@ def fetch_settle_spans(client: httpx.Client, root: Path, symbol: str, spans: lis
         }),
         "index_1h": pl.DataFrame({"open_time_ms": [r[0] for r in index], "open": [r[1] for r in index]}),
     }  # fmt: skip
-    for kind, df in tables.items():
-        (folder / kind).mkdir(parents=True, exist_ok=True)
-        df.write_parquet(folder / kind / f"{symbol}.parquet")
+    # funding_mark 最后写：重跑时看它盖没盖住全部结算来决定要不要再取，它在就说明另一份也写好了
+    for kind in ("index_1h", "funding_mark"):
+        path = folder / kind / f"{symbol}.parquet"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".part")
+        tables[kind].write_parquet(tmp)
+        tmp.rename(path)
     return {kind: len(df) for kind, df in tables.items()}
 
 
@@ -272,6 +277,18 @@ def check_minutes(open_time_ms: np.ndarray, label: str) -> None:
         raise DataError(f"{label}：{int(open_time_ms[i])} 之后{kind}（一共 {len(bad)} 处不连续）")
 
 
+def check_traded(volume: np.ndarray, label: str) -> None:
+    """下架以后官方文件里还有价格不动、成交量为 0 的 K 线，不能当成真行情。
+
+    结尾连续 2 小时没成交、或者中间连续一天没成交，就是这种。真行情不会这样：
+    BTC、ETH 从 2020 年到 2026 年，交易所停机造成的零成交最长 99 分钟。
+    """
+    idle = np.diff(np.flatnonzero(volume > 0), prepend=-1, append=len(volume)) - 1
+    if idle[-1] >= IDLE_TAIL_MIN or idle.max() >= 1440:
+        where = f"结尾连续 {idle[-1]}" if idle[-1] >= IDLE_TAIL_MIN else f"中间连续 {idle.max()}"
+        raise DataError(f"{label}：{where} 分钟没有成交，多半已经下架。查到下架时刻，填进 delisted.json 的 deliveryDate")  # fmt: skip
+
+
 def snap_funding_time(calc_time_ms: np.ndarray, label: str) -> np.ndarray:
     """资金费的结算时间在文件里有几毫秒的抖动（…800001、…600005），对齐到整分钟。偏差超过 1 秒就报错。"""
     snapped = (calc_time_ms + MINUTE_MS // 2) // MINUTE_MS * MINUTE_MS
@@ -329,6 +346,7 @@ def build_bars(frames: list[pl.DataFrame], price_exp: int, label: str) -> dict[s
     o, h, lo, c = (columns[k] for k in ("open", "high", "low", "close"))
     if ((h < np.maximum(o, c)) | (lo > np.minimum(o, c)) | (lo <= 0)).any():
         raise DataError(f"{label}：有 K 线的最高最低价和开收盘价对不上")
+    check_traded(columns["volume"], label)
     return columns
 
 
@@ -443,7 +461,9 @@ def save_refdata(root: Path, entries: list[dict], venue: str | None = None) -> N
     venues = {venue} if venue else {e["venue"] for e in entries}
     merged = sorted([e for e in old if e["venue"] not in venues] + entries, key=lambda e: e["id"])
     root.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps({"instruments": merged}, indent=2) + "\n")
+    tmp = path.with_suffix(".part")
+    tmp.write_text(json.dumps({"instruments": merged}, indent=2) + "\n")
+    tmp.rename(path)  # 写到一半被杀的话，下次读它就会报错，而且每次重跑都一样
 
 
 # ---- 命令行 ----

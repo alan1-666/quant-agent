@@ -3,6 +3,8 @@
 import hashlib
 import io
 import json
+import re
+import threading
 import zipfile
 from datetime import UTC, datetime
 from pathlib import Path
@@ -26,6 +28,7 @@ class Binance:
     def __init__(self, cut=None):
         self.cut, self.calls, self.hole, self.limited, self.flaky = cut or {}, [], None, None, 0
         self.missing, self.no_marks_before, self.skip_funding = set(), 0, None
+        self.broken = lambda url: None  # 返回一个响应或者抛异常，就代替正常的回答
 
     def client(self):
         return httpx.Client(transport=httpx.MockTransport(self))
@@ -38,6 +41,8 @@ class Binance:
         if self.flaky:
             self.flaky -= 1
             return httpx.Response(503)
+        if (bad := self.broken(url)) is not None:
+            return bad
         if url.endswith("exchangeInfo"):
             info = json.loads((REPO / "tests/data/exchange_info.json").read_text())
             return httpx.Response(200, json=info)
@@ -69,7 +74,7 @@ class Binance:
         else:
             m = int(month[-2:])
             rows = [
-                f"{t},{m}.5,{m}.9,{m}.1,{m}.5,1,0,{100 if t < cut else 0},1,0,0,0"
+                f"{t},{m}.5,{m}.9,{m}.1,{m}.5,{int(t < cut)},0,{100 if t < cut else 0},1,0,0,0"
                 for t in range(start, end, bn.MINUTE_MS) if t != self.hole
             ]  # fmt: skip
         out = io.BytesIO()
@@ -179,6 +184,88 @@ def test_a_settlement_missing_from_the_file_is_an_error(tmp_path):
         mb.run(net.client(), tmp_path, {"OMGUSDT": ["2021-02"]}, prune=False)
 
 
+@pytest.mark.parametrize("minute", [bn._month_ms("2021-02"), bn.month_end_ms("2021-02") - 60_000])
+def test_a_span_has_to_reach_both_ends_of_the_month(tmp_path, minute):
+    net = Binance()
+    net.hole = minute  # 少的是头一根或最后一根，中间没有洞
+    with pytest.raises(SystemExit, match="K 线：应该从"):
+        mb.run(net.client(), tmp_path, {"OMGUSDT": ["2021-02"]}, prune=False)
+
+
+def test_new_months_get_their_own_settle_prices(tmp_path):
+    net = Binance()
+    mb.run(net.client(), tmp_path, {"OMGUSDT": ["2021-02"]}, prune=False)
+    mb.run(net.client(), tmp_path, {"OMGUSDT": ["2021-02", "2021-03"]}, prune=False)
+    funding = read_dataset(tmp_path / "col/binance_um/OMGUSDT/funding")
+    assert len(funding["price"]) == (28 + 31) * 3
+
+
+@pytest.mark.parametrize("lost", ["index_1h", "funding_mark"])
+def test_an_interrupted_settle_heals_itself(tmp_path, monkeypatch, lost):
+    """给老数据补一个月，两份结算价的任何一份没写完，重跑都会补上。"""
+    net, write = Binance(), bn.pl.DataFrame.write_parquet
+    net.no_marks_before = bn._month_ms("2022-01")  # 没有标记价格，两份都要用到
+    mb.run(net.client(), tmp_path, {"OMGUSDT": ["2021-02"]}, prune=False)
+
+    def dies(df, path, *a, **kw):
+        write(df, path, *a, **kw)
+        if lost in str(path):
+            path.write_bytes(path.read_bytes()[:50])  # 写了一半
+            raise KeyboardInterrupt
+
+    members = {"OMGUSDT": ["2021-02", "2021-03"]}
+    monkeypatch.setattr(bn.pl.DataFrame, "write_parquet", dies)
+    with pytest.raises(KeyboardInterrupt):
+        mb.run(net.client(), tmp_path, members, prune=False)
+    monkeypatch.setattr(bn.pl.DataFrame, "write_parquet", write)
+    mb.run(net.client(), tmp_path, members, prune=False)
+    assert len(read_dataset(tmp_path / "col/binance_um/OMGUSDT/funding")["price"]) == (28 + 31) * 3
+    # 已经转完又被删掉一份的，也一样
+    (tmp_path / f"lake/binance_um/{lost}/OMGUSDT.parquet").unlink()
+    mb.run(net.client(), tmp_path, members, prune=False)
+
+
+# ---- 下架
+
+
+def test_a_coin_delisted_inside_its_membership_is_cut_there(tmp_path):
+    """MATIC 2024-09-04 09:00 UTC 下架换成 POL，名单里它的最后一个月是 2024-09。"""
+    cut = int(datetime(2024, 9, 4, 9, tzinfo=UTC).timestamp() * 1000)
+    net = Binance(cut={"MATICUSDT": cut})
+    mb.run(net.client(), tmp_path, {"MATICUSDT": ["2024-08", "2024-09"]}, prune=False)
+    bars = read_dataset(tmp_path / "col/binance_um/MATICUSDT/bars")
+    assert bars["open_time_ns"][-1] // 1_000_000 == cut - 60_000 and (bars["volume"] > 0).all()
+    funding = read_dataset(tmp_path / "col/binance_um/MATICUSDT/funding")
+    assert len(funding["rate"]) == 31 * 3 + 3 * 3 + 2  # 最后一次是 4 日 8 点
+
+
+def test_an_unknown_delisting_is_an_error_not_a_flat_line(tmp_path):
+    net = Binance(cut={"OMGUSDT": bn._month_ms("2021-02") + 12 * bn.HOUR_MS})
+    with pytest.raises(SystemExit, match=f"结尾连续 {27 * 1440 + 720} 分钟没有成交"):
+        mb.run(net.client(), tmp_path, {"OMGUSDT": ["2021-02"]}, prune=False)
+    assert not (tmp_path / "col/binance_um/OMGUSDT").exists()
+
+
+def test_a_short_halt_is_fine_but_a_silent_day_is_not():
+    v = np.ones(5000)
+    v[1000:1099] = 0  # BTC 停机最长的一次，99 分钟
+    v[-119:] = 0
+    bn.check_traded(v, "x")
+    with pytest.raises(bn.DataError, match="结尾连续 120 分钟"):
+        bn.check_traded(np.r_[v, 0.0], "x")
+    v[2000:3440] = 0
+    with pytest.raises(bn.DataError, match="中间连续 1440 分钟"):
+        bn.check_traded(v, "x")
+    with pytest.raises(bn.DataError, match="结尾连续 300 分钟"):
+        bn.check_traded(np.zeros(300), "x")
+
+
+def test_a_span_after_the_delisting_means_the_list_is_wrong(tmp_path):
+    net = Binance(cut={"LUNAUSDT": CUT})
+    with pytest.raises(SystemExit, match="整个在下架之后"):
+        mb.run(net.client(), tmp_path, {"LUNAUSDT": ["2022-05", "2022-07"]}, prune=False)
+
+
 def test_a_coin_without_a_trading_rule_is_left_out(tmp_path, monkeypatch):
     ids = {"binance_um": {"GONEUSDT": 6}}
     for name, doc in (("instruments", ids), ("research", {"lockbox_start": "2026-06-01"})):
@@ -197,6 +284,14 @@ def test_slippage_ignores_what_happens_after_the_lockbox_opens(tmp_path):
     ask = lambda lockbox: mb.quietest_month(tmp_path, "OMGUSDT", ["2021-02", "2021-03"], lockbox, None)  # noqa: E731 # fmt: skip
     assert ask("2021-03") == 144_000 and ask("2021-04") == 0
     assert ask("2021-02") == 0  # 锁箱期才入选的，只能用它自己的月份
+
+
+def test_slippage_does_not_count_the_minutes_after_delisting(tmp_path):
+    cut = bn._month_ms("2021-02") + 3 * 24 * bn.HOUR_MS
+    net = Binance(cut={"OMGUSDT": cut})
+    mb.download(net.client(), tmp_path, mb.wanted(tmp_path, {"OMGUSDT": ["2021-02"]}))
+    got = mb.quietest_month(tmp_path, "OMGUSDT", ["2021-02"], "2026-06", cut)
+    assert got == 144_000  # 不截的话摊到 28 天，只剩一成
 
 
 # ---- 只看不下、限频、重试
@@ -224,6 +319,55 @@ def test_rate_limits_stop_everything_at_once(tmp_path, code, why):
     with pytest.raises(bn.RateLimited, match=f"{why}.*120 秒后再来"):
         mb.run(net.client(), tmp_path, {"OMGUSDT": ["2021-02"], "BANDUSDT": ["2021-02"]}, False)
     assert len(net.calls) == 1
+
+
+def timeout(url):
+    raise httpx.ReadTimeout("一直没回")
+
+
+@pytest.mark.parametrize(
+    ("where", "answer", "why"),
+    [
+        ("fundingRate?", lambda u: httpx.Response(400, request=httpx.Request("GET", u)), "HTTPStatusError.*400"),
+        (".CHECKSUM", lambda u: httpx.Response(404, request=httpx.Request("GET", u)), "HTTPStatusError.*404"),
+        (".zip", timeout, "ReadTimeout.*一直没回"),
+        ("klines/BANDUSDT", None, "没有数据|Error"),  # 校验值对，内容读不懂
+    ],
+)  # fmt: skip
+def test_a_network_error_leaves_out_one_coin_only(tmp_path, where, answer, why):
+    net = Binance()
+    if answer is None:
+        good = net.archive
+        junk = io.BytesIO()
+        with zipfile.ZipFile(junk, "w") as z:
+            z.writestr("x.csv", "1,<html>\n")
+        net.archive = lambda name: junk.getvalue() if name.startswith("BANDUSDT-1m") else good(name)
+    else:
+        net.broken = lambda url: answer(url) if where in url and "BANDUSDT" in url else None
+    members = {"BANDUSDT": ["2021-02"], "OMGUSDT": ["2021-02"]}
+    with pytest.raises(SystemExit) as e:
+        mb.run(net.client(), tmp_path, members, prune=False)
+    assert "1 个完成，1 个排除" in str(e.value) and re.search(f"BANDUSDT：.*({why})", str(e.value))
+    assert (tmp_path / "col/binance_um/OMGUSDT/bars/meta.json").exists()
+
+
+def test_a_rate_limit_wins_over_other_errors(tmp_path):
+    """同时下几个文件，前一个连不上、后一个被限频：要整个停下，不能只排除这个币再去问下一个。"""
+    net = Binance()
+    banned = threading.Event()
+
+    def broken(url):
+        if "1m-2021-02" in url:
+            banned.wait(5)
+            return httpx.Response(404)
+        if "fundingRate-2021-02" in url:
+            banned.set()
+            return httpx.Response(418)
+
+    net.broken = broken
+    with pytest.raises(bn.RateLimited):
+        mb.run(net.client(), tmp_path, {"BANDUSDT": ["2021-02"], "OMGUSDT": ["2021-02"]}, False)
+    assert not any("OMGUSDT" in url for _, url in net.calls)
 
 
 def test_server_errors_are_retried_a_few_times(tmp_path):
