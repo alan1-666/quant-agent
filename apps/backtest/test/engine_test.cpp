@@ -1,6 +1,7 @@
 #include "engine.hpp"
 #include "quant/wasm/strategy_module.hpp"
 
+#include <algorithm>
 #include <fstream>
 #include <iterator>
 #include <random>
