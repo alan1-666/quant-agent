@@ -215,6 +215,111 @@ TEST_F(BinanceClient, OrderCountIsPerAccount) {
     EXPECT_EQ(ex.placed(), 2);
 }
 
+// WebSocket API 把已用次数放在应答的 rateLimits 里，作用和 REST 的头一样。
+TEST_F(BinanceClient, WebSocketApiUsesReportedLimits) {
+    open(Channel::WsApi);
+    const auto used = [](const char* type, int limit, int count) {
+        return json{{"rateLimitType", type},
+                    {"interval", "MINUTE"},
+                    {"intervalNum", 1},
+                    {"limit", limit},
+                    {"count", count}};
+    };
+    ex.ws_limits = {used("ORDERS", 1200, 1200)};
+    ASSERT_EQ(wait<OrderInfo>([&](auto cb) { c->place(0, order(1), cb); }).outcome, Outcome::Ok);
+    ex.ws_limits = {used("REQUEST_WEIGHT", 2400, 2400)};
+    c->place(0, order(2), [](auto) {});
+    // 只管这个账户的下单
+    EXPECT_EQ(wait<OrderInfo>([&](auto cb) { c->place(1, order(3), cb); }).outcome, Outcome::Ok);
+    EXPECT_TRUE(c->withdraw(0, 2));
+    // 上一个应答说权重也用完了：撤单要 1 权重，得等
+    bool canceled = false;
+    c->cancel(0, 1, 1, [&](auto) { canceled = true; });
+    EXPECT_EQ(wait<OrderInfo>([&](auto cb) { c->query(0, 1, 1, cb); }).outcome, Outcome::Ok);
+    EXPECT_FALSE(canceled);
+}
+
+// 418 和 429 一样：对方没有执行，留在队里，解封之后再发；这期间算不通。
+TEST_F(BinanceClient, BanBlocksThenResumes) {
+    open();
+    ASSERT_EQ(wait<OrderInfo>([&](auto cb) { c->place(0, order(1), cb); }).outcome, Outcome::Ok);
+    ASSERT_TRUE(c->healthy());
+    bool banned = false;
+    ex.before = [&](const Req& r) -> std::optional<Reply> {
+        if (r.path != "/fapi/v1/order" || std::exchange(banned, true))
+            return std::nullopt;
+        return Reply{.status = 418,
+                     .body = R"({"code":-1003,"msg":"banned"})",
+                     .headers = {{"Retry-After", "1"}}};
+    };
+    std::optional<Result<OrderInfo>> got;
+    c->cancel(0, 1, 1, [&](auto r) { got = std::move(r); });
+    ASSERT_TRUE(run_until([&] { return c->stats().limited == 1; }));
+    EXPECT_FALSE(c->healthy());
+    EXPECT_FALSE(got);
+    ASSERT_TRUE(run_until([&] { return got && c->healthy(); }));
+    EXPECT_EQ(got->outcome, Outcome::Ok);
+}
+
+// 封禁之前发出去的对时，封禁之后才回来：它成功了也不能算恢复。
+TEST_F(BinanceClient, LateClockAnswerDoesNotEndTheBan) {
+    open();
+    ASSERT_EQ(wait<OrderInfo>([&](auto cb) { c->place(0, order(1), cb); }).outcome, Outcome::Ok);
+    ex.latency = [](const Req& r) { return r.path == "/fapi/v1/time" ? 200ms : 0ms; };
+    Reply next = error(503, 0);
+    ex.before = [&](const Req& r) -> std::optional<Reply> {
+        return r.path == "/fapi/v1/order" ? std::optional(next) : std::nullopt;
+    };
+    ex.skew_ns = 5'000'000'000; // 靠这个看出对时的应答到了
+    const int probes = ex.count("GET", "/fapi/v1/time");
+    EXPECT_EQ(wait<OrderInfo>([&](auto cb) { c->query(0, 1, 1, cb); }).outcome, Outcome::Unknown);
+    ASSERT_TRUE(run_until([&] { return ex.count("GET", "/fapi/v1/time") == probes + 1; }));
+    next = {.status = 418, .headers = {{"Retry-After", "600"}}};
+    c->cancel(0, 1, 1, [](auto) {});
+    ASSERT_TRUE(run_until([&] { return c->stats().limited == 1; }));
+    EXPECT_LT(c->server_now_ns() - core::utc_now_ns(), 2'500'000'000);
+    ASSERT_TRUE(run_until([&] { return c->server_now_ns() - core::utc_now_ns() > 2'500'000'000; }));
+    EXPECT_FALSE(c->healthy());
+}
+
+// 一个接口回 503、对时是好的：不算整个不可用。对时也不行才算。
+TEST_F(BinanceClient, ServerErrorsAreProbed) {
+    open();
+    ASSERT_EQ(wait<OrderInfo>([&](auto cb) { c->place(0, order(1), cb); }).outcome, Outcome::Ok);
+    bool all = false;
+    ex.before = [&](const Req& r) -> std::optional<Reply> {
+        if (all || r.path == "/fapi/v1/order")
+            return error(503, 0);
+        return std::nullopt;
+    };
+    const auto query = [&] { return wait<OrderInfo>([&](auto cb) { c->query(0, 1, 1, cb); }); };
+    const int probes = ex.count("GET", "/fapi/v1/time");
+    EXPECT_EQ(query().outcome, Outcome::Unknown);
+    ASSERT_TRUE(run_until([&] { return ex.count("GET", "/fapi/v1/time") == probes + 1; }));
+    EXPECT_EQ(query().outcome, Outcome::Unknown);
+    EXPECT_TRUE(c->healthy());
+    all = true;
+    EXPECT_EQ(query().outcome, Outcome::Unknown);
+    ASSERT_TRUE(run_until([&] { return !c->healthy(); }));
+    ex.before = nullptr;
+    ASSERT_TRUE(run_until([&] { return c->healthy(); }));
+}
+
+// 资金费率有单独的限额（5 分钟 500 次）。用满了会被 429 封掉全部请求，所以自己先停。
+TEST_F(BinanceClient, FundingHistoryHasItsOwnBudget) {
+    open();
+    ASSERT_EQ(wait<OrderInfo>([&](auto cb) { c->place(0, order(1), cb); }).outcome, Outcome::Ok);
+    for (int i = 0; i < 300; ++i)
+        c->funding_rates(1, 0, [](auto) {});
+    const auto sent = [&] { return ex.count("GET", "/fapi/v1/fundingRate"); };
+    ASSERT_TRUE(run_until([&] { return sent() >= 200; }));
+    // 别的公开行情请求和它走同一条连接，照样能过
+    const auto bars = wait<std::vector<core::Kline>>(
+        [&](auto cb) { c->klines(1, 100 * test::kMin, 101 * test::kMin, cb); });
+    EXPECT_EQ(bars.outcome, Outcome::Ok);
+    EXPECT_LT(sent(), 210);
+}
+
 // 权重用完了：补行情先停，下单（权重 0）和撤单不受影响。
 TEST_F(BinanceClient, UsedWeightHeaderHoldsBackfill) {
     open();

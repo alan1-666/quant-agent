@@ -9,6 +9,7 @@
 #include <string_view>
 #include <utility>
 
+#include <boost/asio/post.hpp>
 #include <boost/asio/steady_timer.hpp>
 #include <nlohmann/json.hpp>
 
@@ -34,7 +35,10 @@ constexpr std::int64_t kMinute = 60 * kSec;
 constexpr std::int64_t kWeightLimit = 2400, kOrders10s = 300, kOrders1m = 1200;
 // 补行情和查询时给撤单留出的权重。
 constexpr std::int64_t kReserve = 300;
-constexpr std::int64_t kSyncEvery = kMinute;
+// 对时兼做探测：没有别的请求时，REST 整个不可用最多这么久就能发现。一次只要 1 权重。
+constexpr std::int64_t kSyncEvery = 10 * kSec;
+// 资金费率这个接口单独限频：每个 IP 5 分钟 500 次（2026-12-24 核实），不看权重。
+constexpr std::int64_t kFundingBurst = 200, kFundingRefill = 250;
 constexpr milliseconds kTradeTimeout{5'000};
 constexpr int kTimestampOutside = -1021, kTooManyOrders = -1015;
 
@@ -69,6 +73,7 @@ struct Op {
     milliseconds timeout{10'000};
     std::function<void(Raw)> done{};
     std::uint64_t place_id = 0; // 是下单请求时的 cl_id
+    bool funding = false;       // 查资金费率，另有一个桶
     std::int64_t received_ns = 0;
     std::int64_t queued_ns = 0;
     bool retried = false; // 因为时钟偏了已经重来过一次
@@ -153,7 +158,8 @@ struct Client::Impl : std::enable_shared_from_this<Impl> {
     // 用 unique_ptr：里面的 Lane 被别处用指针指着，不能搬家。
     std::vector<std::unique_ptr<Account>> accounts;
     Lane market;
-    net::RateLimiter weight, ws_weight;                  // 两边的权重是分开算的
+    net::RateLimiter weight, ws_weight; // 两边的权重是分开算的
+    net::RateLimiter funding;
     net::RateLimiter gate;                               // 429、418 之后全部停发；平时等于没有
     std::map<std::pair<int, std::uint64_t>, Op> pending; // （优先级，先后）
     std::uint64_t next_seq = 0;
@@ -179,6 +185,7 @@ struct Client::Impl : std::enable_shared_from_this<Impl> {
         : io(i), tls(t), config(std::move(c)), symbols(index_symbols(config.instruments)),
           weight(kWeightLimit / 2, kWeightLimit / 2, kMinute, mono_now_ns()),
           ws_weight(kWeightLimit / 2, kWeightLimit / 2, kMinute, mono_now_ns()),
+          funding(kFundingBurst, kFundingRefill, 5 * kMinute, mono_now_ns()),
           gate(1'000'000, 1'000'000, kSec, mono_now_ns()), timer(i) {
         for (const auto& in : config.instruments) {
             core::validate(in);
@@ -289,6 +296,8 @@ struct Client::Impl : std::enable_shared_from_this<Impl> {
                 continue;
             if (wait_for(gate.wait_ns(1, now)))
                 break;
+            if (op.funding && wait_for(funding.wait_ns(1, now)))
+                continue;
             net::RateLimiter& w = is_ws ? ws_weight : weight;
             bool& blocked = is_ws ? ws_weight_blocked : weight_blocked;
             if (op.weight > 0) {
@@ -310,6 +319,8 @@ struct Client::Impl : std::enable_shared_from_this<Impl> {
             }
             if (op.weight > 0)
                 w.try_acquire(op.weight, now);
+            if (op.funding)
+                funding.try_acquire(1, now);
             gate.try_acquire(1, now);
 
             const std::uint64_t seq = cur->first.second;
@@ -354,6 +365,8 @@ struct Client::Impl : std::enable_shared_from_this<Impl> {
     // 收到结果之后，两条通道共用的部分。
     void complete(Op op, std::uint64_t seq, int status, std::string_view retry_after, Raw r) {
         const std::int64_t now = mono_now_ns();
+        if (status >= 500) // 是这一个请求的问题，还是整个不可用？马上探一下
+            next_sync = std::min(next_sync, now);
         if (status == 429 || status == 418) {
             stats.limited.fetch_add(1, std::memory_order_relaxed);
             std::fprintf(stderr, "[币安] 被限频：%s\n", r.error.c_str());
@@ -362,6 +375,7 @@ struct Client::Impl : std::enable_shared_from_this<Impl> {
                 accounts[op.account]->per_1m.on_response(status, retry_after, now);
             } else {
                 gate.on_response(status, retry_after, now);
+                unreachable(); // 一个请求都发不出去，撤单也不行
             }
             requeue(std::move(op), seq);
             return pump();
@@ -379,10 +393,10 @@ struct Client::Impl : std::enable_shared_from_this<Impl> {
         pump();
     }
 
-    void on_reachable(bool ok) {
-        reachable = ok;
-        if (!ok) // 用对时当探测，通了就恢复
-            next_sync = std::min(next_sync, mono_now_ns() + kSec);
+    // 走不通了。用对时当探测，它成功了才算恢复。
+    void unreachable() {
+        reachable = false;
+        next_sync = std::min(next_sync, mono_now_ns() + kSec);
     }
 
     // ---- REST ----
@@ -425,7 +439,7 @@ struct Client::Impl : std::enable_shared_from_this<Impl> {
         settle_limits(op, false);
         Raw r{.sent_utc = sent_utc};
         if (resp.outcome != net::Outcome::Ok) {
-            on_reachable(false);
+            unreachable();
             r.outcome = resp.outcome == net::Outcome::NotSent ? Outcome::NotSent : Outcome::Unknown;
             r.error = std::move(resp.error);
             op.done(std::move(r));
@@ -481,11 +495,11 @@ struct Client::Impl : std::enable_shared_from_this<Impl> {
         syncing = false;
         const std::int64_t before = r.sent_utc, took = utc_now_ns() - before;
         next_sync = mono_now_ns() + kSec;
+        reachable = false; // 503、看不懂的应答都不算通
         if (r.outcome != Outcome::Ok) {
             std::fprintf(stderr, "[币安] 对时失败：%s\n", r.error.c_str());
             return;
         }
-        reachable = true;
         std::int64_t server_ms = 0;
         try {
             server_ms = parse_server_time_ms(r.body);
@@ -493,6 +507,7 @@ struct Client::Impl : std::enable_shared_from_this<Impl> {
             std::fprintf(stderr, "[币安] 对时失败：%s\n", e.what());
             return;
         }
+        reachable = true;
         // 误差最多是来回时间的一半，要远小于 recvWindow 才有用。
         // 一直这么慢的话也得用，总比没有强：只有已经对过时才嫌它慢
         if (synced && (took < 0 || took > 2 * kSec))
@@ -532,7 +547,12 @@ struct Client::Impl : std::enable_shared_from_this<Impl> {
         const std::int64_t deadline = sent + std::chrono::nanoseconds(op.timeout).count();
         if (!ws->send(conn, msg.dump())) {
             settle_limits(op, true);
-            return op.done(Raw{.outcome = Outcome::NotSent, .error = "下单连接刚好断了"});
+            // 这里是在遍历 pending 的中间，回调可能会 withdraw，所以晚一步再回
+            boost::asio::post(io, [self = shared_from_this(), op = std::move(op)] {
+                if (!self->stopped)
+                    op.done(Raw{.outcome = Outcome::NotSent, .error = "下单连接刚好断了"});
+            });
+            return;
         }
         ws_sent.emplace(id, Sent{std::move(op), seq, conn, deadline, sent, window_end(kMinute),
                                  window_end(10 * kSec)});
@@ -684,7 +704,10 @@ void Client::stop() {
 }
 
 bool Client::healthy() const {
-    return impl_->reachable && impl_->synced && (!impl_->ws || !impl_->ws_open.empty());
+    Impl& m = *impl_;
+    // 封禁要单独看：封禁之前发出去的对时可能这时才回来，把 reachable 改回真
+    return m.reachable && m.synced && m.gate.wait_ns(1, mono_now_ns()) == 0 &&
+           (!m.ws || !m.ws_open.empty());
 }
 std::int64_t Client::server_now_ns() const {
     return impl_->synced ? utc_now_ns() + impl_->offset_ns : 0;
@@ -873,15 +896,6 @@ void Client::listen_key(std::size_t account, Callback<std::string> cb) {
     impl_->submit(std::move(op));
 }
 
-void Client::keep_alive(std::size_t account, Callback<None> cb) {
-    Op op = impl_->query_op(account, 1, "/fapi/v1/listenKey", {});
-    op.priority = kUrgent;
-    op.method = "PUT";
-    op.auth = Auth::Key;
-    op.done = finish<None>(std::move(cb), ignore_body);
-    impl_->submit(std::move(op));
-}
-
 void Client::klines(std::uint32_t instrument_id, std::int64_t from_ns, std::int64_t to_ns,
                     Callback<std::vector<core::Kline>> cb) {
     const core::Instrument& in = impl_->instrument(instrument_id);
@@ -909,7 +923,8 @@ void Client::funding_rates(std::uint32_t instrument_id, std::int64_t from_ns,
     Op op = impl_->market_op(1, "/fapi/v1/fundingRate",
                              {{"symbol", in.symbol},
                               {"startTime", std::to_string(from_ns / 1'000'000)},
-                              {"limit", "200"}});
+                              {"limit", "200"}}); // 超过 200 条是另一个更紧的限额
+    op.funding = true;
     op.done = finish<std::vector<core::Funding>>(std::move(cb), [&in](const std::string& body) {
         return parse_funding_rates(body, in, utc_now_ns());
     });

@@ -142,6 +142,12 @@ public:
     bool ioc_fills = true;  // IOC 来了就全部成交
     bool mute_user = false; // 用户数据流不推送
     bool refuse_user_stream = false;
+    int user_stream_refused = 0;
+    bool refuse_dead_keys = false; // 真的币安让过期的 key 连上，只是没有数据；这里可以改成不让连
+    std::vector<std::string> symbols{"BTCUSDT", "ETHUSDT", "XRPUSDT"};
+    json ws_limits = json::array(); // WebSocket API 的应答里再带上这些已用次数
+    // REST 的应答晚这么久才回，请求在到的时候就执行了
+    std::function<std::chrono::milliseconds(const Req&)> latency;
     // 先看这里：返回了就用它，不执行请求。after 是执行完了再换掉应答。
     std::function<std::optional<Reply>(const Req&)> before, after;
 
@@ -179,6 +185,12 @@ public:
         for (const auto& s : sessions_)
             if (s->target.starts_with(prefix))
                 s->ws.next_layer().close();
+    }
+    // 整个连不上了：REST 的连接全断，新的也不接。
+    void go_dark() {
+        server_.close();
+        for (Stream* s : *http_)
+            s->close();
     }
     void push_market(const std::string& path, const std::string& name, const json& data) {
         push(path + "/stream", json{{"stream", name}, {"data", data}}.dump());
@@ -330,7 +342,19 @@ private:
         }
     }
 
+    // 协程可能在这个对象析构之后才跟着 io_context 一起销毁，所以集合要共同持有。
+    using Open = std::shared_ptr<std::set<Stream*>>;
+    struct Tracked {
+        Open open;
+        Stream* s;
+        Tracked(Open all, Stream* one) : open(std::move(all)), s(one) { open->insert(s); }
+        ~Tracked() { open->erase(s); }
+        Tracked(const Tracked&) = delete;
+        Tracked& operator=(const Tracked&) = delete;
+    };
+
     asio::awaitable<void> serve(Stream& s, int n) {
+        const Tracked tracked(http_, &s);
         boost::beast::flat_buffer buf;
         for (;;) {
             http::request<http::string_body> m;
@@ -352,7 +376,9 @@ private:
             if (reply.drop)
                 co_return;
             if (reply.hold)
-                co_await forever();
+                co_await pause(std::chrono::hours(1));
+            if (latency)
+                co_await pause(latency(r));
             http::response<http::string_body> resp{static_cast<http::status>(reply.status), 11};
             for (const auto& [k, v] : reply.headers)
                 resp.set(k, v);
@@ -362,15 +388,20 @@ private:
         }
     }
 
-    asio::awaitable<void> forever() {
-        asio::steady_timer t(io_, std::chrono::hours(1));
+    asio::awaitable<void> pause(std::chrono::milliseconds d) {
+        asio::steady_timer t(io_, d);
         co_await t.async_wait(use_awaitable);
     }
 
     asio::awaitable<void> serve_ws(Stream& s, http::request<http::string_body> up,
                                    std::string target, int n) {
-        if (refuse_user_stream && target.starts_with("/private"))
+        const bool dead = std::none_of(users.begin(), users.end(), [&](const User& u) {
+            return u.live_streams.contains(tail(target));
+        });
+        if (target.starts_with("/private") && (refuse_user_stream || (refuse_dead_keys && dead))) {
+            ++user_stream_refused;
             co_return;
+        }
         auto session = std::make_shared<Session>(std::move(s), target);
         co_await session->ws.async_accept(up, use_awaitable);
         sessions_.push_back(session);
@@ -406,14 +437,13 @@ private:
         if (reply.hold)
             return;
         const json body = json::parse(reply.body, nullptr, false);
-        json out{{"id", j.at("id")},
-                 {"status", reply.status},
-                 {"rateLimits",
-                  {{{"rateLimitType", "REQUEST_WEIGHT"},
-                    {"interval", "MINUTE"},
-                    {"intervalNum", 1},
-                    {"limit", 2400},
-                    {"count", 1}}}}};
+        json limits = ws_limits;
+        limits.push_back({{"rateLimitType", "REQUEST_WEIGHT"},
+                          {"interval", "MINUTE"},
+                          {"intervalNum", 1},
+                          {"limit", 2400},
+                          {"count", 1}});
+        json out{{"id", j.at("id")}, {"status", reply.status}, {"rateLimits", limits}};
         out[reply.status == 200 ? "result" : "error"] = body;
         write(s, out.dump());
     }
@@ -450,8 +480,8 @@ private:
             return error(401, -2014);
         User& u = users[at(r.account)];
         if (r.path == "/fapi/v1/listenKey") {
-            if (r.method == "PUT")
-                return u.listen_key.empty() ? error(400, -1125) : Reply{};
+            if (r.method != "POST")
+                return error(404, 0);
             if (u.listen_key.empty()) {
                 u.listen_key =
                     "listenKey" + std::to_string(r.account) + "x" + std::to_string(++next_listen_);
@@ -500,7 +530,7 @@ private:
             return {.body = json{{"feeBurn", u.fee_burn}}.dump()};
         if (p == "/fapi/v1/symbolConfig") {
             json out = json::array();
-            for (const char* s : {"BTCUSDT", "ETHUSDT", "XRPUSDT"})
+            for (const auto& s : symbols)
                 out.push_back({{"symbol", s}, {"marginType", u.margin}, {"leverage", u.leverage}});
             return {.body = out.dump()};
         }
@@ -589,6 +619,7 @@ private:
 
     asio::io_context& io_;
     std::vector<std::shared_ptr<Session>> sessions_;
+    Open http_ = std::make_shared<std::set<Stream*>>(); // 开着的 REST 连接
     int next_listen_ = 0;
     net::test::Server server_;
 };

@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -18,8 +19,10 @@
 
 #include <boost/asio/executor_work_guard.hpp>
 #include <boost/asio/post.hpp>
+#include <boost/asio/steady_timer.hpp>
 
 #include "fake_exchange.hpp"
+#include "quant/oms/runtime.hpp"
 
 using namespace quant;
 using namespace quant::venues::binance;
@@ -154,6 +157,24 @@ protected:
         return out;
     }
 
+    // 以 prefix 开头的那一行指标的值。没有这一行返回 -1。
+    std::int64_t metric(const std::string& prefix) const {
+        const std::string text = "\n" + metrics();
+        const std::size_t at = text.find("\n" + prefix);
+        if (at == std::string::npos)
+            return -1;
+        const std::size_t end = text.find('\n', at + 1);
+        return std::stoll(text.substr(text.rfind(' ', end) + 1));
+    }
+    // 从第 from 条消息起，场所报过通没有。
+    bool ok_since(std::size_t from) const {
+        return std::any_of(msgs.begin() + static_cast<std::ptrdiff_t>(from), msgs.end(),
+                           [](const core::Msg& m) {
+                               const auto* s = std::get_if<MdStatus>(&m);
+                               return s && s->instrument_id == 0 && s->state == MdStatus::State::Ok;
+                           });
+    }
+
     static core::OrderRequest order(std::uint64_t id, OrderKind kind = OrderKind::PostOnly) {
         return {.cl_id = id,
                 .instrument_id = 1,
@@ -277,6 +298,51 @@ TEST_P(BinanceGatewayOnce, MissingMinutesAndLateListing) {
     }
 }
 
+// 运行中交易所缺了两分钟，洞后面的线是推送先给的。
+TEST_P(BinanceGatewayOnce, LiveBarAfterMissingMinutes) {
+    cfg.market.bars_from_ns = minute - 5 * kMin;
+    start();
+    ASSERT_TRUE(wait_bar(1, minute - 2 * kMin));
+    ASSERT_TRUE(run_until([&] { return ex.streams("/market") == 1; }));
+    ex.bar_holes = {minute, minute + kMin};
+    ex.push_bar(1, minute - kMin);
+    ex.push_bar(1, minute + 2 * kMin);
+    ex.push_bar(1, minute + 3 * kMin);
+    ASSERT_TRUE(wait_bar(1, minute + 3 * kMin));
+    const auto list = bars(1);
+    ASSERT_EQ(list.size(), 9u);
+    for (std::size_t i = 0; i < list.size(); ++i) {
+        const std::int64_t open = minute + (static_cast<std::int64_t>(i) - 5) * kMin;
+        const bool hole = ex.bar_holes.contains(open);
+        EXPECT_EQ(list[i].open_time_ns, open);
+        EXPECT_EQ(list[i].close, test::FakeExchange::bar(1, hole ? minute - kMin : open).close);
+        EXPECT_EQ(list[i].volume, hole ? 0 : test::FakeExchange::bar(1, open).volume);
+    }
+}
+
+// 本机时钟比币安快：没走完的那根不能当成收盘的去要。
+TEST_P(BinanceGatewayOnce, ClosedBarsFollowExchangeClock) {
+    ex.skew_ns = -90'000'000'000;
+    cfg.market.bars_from_ns = minute - 6 * kMin;
+    start();
+    ASSERT_TRUE(wait_bar(1, minute - 4 * kMin));
+    settle();
+    for (const Req& r : ex.log)
+        if (r.path == "/fapi/v1/klines") {
+            EXPECT_LE(std::stoll(r.get("endTime")), ex.now_ms() - 3000);
+        }
+}
+
+// 行情连接还活着，盘口不动了：到点报陈旧，场所还是通的。
+TEST_P(BinanceGatewayOnce, SilentBookGoesStale) {
+    start();
+    ASSERT_TRUE(run_until([&] { return state() == MdStatus::State::Ok; }));
+    ex.push_bbo("BTCUSDT", "1000.10", "1000.20");
+    ASSERT_TRUE(run_until([&] { return state(1) == MdStatus::State::Ok; }));
+    ASSERT_TRUE(run_until([&] { return state(1) == MdStatus::State::Stale; }));
+    EXPECT_EQ(state(), MdStatus::State::Ok);
+}
+
 TEST_P(BinanceGatewayOnce, QuotesAndBadFrames) {
     start();
     ASSERT_TRUE(run_until([&] { return ex.streams("/public") == 1; }));
@@ -360,7 +426,9 @@ TEST_P(BinanceGatewayTest, OrderToPartialAndFullFill) {
         if (req.path == "/fapi/v1/order" && req.method == "POST") {
             EXPECT_EQ(req.ws, GetParam() == Channel::WsApi);
         }
-    EXPECT_NE(metrics().find("quant_gateway_order_rtt_seconds_count"), std::string::npos);
+    EXPECT_EQ(metric("quant_gateway_order_rtt_seconds_count"), 3);
+    EXPECT_EQ(metric("quant_gateway_sign_seconds_count"), 3);
+    EXPECT_GT(metric("quant_gateway_queue_wait_seconds_count"), 3);
 }
 
 TEST_P(BinanceGatewayTest, CancelReportsOnce) {
@@ -511,6 +579,84 @@ TEST_P(BinanceGatewayTest, CancelWhileOrderInFlight) {
     EXPECT_TRUE(ex.orders.empty() || !ex.orders[0].open());
 }
 
+// 一个字节都没发出去：先报场所不可用，再报拒绝。
+TEST_P(BinanceGatewayOnce, NotSentIsRejectedAfterUnavailable) {
+    trade();
+    const std::size_t from = msgs.size();
+    ex.go_dark();
+    place(1);
+    ASSERT_TRUE(wait_reports(1, 1));
+    EXPECT_EQ(statuses(1), List{S::Rejected});
+    const auto index = [&](auto pred) {
+        return std::find_if(msgs.begin() + static_cast<std::ptrdiff_t>(from), msgs.end(), pred) -
+               msgs.begin();
+    };
+    EXPECT_LT(index([](const core::Msg& m) {
+                  const auto* s = std::get_if<MdStatus>(&m);
+                  return s && s->instrument_id == 0 && s->state == MdStatus::State::Unavailable;
+              }),
+              index([](const core::Msg& m) { return std::holds_alternative<core::Exec>(m); }));
+    EXPECT_EQ(metric("quant_gateway_unknown_orders_total"), 0);
+    EXPECT_EQ(ex.placed(), 0);
+}
+
+// 下单次数用完了在本地排队，排到 core 等超时来查：价格已经旧了，拿掉。
+TEST_P(BinanceGatewayOnce, QueriedOrderStillInQueueIsDropped) {
+    trade();
+    ex.after = [&](const Req& r) -> std::optional<Reply> {
+        if (r.method != "POST" || r.path != "/fapi/v1/order")
+            return std::nullopt;
+        return Reply{.body = R"({"symbol":"BTCUSDT","clientOrderId":"q1","orderId":9000,)"
+                             R"("side":"BUY","status":"NEW","price":"1","origQty":"1",)"
+                             R"("executedQty":"0","updateTime":1})",
+                     .headers = {{"X-MBX-ORDER-COUNT-1M", "1200"}}};
+    };
+    place(1);
+    ASSERT_TRUE(wait_reports(1, 1));
+    settle();
+    place(2);
+    settle();
+    EXPECT_TRUE(reports(2).empty());
+    query(2);
+    ASSERT_TRUE(wait_reports(2, 1));
+    EXPECT_EQ(statuses(2), List{S::Rejected});
+    EXPECT_EQ(ex.placed(), 1);
+}
+
+// ---- REST 不可用 ----
+
+// 维护：连接是通的，全部接口都回 503。没有别的请求时也要自己发现。
+TEST_P(BinanceGatewayOnce, MaintenanceIsUnavailable) {
+    start();
+    ASSERT_TRUE(run_until([&] { return state() == MdStatus::State::Ok; }));
+    ex.before = [](const Req&) -> std::optional<Reply> { return error(503, 0); };
+    ASSERT_TRUE(run_until([&] { return state() == MdStatus::State::Unavailable; }));
+    ex.before = nullptr;
+    ASSERT_TRUE(run_until([&] { return state() == MdStatus::State::Ok; }));
+}
+
+// 封 IP：什么都发不出去。场所要报不可用，排队的新单撤回来，死人开关续不上要告警。
+TEST_P(BinanceGatewayTest, BannedIpIsUnavailable) {
+    cfg.countdown = 10s;
+    trade();
+    place(1);
+    ASSERT_TRUE(wait_reports(1, 1));
+    ex.before = [](const Req& r) -> std::optional<Reply> {
+        if (r.ws)
+            return Reply{.status = 418, .body = R"({"code":-1003,"msg":"banned"})"};
+        return Reply{.status = 418,
+                     .body = R"({"code":-1003,"msg":"banned"})",
+                     .headers = {{"Retry-After", "600"}}};
+    };
+    place(2);
+    ASSERT_TRUE(run_until([&] { return state() == MdStatus::State::Unavailable; }));
+    ASSERT_TRUE(wait_reports(2, 1));
+    EXPECT_EQ(statuses(2), List{S::Canceled});
+    ASSERT_TRUE(run_until([&] { return metric("quant_gateway_deadman_failures_total") >= 2; }));
+    EXPECT_EQ(state(), MdStatus::State::Unavailable);
+    EXPECT_EQ(statuses(1), List{S::New});
+}
+
 // ---- 用户数据流 ----
 
 TEST_P(BinanceGatewayOnce, FillsWhileUserStreamDownAreRecovered) {
@@ -547,10 +693,69 @@ TEST_P(BinanceGatewayOnce, ExpiredListenKeyIsReplaced) {
     ASSERT_TRUE(run_until([&] { return state() == MdStatus::State::Ok; }));
     ex.fill(ex.find("q1"), 10); // 新的流收得到
     ASSERT_TRUE(wait_reports(1, 2));
-    // 连接断开期间 key 也过期了：续期被拒，换新的
+    // 连接断开期间 key 也过期了：重连时发现不是原来那个，换新的
     ex.users[0].listen_key.clear();
     ex.kill("/private");
-    ASSERT_TRUE(run_until([&] { return ex.count("POST", "/fapi/v1/listenKey") == 3; }));
+    ASSERT_TRUE(run_until([&] { return state() == MdStatus::State::Unavailable; }));
+    ASSERT_TRUE(run_until([&] { return state() == MdStatus::State::Ok; }));
+    EXPECT_EQ(ex.streams("/private/ws/listenKey0x3"), 1u);
+    place(2);
+    ASSERT_TRUE(wait_reports(2, 1));
+    ex.fill(ex.find("q2"), 10);
+    ASSERT_TRUE(wait_reports(2, 2));
+}
+
+// 要新 key 的请求还在路上，旧的流正好断了：不能拿旧 key 连回去还当成好的，
+// 旧 key 连不回去时也不能卡住。
+TEST_P(BinanceGatewayOnce, StreamDropsWhileKeyIsBeingReplaced) {
+    trade();
+    ex.latency = [](const Req& r) { return r.path == "/fapi/v1/listenKey" ? 50ms : 0ms; };
+    bool drop = false;
+    ex.after = [&](const Req& r) -> std::optional<Reply> {
+        if (r.path == "/fapi/v1/listenKey" && std::exchange(drop, false))
+            ex.kill("/private");
+        return std::nullopt;
+    };
+    std::uint64_t id = 0;
+    for (const bool refuse : {false, true}) {
+        ex.refuse_dead_keys = refuse;
+        place(++id);
+        ASSERT_TRUE(wait_reports(id, 1));
+        const std::size_t from = msgs.size();
+        const std::string old = std::exchange(ex.users[0].listen_key, "");
+        drop = true;
+        ex.push_user(0, {{"e", "listenKeyExpired"}, {"E", 1}, {"listenKey", old}});
+        ex.users[0].live_streams.clear();
+        ASSERT_TRUE(run_until([&] { return ok_since(from); }));
+        EXPECT_NE(ex.users[0].listen_key, old);
+        EXPECT_EQ(ex.streams("/private/ws/" + ex.users[0].listen_key), 1u);
+        ex.fill(ex.find("q" + std::to_string(id)), 10);
+        ASSERT_TRUE(wait_reports(id, 2));
+    }
+}
+
+// 补查还没回来，流又断了：迟到的应答不能把场所报通。
+TEST_P(BinanceGatewayOnce, StreamDropsAgainDuringRecovery) {
+    trade();
+    place(1);
+    ASSERT_TRUE(wait_reports(1, 1));
+    ex.latency = [](const Req& r) { return r.path == "/fapi/v1/order" ? 100ms : 0ms; };
+    ex.before = [&](const Req& r) -> std::optional<Reply> {
+        if (r.method == "GET" && r.path == "/fapi/v1/order" && !ex.refuse_user_stream) {
+            ex.refuse_user_stream = true;
+            ex.kill("/private");
+        }
+        return std::nullopt;
+    };
+    const std::size_t from = msgs.size();
+    ex.kill("/private");
+    // 重连被拒了两次，头一次断开时在路上的应答早就到了
+    ASSERT_TRUE(run_until([&] { return ex.user_stream_refused == 2; }));
+    settle();
+    EXPECT_FALSE(ok_since(from));
+    EXPECT_EQ(state(), MdStatus::State::Unavailable);
+    ex.refuse_user_stream = false;
+    ex.before = nullptr;
     ASSERT_TRUE(run_until([&] { return state() == MdStatus::State::Ok; }));
 }
 
@@ -587,6 +792,38 @@ TEST_P(BinanceGatewayOnce, ForeignFillsAndAdoptedOrders) {
     send(GatewayCmd::Kind::Query, {.cl_id = 901, .instrument_id = 1});
     ASSERT_TRUE(wait_reports(901, 1));
     EXPECT_EQ(statuses(901), List{S::PartiallyFilled});
+}
+
+// 接管之后漏了一笔，去查成交列表补：接管之前的那些不能当成新的再报。
+TEST_P(BinanceGatewayOnce, AdoptedOrderSkipsEarlierTrades) {
+    trade();
+    ex.orders.push_back({.account = 0,
+                         .id = 78,
+                         .cl_id = "q900",
+                         .symbol = "BTCUSDT",
+                         .side = "BUY",
+                         .tif = "GTX",
+                         .reduce_only = "",
+                         .price = 100'000,
+                         .qty = 100});
+    auto& o = ex.orders.back();
+    ex.mute_user = true;
+    ex.fill(o, 10);
+    ex.fill(o, 20);
+    ex.mute_user = false;
+    ex.fill(o, 5);
+    ASSERT_TRUE(wait_reports(900, 1));
+    ex.mute_user = true;
+    ex.fill(o, 7);
+    ex.mute_user = false;
+    ex.fill(o, 3);
+    ASSERT_TRUE(wait_reports(900, 3));
+    ex.fill(o, 1);
+    ASSERT_TRUE(wait_reports(900, 4));
+    std::vector<std::int64_t> got;
+    for (const auto& r : reports(900))
+        got.push_back(r.fill_qty);
+    EXPECT_EQ(got, (std::vector<std::int64_t>{5, 3, 7, 1}));
 }
 
 // ---- 快照和全撤 ----
@@ -656,6 +893,75 @@ TEST_P(BinanceGatewayOnce, CancelAllRetriesUntilNothingIsLeft) {
     EXPECT_EQ(statuses(2), (List{S::New, S::Canceled}));
     EXPECT_EQ(statuses(3), List{S::New});
     EXPECT_GE(failures, 3);
+}
+
+// 品种多、来回慢，全撤要两秒多，但没有一步失败。接上真的 core 跑重启恢复：
+// 慢不能报不可用，否则 core 每次都从撤单重来，永远做不完。
+TEST_P(BinanceGatewayOnce, SlowSweepStillLetsCoreRecover) {
+    oms::AccountConfig a;
+    a.oms.start_sec = 1'800'000'000;
+    a.oms.strategy_id = 7;
+    a.oms.account_id = kA;
+    a.oms.venue = core::Venue::BinanceUm;
+    a.oms.capital = 10'000 * core::kMoneyOne;
+    a.oms.limits.stale_after_ns = kMin;
+    cfg.market.instruments.clear();
+    ex.symbols.clear();
+    for (std::uint32_t i = 1; i <= 25; ++i) {
+        core::Instrument in = btc();
+        in.id = i;
+        in.symbol = "C" + std::to_string(i) + "USDT";
+        cfg.market.instruments.push_back(in);
+        ex.symbols.push_back(in.symbol);
+    }
+    a.instruments = cfg.market.instruments;
+    ex.latency = [](const Req&) { return 100ms; };
+    account(kA);
+    start();
+
+    oms::Desk desk({a});
+    std::vector<GatewayCmd> out;
+    std::size_t fed = 0;
+    int cancels = 0;
+    bool started = false;
+    asio::steady_timer clock(io);
+    std::function<void()> tick = [&] {
+        desk.on(core::Msg(core::Tick{core::utc_now_ns()}), out);
+        clock.expires_after(100ms);
+        clock.async_wait([&](boost::system::error_code ec) {
+            if (!ec)
+                tick();
+        });
+    };
+    ASSERT_TRUE(run_until(
+        [&] {
+            while (fed < msgs.size())
+                desk.on(msgs[fed++], out);
+            if (!started && state() == MdStatus::State::Ok) {
+                started = true;
+                desk.start(core::utc_now_ns(), out);
+                tick();
+            }
+            for (const auto& c : std::exchange(out, {})) {
+                cancels += c.kind == GatewayCmd::Kind::CancelAll;
+                gw->send(c);
+            }
+            return started && desk.account(kA).phase() != oms::Phase::Reconciling;
+        },
+        25s));
+    clock.cancel();
+    EXPECT_EQ(cancels, 1);
+    EXPECT_EQ(state(), MdStatus::State::Ok);
+    EXPECT_EQ(ex.count("DELETE", "/fapi/v1/allOpenOrders"), 25);
+    EXPECT_EQ(desk.account(kA).counters().recovery_retries, 0u);
+    // 再来一次全撤：已经没有活着的单，核对一遍就行。没做完又来一次，也不从头再做
+    const int checks = ex.count("GET", "/fapi/v1/openOrders");
+    send(GatewayCmd::Kind::CancelAll, {});
+    send(GatewayCmd::Kind::CancelAll, {});
+    send(GatewayCmd::Kind::Snapshot, {.cl_id = 5});
+    ASSERT_TRUE(run_until([&] { return all<core::AccountState>().back().snapshot_id == 5; }));
+    EXPECT_EQ(ex.count("DELETE", "/fapi/v1/allOpenOrders"), 25);
+    EXPECT_EQ(ex.count("GET", "/fapi/v1/openOrders"), checks + 1);
 }
 
 // ---- 账户 ----
@@ -827,6 +1133,13 @@ TEST_P(BinanceGatewayOnce, DeadManSwitchFailureIsVisible) {
         if (r.path == "/fapi/v1/countdownCancelAll") {
             EXPECT_EQ(r.get("countdownTime"), "120000");
         }
+}
+
+TEST_P(BinanceGatewayOnce, DeadManSwitchKeepsRenewing) {
+    cfg.countdown = 10s; // 每 2.5 秒续一次
+    trade();
+    ASSERT_TRUE(run_until([&] { return ex.count("POST", "/fapi/v1/countdownCancelAll") >= 6; }));
+    EXPECT_EQ(metric("quant_gateway_deadman_failures_total"), 0);
 }
 
 // ---- 收尾 ----

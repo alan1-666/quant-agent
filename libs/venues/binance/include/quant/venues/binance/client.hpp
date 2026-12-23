@@ -77,7 +77,6 @@ struct None {};
 // 币安的错误码里要特别处理的几个。
 inline constexpr int kUnknownOrder = -2011; // 撤单：没有这张活着的单
 inline constexpr int kNoSuchOrder = -2013;  // 查单：没有这张单
-inline constexpr int kInvalidListenKey = -1125;
 // 请求发出去这么久之后对方就不再受理。查不到一张单，要等过了这个时间才能当真。
 inline constexpr std::chrono::milliseconds kRecvWindow{5'000};
 
@@ -141,8 +140,9 @@ public:
     void settings(std::size_t account, Callback<Settings> cb);
 
     // ---- 用户数据流 ----
-    void listen_key(std::size_t account, Callback<std::string> cb); // 已有的会返回同一个并续期
-    void keep_alive(std::size_t account, Callback<None> cb);
+    // 账户现在有效的 listenKey：有就返回它并续期 60 分钟，没有就新建。续期也用它，不用 PUT：
+    // 和自己正连着的那个比一比，才知道有没有被换掉。
+    void listen_key(std::size_t account, Callback<std::string> cb);
 
     // ---- 公开行情 ----
     // 开盘时间在 [from_ns, to_ns) 的 1 分钟线，一次最多 1000 根，从 from_ns 数起。
@@ -151,7 +151,8 @@ public:
     void funding_rates(std::uint32_t instrument_id, std::int64_t from_ns,
                        Callback<std::vector<core::Funding>> cb);
 
-    // 最近一次请求走通了，下单用的 WebSocket（如果用）也连着。不通时自己每秒试一次。
+    // REST 走得通，下单用的 WebSocket（如果用）也连着。连不上、对时失败（维护时全部接口都回 503）、
+    // 被 429、418 封着，都算不通；之后自己每秒对一次时，对上了才算恢复。
     bool healthy() const;
     // 币安现在的时间，按最近一次对时推算。还没对过时返回 0。
     std::int64_t server_now_ns() const;

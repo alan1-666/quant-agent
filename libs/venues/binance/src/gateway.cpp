@@ -104,6 +104,7 @@ struct Order {
     std::int64_t order_id = 0;      // 币安的编号
     std::int64_t emitted = 0;       // 已经发出去的成交量
     std::int64_t executed = 0;      // 币安说的累计成交量。比 emitted 大，说明有成交还没拿到
+    std::int64_t before = 0;        // 接管上一个进程的单时，已经成交的量。在快照里，不能再报
     std::optional<OrderStatus> final_status{}; // 撤销或拒绝。成交补齐之后才发
     std::int64_t final_ts = 0;
     std::set<std::int64_t> trades{}; // 发过的成交编号
@@ -121,8 +122,9 @@ struct Account {
     std::atomic<bool> ready{false}; // 用户数据流通着，断线期间的也补完了
 
     std::unique_ptr<net::WsClient> stream{};
+    std::string listen_key{};       // stream 的网址里用的那个
     std::set<std::uint32_t> open{}; // 用户数据流开着的连接
-    std::uint64_t epoch = 0;        // 每次断开、重建加一，用来认出过时的回调
+    std::uint64_t epoch = 0;        // 每次重新恢复加一，用来认出过时的回调
     std::int64_t next_keep_alive = 0;
 
     std::map<std::uint64_t, Order> orders{};
@@ -130,12 +132,13 @@ struct Account {
     // 不是我们下的单的成交：（品种，成交编号）。编号只在一个品种内唯一
     std::set<std::pair<std::uint32_t, std::int64_t>> foreign_trades{};
 
-    bool sweeping = false, sweep_failed = false, sweep_again = false; // 全撤
-    std::int64_t sweep_since = 0;
+    bool sweeping = false, sweep_failed = false; // 全撤
+    bool swept = false;                          // 启动以来全撤过了
     std::optional<std::int64_t> pending_snapshot{};
 
     struct Countdown {
         std::int64_t next = 0;
+        std::int64_t alarm = 0; // 到这时还没有应答就告警
         bool in_flight = false;
     };
     std::map<std::uint32_t, Countdown> countdowns{};
@@ -146,7 +149,7 @@ struct Bars {
     md::BarSequence seq;
     std::int64_t last_close = 0; // 0：一根都还没放出过
     bool in_flight = false;
-    std::int64_t retry_at = 0;
+    std::int64_t retry_at = 0, wait = 0; // 没补到东西，下次隔多久再查
 };
 
 // 资金费结算：推送里的「下次结算时间」跳到下一次，说明上一次刚结算，这时去查实际费率。
@@ -154,7 +157,7 @@ struct Settlement {
     core::Funding last{};     // 最近一条推送
     std::int64_t due = 0;     // 要查的那次结算，0 = 没有
     std::int64_t emitted = 0; // 已经发过的最晚一次
-    std::int64_t retry_at = 0;
+    std::int64_t retry_at = 0, wait = 0;
     std::int64_t since = 0;
     bool in_flight = false;
 };
@@ -347,10 +350,7 @@ private:
                        now - kv.second.done_ns > kKeepDoneNs;
             });
         }
-        update_connected();
-        std::vector<core::MdStatus> out;
-        staleness_->check(utc_now_ns(), out);
-        emit(out);
+        update_connected(); // 里面顺带查各品种的行情有没有陈旧
         later(milliseconds(1000), [this] { tick(); });
     }
 
@@ -358,16 +358,24 @@ private:
     // 一个账户的流断了，别的账户也跟着停。约定里没有账户级的「不可用」，宁可多停几秒，
     // 也不能让那个账户在收不到成交的时候接着下单。
     void update_connected() {
-        const std::int64_t now = mono_now_ns();
-        bool up = client_->healthy() && std::all_of(market_.begin(), market_.end(),
-                                                    [](const auto& s) { return !s->open.empty(); });
+        const bool reachable = client_->healthy();
+        bool up = reachable && std::all_of(market_.begin(), market_.end(),
+                                           [](const auto& s) { return !s->open.empty(); });
         for (const auto& a : accounts_)
             if (!a->refused)
-                up = up && a->ready &&
-                     !(a->sweeping && (a->sweep_failed || now - a->sweep_since > kSec));
+                up = up && a->ready && !a->sweep_failed;
         std::vector<core::MdStatus> out;
         staleness_->set_connected(up, utc_now_ns(), out);
         emit(out);
+        if (reachable)
+            return;
+        // 还在本地排队的新单撤回来。场所不可用期间 core 不会来查，留着的话，
+        // 封禁解除或者重连之后，它们会带着老价格发出去。
+        // 报「撤销」不报「拒绝」：不是交易所拒的，不该算进连续拒单的熔断
+        for (auto& a : accounts_)
+            for (auto& [id, o] : a->orders)
+                if (o.phase == Order::Phase::Sending)
+                    drop_unsent(*a, o, OrderStatus::Canceled);
     }
 
     // ---- 行情 ----
@@ -454,8 +462,10 @@ private:
         if (const auto* bar = std::get_if<core::Kline>(&msg)) {
             Bars& b = bars_.at(bar->instrument_id);
             push_bar(b, *bar);
-            if (b.seq.gap()) // 中间缺的早就收盘了，不用等
+            if (b.seq.gap()) { // 中间缺的早就收盘了，不用等
+                b.retry_at = b.wait = 0;
                 fill_bars(b);
+            }
         } else if (const auto* bbo = std::get_if<core::Bbo>(&msg)) {
             // 换连接时两条连接都有数据，慢的那条不能把盘口往回拨
             std::int64_t& last = last_bbo_[bbo->instrument_id];
@@ -499,18 +509,23 @@ private:
         if (b.in_flight || from >= to || mono_now_ns() < b.retry_at)
             return;
         b.in_flight = true;
-        client_->klines(
-            b.in.id, from, to, [this, &b, from, to](Result<std::vector<core::Kline>> r) {
-                b.in_flight = false;
-                if (r.outcome != Outcome::Ok || r.value.empty()) {
-                    if (r.outcome != Outcome::Ok)
-                        warn("%s 补 K 线失败，稍后再试：%s", b.in.symbol.c_str(), r.error.c_str());
-                    b.retry_at = mono_now_ns() + 2 * kSec;
-                    return;
-                }
-                on_bars(b, r.value, from, to);
-                fill_bars(b); // 一次最多 1000 根，没补完接着补
-            });
+        // 洞后面的那根（推送已经给了）也一起要：应答里有它、没有洞里的，才能断定洞里真的没有数据
+        client_->klines(b.in.id, from, gap ? to + kMinuteNs : to,
+                        [this, &b, from, to](Result<std::vector<core::Kline>> r) {
+                            b.in_flight = false;
+                            if (r.outcome == Outcome::Ok && !r.value.empty())
+                                on_bars(b, r.value, from, to);
+                            if (b.seq.next_open_ns() != from) {
+                                b.wait = 0;
+                                return fill_bars(b); // 一次最多 1000 根，没补完接着补
+                            }
+                            b.wait = std::clamp(b.wait * 2, 2 * kSec, 10 * kSec);
+                            b.retry_at = mono_now_ns() + b.wait;
+                            warn("%s 从 %lld 开始的 K 线没补到，%lld 秒后再查：%s",
+                                 b.in.symbol.c_str(), static_cast<long long>(from),
+                                 static_cast<long long>(b.wait / kSec),
+                                 r.outcome == Outcome::Ok ? "交易所还没有" : r.error.c_str());
+                        });
     }
 
     void on_bars(Bars& b, const std::vector<core::Kline>& list, std::int64_t from,
@@ -522,7 +537,7 @@ private:
             b.seq = md::BarSequence(b.in.id, list.front().open_time_ns);
         }
         for (const auto& bar : list) {
-            if (bar.open_time_ns < from || bar.open_time_ns >= to)
+            if (bar.open_time_ns < from)
                 continue;
             // 后面的有了、中间的没有，说明那几分钟交易所真的没有数据（停机维护）。
             // 补平的：价格是上一根的收盘价，成交量 0
@@ -536,7 +551,8 @@ private:
                      static_cast<long long>(flat.open_time_ns));
                 push_bar(b, flat);
             }
-            push_bar(b, bar);
+            if (bar.open_time_ns < to) // to 那根只当证据用：刚收盘的，REST 给的可能还没定下来
+                push_bar(b, bar);
         }
     }
 
@@ -551,6 +567,7 @@ private:
         if (before != 0 && f.next_ns != before && f.exch_ts >= before - kSec) {
             s.due = before;
             s.since = mono_now_ns();
+            s.retry_at = s.wait = 0;
             fetch_settlement(f.instrument_id, s);
         }
     }
@@ -576,8 +593,9 @@ private:
                 s.due = 0;
                 return;
             }
-            // 结算之后要过一会儿才查得到
-            s.retry_at = mono_now_ns() + 2 * kSec;
+            // 结算之后要过一会儿才查得到。越等越久：这个接口 5 分钟只让查 500 次
+            s.wait = std::clamp(s.wait * 2, 2 * kSec, kMinuteNs);
+            s.retry_at = mono_now_ns() + s.wait;
             if (mono_now_ns() - s.since > kMinuteNs) {
                 s.since = mono_now_ns();
                 warn("品种 %u 结算一分钟了还查不到实际费率：%s", id, r.error.c_str());
@@ -601,7 +619,7 @@ private:
             if (!a.started) {
                 a.started = true;
                 renew_countdowns(a, mono_now_ns()); // 第一张单之前就挂上
-                new_stream(a);
+                resume(a);
             }
         });
     }
@@ -639,27 +657,45 @@ private:
         update_connected();
     }
 
-    void new_stream(Account& a) {
-        const std::uint64_t epoch = ++a.epoch;
+    // 用户数据流靠不住了：断了、key 要换，或者有一条没看懂。之前那次恢复里还在路上的应答
+    // 全部作废，不能让它们把状态改回「通」。
+    std::uint64_t unready(Account& a) {
         a.ready = false;
+        a.recovering.clear();
         update_connected();
-        client_->listen_key(a.index, [this, &a, epoch](Result<std::string> r) {
+        return ++a.epoch;
+    }
+
+    // 流（重新）连上了，或者还没有流。先问账户现在有效的 listenKey：过期的 key 也连得上，
+    // 只是一条数据都没有，所以和网址里的那个不一样就换。
+    // 一样的话，把断开期间可能变了的单逐张查一遍，都查完才算恢复。
+    void resume(Account& a) {
+        client_->listen_key(a.index, [this, &a, epoch = unready(a)](Result<std::string> r) {
             if (epoch != a.epoch)
                 return;
             if (r.outcome != Outcome::Ok) {
                 warn("账户 %u 拿不到 listenKey，稍后再试：%s", a.config.account_id,
                      r.error.c_str());
-                return later(milliseconds(2000), [this, &a, epoch] {
+                return later(milliseconds(1000), [this, &a, epoch] {
                     if (epoch == a.epoch)
-                        new_stream(a);
+                        resume(a);
                 });
             }
-            open_stream(a, r.value);
+            if (r.value != a.listen_key)
+                return open_stream(a, r.value); // 连上之后会再来这里
+            for (const auto& [id, o] : a.orders)
+                if (!o.done() && !o.held)
+                    a.recovering.insert(id);
+            if (a.recovering.empty())
+                return set_ready(a);
+            for (const std::uint64_t id : std::set<std::uint64_t>(a.recovering))
+                check(a, id);
         });
     }
 
     void open_stream(Account& a, const std::string& key) {
         a.open.clear();
+        a.listen_key = key;
         a.next_keep_alive = mono_now_ns() + kKeepAliveNs;
         a.stream = std::make_unique<net::WsClient>(
             io_, tls_,
@@ -681,38 +717,20 @@ private:
                                     a.open.erase(conn);
                                     if (!a.open.empty())
                                         return;
-                                    ++a.epoch;
-                                    a.ready = false;
                                     bump(user_reconnects_);
                                     warn("账户 %u 的用户数据流断开：%s", a.config.account_id,
                                          why.c_str());
-                                    update_connected();
+                                    unready(a);
                                 }});
     }
 
-    // 流（重新）连上了。listenKey 过期的话连得上但没有数据，所以先续一次期确认它还有效；
-    // 再把断开期间可能变了的单逐张查一遍，都查完才算恢复。
-    void resume(Account& a) {
-        const std::uint64_t epoch = ++a.epoch;
-        client_->keep_alive(a.index, [this, &a, epoch](Result<None> r) {
-            if (epoch != a.epoch)
-                return;
-            if (r.outcome == Outcome::Rejected)
-                return new_stream(a);
-            if (r.outcome != Outcome::Ok)
-                return later(milliseconds(1000), [this, &a, epoch] {
-                    if (epoch == a.epoch)
-                        resume(a);
-                });
-            a.recovering.clear();
-            for (const auto& [id, o] : a.orders)
-                if (!o.done() && !o.held)
-                    a.recovering.insert(id);
-            if (a.recovering.empty())
-                return set_ready(a);
-            for (const std::uint64_t id : std::set<std::uint64_t>(a.recovering))
-                check(a, id);
-        });
+    // key 过期了。旧的流先拆掉再要新 key：留着的话，它断线时会拿旧 key 自己连回去，
+    // 和换 key 抢着改状态。
+    void replace_stream(Account& a) {
+        a.stream.reset();
+        a.open.clear();
+        a.listen_key.clear();
+        resume(a);
     }
 
     void set_ready(Account& a) {
@@ -722,14 +740,16 @@ private:
 
     void keep_alive(Account& a) {
         a.next_keep_alive = mono_now_ns() + kKeepAliveNs;
-        client_->keep_alive(a.index, [this, &a, epoch = a.epoch](Result<None> r) {
-            if (epoch != a.epoch || r.outcome == Outcome::Ok)
+        client_->listen_key(a.index, [this, &a, epoch = a.epoch](Result<std::string> r) {
+            if (epoch != a.epoch)
                 return;
-            warn("账户 %u 的 listenKey 续期失败：%s", a.config.account_id, r.error.c_str());
-            if (r.outcome == Outcome::Rejected)
-                new_stream(a);
-            else
+            if (r.outcome != Outcome::Ok) {
+                warn("账户 %u 的 listenKey 续期失败：%s", a.config.account_id, r.error.c_str());
                 a.next_keep_alive = mono_now_ns() + 10 * kSec;
+            } else if (r.value != a.listen_key) {
+                warn("账户 %u 的 listenKey 已经不是原来那个", a.config.account_id);
+                replace_stream(a);
+            }
         });
     }
 
@@ -742,8 +762,6 @@ private:
             // 漏掉的可能是一笔成交。当作流断过处理：把活着的单都查一遍
             bump(bad_frames_);
             warn("账户 %u 有一条推送看不懂，重新核对挂单：%s", a.config.account_id, e.what());
-            a.ready = false;
-            update_connected();
             return resume(a);
         }
         switch (ev.kind) {
@@ -754,7 +772,7 @@ private:
             return check_settings(a);
         case UserEvent::Kind::ListenKeyExpired:
             warn("账户 %u 的 listenKey 过期了", a.config.account_id);
-            return new_stream(a);
+            return replace_stream(a);
         case UserEvent::Kind::Other:
             return;
         }
@@ -988,27 +1006,34 @@ private:
     }
 
     // ---- 全撤 ----
-    // 逐个品种撤，再拉一次全部挂单确认真的空了，不空就接着撤。做完之前超过 1 秒，
-    // 或者有一步失败，就报场所不可用：恢复流程靠「两秒没动静」判断撤完了，不能让它误会。
+    // 逐个品种撤，再拉一次全部挂单确认真的空了，不空就接着撤。有一步失败就报场所不可用。
+    // 只是慢（品种多、网络远）不报：core 要等到快照才往下走，而撤完之前快照一直压着不回。
+    // 报了反而坏事，core 一看到不可用就从撤单重来，每次都慢就永远做不完。
+    //
+    // 同样是为了能做完，重复的 CancelAll 必须便宜：启动后第一次每个品种都撤，不靠任何列表；
+    // 之后只撤有我们活着的单的品种，其余的看核对那一步。
 
     void on_cancel_all(Account& a) {
-        for (auto& [id, o] : a.orders)
+        std::set<std::string> symbols;
+        for (auto& [id, o] : a.orders) {
             if (o.phase == Order::Phase::Sending)
                 drop_unsent(a, o, OrderStatus::Canceled);
-        if (a.sweeping) {
-            a.sweep_again = true;
-            return;
+            if (const auto in = instruments_.find(o.req.instrument_id);
+                !o.done() && in != instruments_.end())
+                symbols.insert(in->second.symbol);
         }
+        if (a.sweeping)
+            return; // 全撤开始之后的新单都压着没发，正在做的这一轮已经管到了
+        if (!std::exchange(a.swept, true))
+            for (const auto& in : cfg_.market.instruments)
+                symbols.insert(in.symbol);
         a.sweeping = true;
-        a.sweep_failed = a.sweep_again = false;
-        a.sweep_since = mono_now_ns();
-        std::vector<std::string> all;
-        for (const auto& in : cfg_.market.instruments)
-            all.push_back(in.symbol);
-        sweep(a, std::move(all));
+        sweep(a, {symbols.begin(), symbols.end()});
     }
 
     void sweep(Account& a, std::vector<std::string> list) {
+        if (list.empty())
+            return verify_sweep(a);
         struct Round {
             std::size_t left;
             bool failed = false;
@@ -1064,9 +1089,7 @@ private:
                 place(a, o);
         }
         update_connected();
-        if (a.sweep_again)
-            on_cancel_all(a);
-        else if (const auto id = std::exchange(a.pending_snapshot, std::nullopt))
+        if (const auto id = std::exchange(a.pending_snapshot, std::nullopt))
             on_snapshot(a, *id);
     }
 
@@ -1075,23 +1098,39 @@ private:
     void renew_countdowns(Account& a, std::int64_t now) {
         if (!a.started)
             return;
+        const std::int64_t quarter = std::chrono::nanoseconds(cfg_.countdown).count() / 4;
+        int stuck = 0;
         for (const auto& in : cfg_.market.instruments) {
             auto& c = a.countdowns[in.id];
-            if (c.in_flight || now < c.next)
+            if (c.in_flight) {
+                // 被 429、418 挡着的请求留在队里等解封，一直没有结果，下面的失败分支等不到它
+                if (now >= c.alarm) {
+                    c.alarm = now + quarter;
+                    bump(deadman_failures_);
+                    ++stuck;
+                }
+                continue;
+            }
+            if (now < c.next)
                 continue;
             c.in_flight = true;
-            client_->countdown(a.index, in.id, cfg_.countdown, [this, &a, &c, &in](Result<None> r) {
-                c.in_flight = false;
-                if (r.outcome == Outcome::Ok) {
-                    c.next = mono_now_ns() + std::chrono::nanoseconds(cfg_.countdown).count() / 4;
-                    return;
-                }
-                bump(deadman_failures_);
-                warn("账户 %u 的 %s 死人开关续期失败：%s", a.config.account_id, in.symbol.c_str(),
-                     r.error.c_str());
-                c.next = mono_now_ns() + kSec;
-            });
+            c.alarm = now + quarter;
+            client_->countdown(a.index, in.id, cfg_.countdown,
+                               [this, &a, &c, &in, quarter](Result<None> r) {
+                                   c.in_flight = false;
+                                   if (r.outcome == Outcome::Ok) {
+                                       c.next = mono_now_ns() + quarter;
+                                       return;
+                                   }
+                                   bump(deadman_failures_);
+                                   warn("账户 %u 的 %s 死人开关续期失败：%s", a.config.account_id,
+                                        in.symbol.c_str(), r.error.c_str());
+                                   c.next = mono_now_ns() + kSec;
+                               });
         }
+        if (stuck != 0)
+            warn("账户 %u 有 %d 个品种的死人开关续期一直没有结果，再续不上，挂单会被币安撤掉",
+                 a.config.account_id, stuck);
     }
 
     // ---- 订单状态 → 回报 ----
@@ -1143,7 +1182,7 @@ private:
                      .qty = info.qty};
             o.phase = Order::Phase::Sent;
             o.acked = true;
-            o.emitted = info.executed - (ev.trade ? ev.trade->qty : 0);
+            o.before = o.emitted = info.executed - (ev.trade ? ev.trade->qty : 0);
         }
         Order& o = it->second;
         fill_in(o, info);
@@ -1307,9 +1346,16 @@ private:
                             }
                             std::sort(r.value.begin(), r.value.end(),
                                       [](const Trade& x, const Trade& y) { return x.id < y.id; });
-                            for (const Trade& t : r.value)
-                                if (t.order_id == o.order_id)
+                            // 编号从小到大就是成交的先后，最前面的那些是接管之前的
+                            std::int64_t before = o.before;
+                            for (const Trade& t : r.value) {
+                                if (t.order_id != o.order_id)
+                                    continue;
+                                if (before > 0)
+                                    before -= t.qty;
+                                else
                                     on_trade(a, o, t);
+                            }
                             settle(a, o, RejectReason::None);
                             if (o.emitted < o.executed) // 成交列表比订单状态慢半拍
                                 return retry_check(a, id);

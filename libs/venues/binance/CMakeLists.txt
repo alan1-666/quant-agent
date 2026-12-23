@@ -6,7 +6,7 @@ target_link_libraries(quant_binance PUBLIC quant_gateway quant_core quant_net
     PRIVATE quant_options quant_md simdjson::simdjson nlohmann_json::nlohmann_json OpenSSL::Crypto)
 
 quant_test(binance_test test/parser_test.cpp test/client_test.cpp test/gateway_test.cpp
-    LIBS quant_binance nlohmann_json::nlohmann_json Boost::beast)
+    LIBS quant_binance quant_oms nlohmann_json::nlohmann_json Boost::beast)
 # 假服务和它用的流封装在 libs/net 里，是测试专用的。
 target_include_directories(binance_test PRIVATE ${CMAKE_SOURCE_DIR}/libs/net/test
     ${CMAKE_SOURCE_DIR}/libs/net/src)
