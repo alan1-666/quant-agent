@@ -196,9 +196,9 @@ std::int64_t price_fixed(const Int& p, const Instrument& i) {
 
 Bytes swap_data(const SwapParams& p) {
     const bool buy = p.side == Side::Buy;
-    // 两个函数的参数排列一样，只是后两个数的含义对调：买入是 (买到, 最多付)，卖出是 (卖出,
-    // 最少收)。 最后一个是价格上限，填 0
-    // 表示不设：设了它，合约会只成交一部分，而我们要么全成要么不成。
+    // 两个函数的参数排列一样，只是后两个数的含义对调：
+    // 买入是 (买到, 最多付)，卖出是 (卖出, 最少收)。
+    // 最后一个是价格上限，填 0 表示不设：设了它，合约会只成交一部分，而我们要么全成要么不成。
     const std::string tuple = "((address,address,uint24,address,uint256,uint256,uint160))";
     const Bytes inner = evm::encode_call(
         (buy ? "exactOutputSingle" : "exactInputSingle") + tuple,

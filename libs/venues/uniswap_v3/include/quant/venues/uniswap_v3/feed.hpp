@@ -50,9 +50,8 @@ public:
     Request request() const;
 
     // 解析一份响应，得到的消息追加到 out。
-    // 内容不对抛
-    // NodeError：进度不变，换个节点重问就行。连着几次都不行，可能是漏了事件或者链回滚了， 调 reset
-    // 从头对。抛出之前可能已经往 out 里放了消息，那些都是有效的。
+    // 内容不对抛 NodeError：进度不变，换个节点重问就行。抛出之前可能已经往 out 里放了消息，
+    // 那些都是有效的。连着几次都不行，可能是漏了事件或者链回滚了，调 reset 从头对。
     void on_frame(std::int64_t recv_ts, std::string_view body, std::vector<core::Msg>& out);
 
     // 丢掉进度，从还没给出去的那一分钟之前重新开始。给过的 K 线不会再给，但会核对内容。
