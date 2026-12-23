@@ -131,18 +131,21 @@ const Replayed& replayed() {
     }();
     return r;
 }
+template <class Book> quant::mdbench::DepthBooks<Book> empty_books() {
+    return {replayed().instruments, [](const auto&) {
+                if constexpr (std::is_same_v<Book, LadderBook>)
+                    return LadderBook(1); // 不能用品种的最小价格变动，见 depth_books.cpp
+                else
+                    return Book{};
+            }};
+}
 template <class Book> void RealUpdate(benchmark::State& state) {
     const Replayed& r = replayed();
     if (r.levels == 0)
         return state.SkipWithError("录制太短，没有一刻是全部品种都同步着的");
     for (auto _ : state) {
         state.PauseTiming();
-        quant::mdbench::DepthBooks<Book> books(r.instruments, [](const auto&) {
-            if constexpr (std::is_same_v<Book, LadderBook>)
-                return LadderBook(1); // 不能用品种的最小价格变动，见 depth_books.cpp
-            else
-                return Book{};
-        });
+        auto books = empty_books<Book>();
         for (std::size_t i = 0; i < r.warm; ++i)
             apply(books, r.frames[i]);
         state.ResumeTiming();
@@ -153,6 +156,24 @@ template <class Book> void RealUpdate(benchmark::State& state) {
     }
     state.SetItemsProcessed(state.iterations() * r.levels);
 }
+
+// 录制结束时的真实盘口，每个品种取一次前 20 档。
+template <class Book> void RealTop20(benchmark::State& state) {
+    auto books = empty_books<Book>();
+    for (const auto& f : replayed().frames)
+        apply(books, f);
+    std::vector<Level> out;
+    for (auto _ : state)
+        for (std::size_t i = 0; i < books.size(); ++i) {
+            books.book(i).top(Side::Buy, 20, out);
+            benchmark::DoNotOptimize(out.data());
+            benchmark::ClobberMemory();
+        }
+    state.SetItemsProcessed(state.iterations() * static_cast<std::int64_t>(books.size()));
+}
+BENCHMARK(RealTop20<MapBook>);
+BENCHMARK(RealTop20<VectorBook>);
+BENCHMARK(RealTop20<LadderBook>);
 
 // 装一份快照：每边 1000 档。币安给的是从最优往外排，参数 1 是反过来、从最远往里装。
 template <class Book> void Snapshot(benchmark::State& state) {

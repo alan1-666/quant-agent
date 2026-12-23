@@ -20,9 +20,10 @@ out=$(mkdir -p "${1:-build/bench-results}" && cd "${1:-build/bench-results}" && 
 dir=${QUANT_BENCH_DIR:-apps/mdbench/test/fixtures}
 repeat=${QUANT_BENCH_REPEAT:-3}
 
-cmake --preset release >/dev/null
+cmake --preset release >/dev/null 2>&1
 cmake --build --preset release --target spsc_bench idle_bench book_bench json_bench mdbench | tail -1
 bin=build/release
+cxx=$(sed -n 's/^CMAKE_CXX_COMPILER:[A-Z]*=//p' $bin/CMakeCache.txt)
 
 {
     echo "日期：$(date -u +%Y-%m-%dT%H:%MZ)"
@@ -36,7 +37,7 @@ bin=build/release
     else
         echo "CPU：$(sysctl -n machdep.cpu.brand_string)，$(sysctl -n hw.ncpu) 核"
     fi
-    echo "编译器：$(sed -n 's/^CMAKE_CXX_COMPILER:[A-Z]*=//p' $bin/CMakeCache.txt | xargs -I{} {} --version | head -1)"
+    echo "编译器：$("$cxx" --version | head -1)"
     echo "绑核：${QUANT_BENCH_CPUS:-没有}"
     echo "开始时的负载：$(uptime | sed 's/.*load average[s]*: //')"
 } | tee "$out/env.txt"
