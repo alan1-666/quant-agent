@@ -1,0 +1,42 @@
+{
+  "state_dir": "/var/lib/quant-guard",
+  "port": 8089,
+  "trader_port": 8088,
+  "interval_seconds": 5,
+  "refdata": "/opt/quant/data/refdata.json",
+  "accounts": [
+    {
+      "account_id": 101,
+      "venue": "binance_um",
+      "symbols": ["BTCUSDT", "ETHUSDT"],
+      "max_exposure": "3000",
+      "day_loss": "0.05",
+      "price_band": "0.005",
+      "price_band_max": "0.05",
+      "options": {"network": "mainnet"},
+      "gateway": {"credentials_file": "/etc/quant/secrets/guard-binance.json"}
+    },
+    {
+      "account_id": 201,
+      "venue": "hyperliquid",
+      "symbols": ["BTC", "ETH"],
+      "max_exposure": "3000",
+      "options": {"network": "mainnet", "weight_per_minute": 400},
+      "gateway": {
+        "credentials_file": "/etc/quant/secrets/guard-hyperliquid.json",
+        "master": "0x0000000000000000000000000000000000000001"
+      }
+    },
+    {
+      "account_id": 301,
+      "venue": "uniswap_v3_arb",
+      "symbols": ["WETHUSDC_500"],
+      "max_exposure": "2000",
+      "options": {
+        "nodes_file": "/etc/quant/secrets/guard-nodes.json",
+        "max_funds": "2000"
+      },
+      "gateway": {"credentials_file": "/etc/quant/secrets/guard-uniswap.json"}
+    }
+  ]
+}
