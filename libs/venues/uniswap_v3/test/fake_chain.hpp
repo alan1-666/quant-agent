@@ -551,7 +551,7 @@ struct FakeNode {
         if (method == "eth_getTransactionReceipt") {
             auto it = chain.receipts.find(params[0].get<std::string>());
             if (it == chain.receipts.end() || hide_receipts ||
-                int_of(it->second["blockNumber"].get<std::string>()) > latest)
+                (lag > 0 && int_of(it->second["blockNumber"].get<std::string>()) > latest))
                 return nullptr;
             return it->second;
         }

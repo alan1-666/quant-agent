@@ -585,6 +585,7 @@ TEST_F(ClientTest, AbsurdReceiptsAreNodeErrors) {
     const auto spoil = std::vector<std::function<void(json&)>>{
         [&](json& r) { r["effectiveGasPrice"] = "0x" + f; },
         [&](json& r) { r["effectiveGasPrice"] = "0x3b9aca00"; }, // 1 gwei，比我们签的上限高
+        // 信了这个块高，以后所有节点都会被当成落后
         [&](json& r) { r["blockNumber"] = "0xffffffffffffff"; },
         [&](json& r) { // 付出的 USDC 接近 2^127
             std::string data = r["logs"][0]["data"];
@@ -748,6 +749,36 @@ TEST_F(ClientTest, ExpiryNeedsBothClocks) {
     chain.min_tip = 0;
     finish(done);
     EXPECT_EQ(result().status, OrderStatus::Filled);
+}
+
+// 节点的钟快一点还能用，但死人开关不能跟着往后放。
+TEST_F(ClientTest, DeadlineFollowsTheSlowerClock) {
+    chain.wallet(me).allowance[kUsdc] = 1'000'000'000;
+    chain.min_tip = 1'000;
+    a.ahead_s = 10;
+    auto done = spawn(c().execute(order(Side::Buy), report()));
+    ASSERT_TRUE(run_until([&] { return !chain.mempool.empty(); }));
+    EXPECT_LE(int_of(ByteView(chain.mempool[0].data).subspan(4, 32)),
+              Int(core::utc_now_ns() / 1'000'000'000 + config.deadline_s));
+    chain.min_tip = 0;
+    finish(done);
+    EXPECT_EQ(result().status, OrderStatus::Filled);
+}
+
+// 有一个节点一直停在老地方：它说的「还没过期」不算数，不然这张单永远没有结论。
+TEST_F(ClientTest, NodeStuckInThePastDoesNotBlockExpiry) {
+    config.nodes.push_back(url(*server_b));
+    config.deadline_s = 2;
+    config.resend_after_ms = 100'000;
+    chain.wallet(me).allowance[kUsdc] = 1'000'000'000;
+    const std::uint64_t stuck = chain.head().number;
+    b.before = [&](const std::string&) { b.lag = chain.head().number - stuck; };
+    execute(order(Side::Buy));
+    EXPECT_EQ(result().status, OrderStatus::Filled);
+    chain.min_tip = 1'000;
+    execute(order(Side::Buy));
+    EXPECT_EQ(result().status, OrderStatus::Canceled);
+    EXPECT_GT(b.requests, 5);
 }
 
 // 在截止时间前最后一刻上了链，而节点的 nonce 和回执慢一拍：看一次就下结论会丢掉这笔成交。

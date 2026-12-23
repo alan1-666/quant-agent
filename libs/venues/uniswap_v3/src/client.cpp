@@ -495,6 +495,7 @@ struct Client::Impl {
             o.kind = Outcome::Kind::Dropped;
             of = &*old;
         }
+        // 正好在两个回答之间上链也会这样，再问一次就好
         if (o.receipt.block > head.number)
             throw NodeError("回执里的块比链头还新");
         if (o.receipt.gas_wei > Int(of->gas_limit) * a->max_fee)

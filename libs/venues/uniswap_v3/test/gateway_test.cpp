@@ -399,6 +399,7 @@ TEST_F(GatewayTest, CancelAllStopsTheOrderBeingPrepared) {
 // 排队排过了截止时间的单不再做：行情早就变了。
 TEST_F(GatewayTest, OrdersQueuedTooLongAreRejected) {
     config.deadline_s = 2;
+    chain.mine(); // 开头的历史停在十秒前，截止时间会跟着算早
     start();
     snapshot(1, 1);
     chain.min_tip = 1'000;
