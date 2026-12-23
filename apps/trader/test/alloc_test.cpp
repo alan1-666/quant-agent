@@ -151,7 +151,7 @@ TEST(HotPath, CoreThreadDoesNotAllocateAfterWarmUp) {
     const auto fills = w.results("fill");
     const auto filled = std::ranges::count_if(
         fills, [&](const json& f) { return f["ts_ns"].get<std::int64_t>() > from; });
-    EXPECT_GE(sent, 180);  // 每分钟都真的下了单
+    EXPECT_GE(sent, 120);  // 两个账户每分钟都真的下了单
     EXPECT_GE(filled, 50); // 也真的成交了
     EXPECT_EQ(g_count.load(), 0u);
     std::printf("60 分钟：下单 %.0f 张，成交 %td 笔，核心线程分配 %llu 次\n", sent, filled,

@@ -59,6 +59,7 @@ CoreEngine::CoreEngine(const Config& config, const SavedState& saved, std::int64
     for (const auto& [key, cause] : saved.circuits)
         desk_.circuits().escalate(key.second, cause, boot_ns);
     desk_.circuits().take_events(); // 上次就报过了
+    commands_.reserve(64);          // 几个账户碰巧同时出命令时也不用再要内存
 }
 
 void CoreEngine::on(const Msg& msg, const AccountSpec* spec) {
@@ -84,6 +85,7 @@ LineWriter::LineWriter(const std::string& path)
     : path_(path), fd_(::open(path.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600)) {
     if (fd_ < 0)
         throw std::runtime_error("打不开 " + path + "：" + std::system_category().message(errno));
+    buffer_.reserve(16 * 1024); // 一个 Tick 之内的几十行
 }
 
 LineWriter::~LineWriter() {

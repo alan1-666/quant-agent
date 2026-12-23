@@ -98,6 +98,7 @@ Trader::Trader(Config config, Clock clock, Factory factory)
         std::max(saved_.start_sec + 1, static_cast<std::uint32_t>(boot_ns_ / kSecondNs));
     saved_.start_sec = last_start_sec_;
     save_state(config_.state_dir + "/state.json", saved_);
+    live_orders_.reserve(256);
 
     for (const auto& settings : config_.venues) {
         auto v = std::make_unique<Venue>();
