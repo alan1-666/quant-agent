@@ -3,7 +3,8 @@
 // 真网关的端到端测试：交易进程的线程、真的网关、真的 .wasm、一个实盘账户，只有交易所是本机假的。
 //
 // 真网关自己看系统时间，所以这里的时钟是真的，不能一步步拨。假交易所跑在测试线程上，
-// 等待都用 until：它一边转交易所的事件循环、推行情，一边看条件，不睡固定时间。
+// 等一件事发生都用 until：它一边转交易所的事件循环、推行情，一边看条件，不睡固定时间。
+// pump（固定时长）只用在两种地方：证明这段时间里什么都没有发生；让一件事慢到超过某个时限。
 // 要等「下一根收盘线」时，把交易所的钟拨到快要整分钟（或整点），不用真等一分钟。
 
 #include <chrono>
@@ -115,6 +116,27 @@ struct LiveWorld : World {
             n += f["side"].get<std::int64_t>() * f["qty"].get<std::int64_t>();
         }
         return n;
+    }
+
+    // 补历史预热：第一根实时线（live_ns 收盘）之前，策略已经按顺序看过 history_minutes 分钟，
+    // 一分钟不缺，价格都对。进程退出以后再看。
+    void warmed_up(std::int64_t live_ns, double low, double high) const {
+        std::vector<std::int64_t> history;
+        for (const auto& c : calls()) {
+            if (c.head.now_ns >= live_ns)
+                break;
+            history.push_back(c.head.now_ns);
+            ASSERT_EQ(c.bars.size(), 1u);
+            EXPECT_EQ(c.bars[0].instrument_id, instrument_);
+            EXPECT_EQ(c.bars[0].open_time_ns, c.head.now_ns - kMinuteNs);
+            EXPECT_GE(c.bars[0].close, low);
+            EXPECT_LE(c.bars[0].close, high);
+        }
+        const auto wanted = config["history_minutes"].get<std::size_t>();
+        ASSERT_EQ(history.size(), wanted);
+        for (std::size_t i = 0; i < wanted; ++i)
+            EXPECT_EQ(history[i], live_ns - static_cast<std::int64_t>(wanted - i) * kMinuteNs);
+        EXPECT_TRUE(events("short_history").empty());
     }
 
     std::uint32_t instrument_ = 1;

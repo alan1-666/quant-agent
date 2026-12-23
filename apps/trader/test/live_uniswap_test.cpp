@@ -82,13 +82,14 @@ protected:
     const evm::Address me = evm::PrivateKey::from_hex(wallet_key()).address();
 
     void SetUp() override { build(); }
-    void build(const fs::path& where = {}) {
+    void build(const fs::path& where = {},
+               unsigned __int128 liquidity = static_cast<unsigned __int128>(1) << 60) {
         server.reset();
         w.emplace(where);
         chain.emplace();
         node.emplace(*chain);
         const std::int64_t now = core::utc_now_ns() / kSecondNs;
-        chain->genesis(now - 2'400, chain_test::kSqrtPrice);
+        chain->genesis(now - 2'400, chain_test::kSqrtPrice, liquidity);
         chain->foreign_swap(true, 5); // 历史第一根的开盘价从这里来
         FakeChain::Wallet& mine = chain->wallet(me);
         mine.eth = Int(1) << 57;
@@ -130,7 +131,10 @@ protected:
 // 交易在途时节点断了，断线期间上了链。恢复以后要认出这笔成交，再平掉。
 TEST_F(LiveUniswap, FillsDuringAnOutageAreRecoveredThenFlattened) {
     w->start();
+    const Int eth_before = chain->wallet(me).eth;
     start_and_wait_for_a_transaction(); // 第一笔是授权，跟着才是兑换
+    // 等到目标说明刚过整分钟，就是第一根实时线的收盘
+    const std::int64_t live = core::utc_now_ns() / kMinuteNs * kMinuteNs;
     w->until([&] { return nonce() == 1 && !chain->mempool.empty(); }, "授权上链，兑换发出");
     chain->frozen = me;
     if (chain->mempool.empty()) // 刚好在冻结之前上链了
@@ -152,11 +156,48 @@ TEST_F(LiveUniswap, FillsDuringAnOutageAreRecoveredThenFlattened) {
              std::chrono::seconds(10)); // 不等重试
     w->stop();
     EXPECT_EQ(w->filled(), -2'000); // 一开始就有的 0.2 个也平掉了
-    for (const auto& f : w->results("fill"))
-        EXPECT_GT(std::stod(f["fee"].is_string() ? f["fee"].get<std::string>()
-                                                 : std::to_string(f["fee"].get<std::int64_t>())),
-                  0); // 池子的费用加 gas
+    // 手续费减去池子收的 0.05%，剩下的正好是钱包里少掉的 ETH：授权和兑换的 gas 都在里面
+    double gas = 0, price = 0;
+    for (const auto& f : w->results("fill")) {
+        const double side = f["side"], notional = f["price"].get<double>() * f["qty"].get<double>();
+        gas += f["fee"].get<double>() - notional * 0.0005 / (side > 0 ? 0.9995 : 1);
+        price = f["price"].get<double>() / 1e4;
+    }
+    const Int spent = eth_before - chain->wallet(me).eth;
+    EXPECT_GE(spent, Int(4 * chain->gas_used) * chain->head().base_fee); // 两次授权，两次兑换
+    const double expected = static_cast<double>(spent) / 1e18 * price;   // 美元
+    EXPECT_NEAR(gas / 1e8, expected, expected * 0.02);
+    w->warmed_up(live, 1'500, 1'530);
     EXPECT_GT(w->check_replays(), 0u);
+}
+
+// 熔断平仓撞上三件麻烦事：开仓单还在途；池子太薄，这一笔的冲击超过平时的上限；链很慢，
+// 授权压了二十多秒。哪一件都不该让平仓多等一轮重试（一分钟）。
+TEST_F(LiveUniswap, FlattenIsNotHeldUpByAnythingItCanGetPast) {
+    // 卖 0.2 个推动价格约 0.6%，上限是 0.5%。加仓的 0.15 个不到 0.5%，发得出去
+    build({}, static_cast<unsigned __int128>(2'600'000) * 1'000'000'000);
+    chain->frozen = me;
+    w->start();
+    start_and_wait_for_a_transaction();
+    ASSERT_EQ(w->cmd("flatten", "account:101").status, 200u);
+    w->until([&] { return w->account(101)["state"] == "flatten"; }, "开始平仓");
+    EXPECT_EQ(nonce(), 0u);
+
+    chain->frozen.reset(); // 开仓的授权上链，兑换已经撤了；平仓马上开始，先授权
+    w->until([&] { return nonce() == 1 && !chain->mempool.empty(); }, "平仓的授权",
+             std::chrono::seconds(10));
+    chain->frozen = me;
+    w->pump(std::chrono::seconds(21)); // 比挂单的 20 秒期限长：这个期限不管吃单
+    EXPECT_EQ(held(), 2'000);
+    ASSERT_FALSE(chain->mempool.empty());
+    chain->frozen.reset();
+    w->until([&] { return held() == 0 && position() == "0.0000"; }, "平仓",
+             std::chrono::seconds(10));
+    // 一张开仓、一张平仓，没有自己撤掉重来
+    EXPECT_EQ(w->metric_of("quant_trader_orders_total{account=\"101\",strategy=\"3\"}"), 2);
+    w->stop();
+    EXPECT_EQ(w->filled(), -2'000);
+    w->check_replays();
 }
 
 // 交易发出去、还没上链时被杀，重启时它还没上链。要等它有了结果再接管，不能再买一遍。
@@ -168,8 +209,7 @@ TEST_F(LiveUniswap, KilledWithATransactionInFlight) {
     const pid_t child = start_live_child("Uniswap", *w);
     w->until([&] { return node->count["eth_getBalance"] > 0; }, "子进程读了钱包");
     w->until([&] { return !chain->mempool.empty(); }, "发出一笔交易", std::chrono::seconds(90));
-    w->pump(std::chrono::milliseconds(200));
-    kill_child(child);
+    kill_child(child); // 交易一到节点就杀：先记流水再发，它不会忘掉这一笔
 
     w->start();
     w->pump(std::chrono::seconds(4));

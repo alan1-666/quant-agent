@@ -145,6 +145,7 @@ TEST_F(LiveHyperliquid, RecoversTradesReconcilesAndFlattens) {
                                         {"cloid", "0x0000000000000000000000000000004d"}}},
                                       {"status", "open"},
                                       {"statusTimestamp", ex->chain_ms}});
+    const std::int64_t live = (ex->chain_ms / 60'000 + 1) * kMinuteNs; // 第一根实时线的收盘
     w->start();
     w->recovered();
     EXPECT_EQ(ex->users[user].orders[0]["status"], "canceled");
@@ -168,13 +169,19 @@ TEST_F(LiveHyperliquid, RecoversTradesReconcilesAndFlattens) {
     w->stop();
     EXPECT_EQ(w->filled(), -1'000); // 一开始就有的 0.01 个也平掉了
     EXPECT_EQ(w->results("fill").size(), ex->users[user].fills.size());
+    w->warmed_up(live, 40'000, 50'000);
     EXPECT_GT(w->check_replays(), 0u);
 }
 
 TEST_F(LiveHyperliquid, FillsDuringAnOutageAreRecovered) {
     w->start();
     w->until([&] { return open_order() != nullptr; }, "挂单");
-    w->pump(std::chrono::milliseconds(300)); // 让下单的回答先回去
+    w->until(
+        [&] {
+            return w->metric_of("quant_gateway_order_round_trip_seconds_count{"
+                                "venue=\"hyperliquid\"}") >= 1;
+        },
+        "下单的回答");
     ex->hook = [](const auto&) { return FakeExchange::Reply{.drop = true}; };
     ex->deny = [](const std::string&) { return true; };
     ex->drop("userFills", user);
@@ -205,7 +212,7 @@ TEST_F(LiveHyperliquid, KilledWithARestingOrder) {
     const pid_t child = start_live_child("Hyperliquid", *w);
     w->until([&] { return open_order() != nullptr; }, "子进程挂单");
     fill(300);
-    w->pump(std::chrono::milliseconds(200));
+    w->until([&] { return w->filled() == 300; }, "子进程把成交记进结果文件");
     kill_child(child);
     fill(400);
     const std::string old = id_of(*open_order());

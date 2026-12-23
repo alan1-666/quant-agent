@@ -220,7 +220,7 @@ TEST_F(LiveBinance, KilledWithARestingOrder) {
     const pid_t child = start_live_child("Binance", *w);
     w->until([&] { return open_order() != nullptr; }, "子进程挂单");
     ex->fill(*open_order(), 700);
-    w->pump(std::chrono::milliseconds(200));
+    w->until([&] { return w->filled() == 700; }, "子进程把成交记进结果文件");
     kill_child(child);
     ex->fill(*open_order(), 900);
     const std::string old = open_order()->cl_id;
