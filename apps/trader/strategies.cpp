@@ -15,7 +15,9 @@ using nlohmann::json;
 
 namespace {
 constexpr const char* kThread = "strategy";
-constexpr std::int64_t kHistoryWaitNs = 120 * kSecondNs; // 历史线最多等这么久
+constexpr std::int64_t kHistoryWaitNs = 120 * kSecondNs; // 补的线最多等这么久
+// 结算的费率最多等这么久。要小于一分钟：1 分钟线的策略，目标再晚核心线程就不收了
+constexpr std::int64_t kFundingWaitNs = 45 * kSecondNs;
 
 std::string scope_of(std::uint32_t strategy) {
     return scope_name(AdminCmd::Scope::Strategy, strategy);
@@ -96,20 +98,8 @@ void Strategies::scan(std::int64_t now) {
     for (auto& [id, s] : running_) {
         if (s.state == State::Retiring)
             continue;
-        if (std::ranges::find(names, s.name) == names.end()) {
+        if (std::ranges::find(names, s.name) == names.end())
             retire(s, now, "目录没有了");
-        } else if (s.expires_at_ns > 0 && now >= s.expires_at_ns) {
-            try {
-                approval::record_demotion(config_.strategies_dir, id, now);
-            } catch (const std::exception& e) {
-                // 过期的签名本来就用不了，记不下来不影响安全，但要让人知道
-                events_.add(kThread, {.ts = now,
-                                      .kind = "demotion_not_recorded",
-                                      .scope = scope_of(id),
-                                      .detail = {{"why", e.what()}}});
-            }
-            retire(s, now, "签名过期");
-        }
     }
     // 上次退出时还在用的账户，要么由同一个策略接着跑，要么建回来平仓下线。先看清单，再看实际
     // 装没装上：清单说接着跑、模块却装不上的，在第二遍处理。
@@ -129,6 +119,21 @@ void Strategies::scan(std::int64_t now) {
             adopt_orphan(o, now);
     for (const auto& name : names)
         consider(name, now);
+    // 过没过期，要等上面重新读过一遍才知道：续签可能就是这一分钟里同步过来的。拿旧的判，
+    // 会平掉一个刚批准的策略，还把新签名一起作废
+    for (auto& [id, s] : running_)
+        if (s.state != State::Retiring && s.expires_at_ns > 0 && now >= s.expires_at_ns) {
+            try {
+                approval::record_demotion(config_.strategies_dir, id, now);
+            } catch (const std::exception& e) {
+                // 过期的签名本来就用不了，记不下来不影响安全，但要让人知道
+                events_.add(kThread, {.ts = now,
+                                      .kind = "demotion_not_recorded",
+                                      .scope = scope_of(id),
+                                      .detail = {{"why", e.what()}}});
+            }
+            retire(s, now, "签名过期");
+        }
     for (const auto& o : std::exchange(orphans_, {}))
         adopt_orphan(o, now);
 }
@@ -166,7 +171,7 @@ void Strategies::consider(const std::string& name, std::int64_t now) {
                          .leverage_bp = m.leverage_bp,
                          .bar_minutes = 0,
                          .instruments = m.instruments};
-        const approval::Mode mode = policy_.accounts.at(m.account_id);
+        // 不用比模式：一个账户是模拟还是实盘由本机配置定死，清单和它对不上，上面 load 就不收
         if (auto it = running_.find(m.strategy_id); it != running_.end()) {
             Instance& s = it->second;
             if (s.state == State::Retiring)
@@ -181,7 +186,7 @@ void Strategies::consider(const std::string& name, std::int64_t now) {
                                           .leverage_bp = s.spec.leverage_bp,
                                           .bar_minutes = s.spec.bar_minutes,
                                           .instruments = same};
-            if (spec == now_running && mode == s.mode && m.sha256 == s.sha256)
+            if (spec == now_running && m.sha256 == s.sha256)
                 s.expires_at_ns = m.expires_at_ns; // 只是续签
             else
                 retire(s, now, "清单变了，平仓以后按新的加载");
@@ -201,7 +206,6 @@ void Strategies::consider(const std::string& name, std::int64_t now) {
         s.sha256 = m.sha256;
         s.wasm = std::move(m.wasm);
         s.expires_at_ns = m.expires_at_ns;
-        s.mode = mode;
         open_module(s, now);
         auto listed = s.spec.instruments, declared = s.host->spec().instruments;
         std::ranges::sort(listed);
@@ -228,7 +232,10 @@ void Strategies::consider(const std::string& name, std::int64_t now) {
                               .kind = "strategy_loaded",
                               .scope = scope_of(placed.spec.strategy_id),
                               .detail = {{"account_id", placed.spec.account_id},
-                                         {"mode", mode == approval::Mode::Live ? "live" : "paper"},
+                                         {"mode", policy_.accounts.at(placed.spec.account_id) ==
+                                                          approval::Mode::Live
+                                                      ? "live"
+                                                      : "paper"},
                                          {"sha256", placed.sha256},
                                          {"disabled", placed.state == State::Stopped}}});
     } catch (const std::exception& e) {
@@ -257,7 +264,7 @@ void Strategies::open_module(Instance& s, std::int64_t now) {
                                                    s.spec.strategy_id, s.wasm);
     s.host->set_input_log(s.log.get());
     s.created_ns = now;
-    s.cursor_ns = s.warm_until_ns = 0;
+    s.cursor_ns = s.warm_until_ns = s.owed_since_ns = 0;
     s.warm_minutes = 0;
 }
 
@@ -334,11 +341,36 @@ void Strategies::on_market(const Stamped& m, std::int64_t now) {
                                   .detail = {{"open_time_ns", k->open_time_ns}}});
             return;
         }
+        // 等过了、已经不带它算过那一分钟了。策略看到的和回测会不一样，要让人知道
+        bool too_late = false;
+        std::int64_t keep_from = k->open_time_ns - config_.history_minutes * kMinuteNs;
+        for (const auto& [id, r] : running_) {
+            const auto& ids = r.spec.instruments;
+            if (r.state != State::Running || r.cursor_ns == 0 ||
+                std::ranges::find(ids, k->instrument_id) == ids.end())
+                continue;
+            too_late |= k->open_time_ns < r.cursor_ns;
+            keep_from = std::min(keep_from, r.cursor_ns); // 断线很久，补的比要留的还多
+        }
+        if (too_late && !s.too_late) // 连着好几根都晚，只说一次
+            events_.add(kThread, {.ts = now,
+                                  .kind = "bar_too_late",
+                                  .scope = "instrument:" + std::to_string(k->instrument_id),
+                                  .detail = {{"open_time_ns", k->open_time_ns}}});
+        s.too_late = too_late;
         s.bars.push_back({*k, now, m.mono_ns});
-        while (s.bars.front().k.open_time_ns <
-               s.bars.back().k.open_time_ns - config_.history_minutes * kMinuteNs)
+        while (s.bars.front().k.open_time_ns < keep_from)
             s.bars.pop_front();
-    } else if (auto* f = std::get_if<Funding>(&m.msg); f && f->settled) {
+    } else if (auto* f = std::get_if<Funding>(&m.msg); f && !f->settled) {
+        Series& s = series_[f->instrument_id];
+        if (f->next_ns > 0 && f->next_ns != s.next_ns) {
+            // 一到点，预测值就换成再下一次的，而这一次的结果还没来，要记着等。
+            // 没到点就变了，是交易所改了时间
+            if (s.next_ns > 0 && f->recv_ts >= s.next_ns - kSecondNs)
+                s.due_ns = s.next_ns;
+            s.next_ns = f->next_ns;
+        }
+    } else if (f) {
         auto& rates = series_[f->instrument_id].rates;
         if (rates.empty() || f->next_ns > rates.back().first)
             rates.emplace_back(f->next_ns, f->rate);
@@ -358,16 +390,19 @@ bool Strategies::step(std::int64_t now) {
         worked = true;
     }
     // 没有新的线时也要看一眼：在等的那根可能等够时间了
-    for (auto& [id, s] : running_)
-        if (s.state == State::Running)
-            while (s.state == State::Running && pump(s, now))
-                worked = true;
+    for (auto& [id, s] : running_) {
+        while (s.state == State::Running && pump(s, now))
+            worked = true;
+        if (s.state == State::Running && s.owed_since_ns > 0 && now - s.cursor_ns < 2 * kMinuteNs)
+            caught_up(s, now);
+    }
     return worked;
 }
 
 // 找下一分钟，够齐了就调用。返回有没有调用。约定和 apps/backtest/engine.cpp 一样：
 //   某个品种这一分钟没有线，就不放进去，别的照常；全都没有的分钟跳过。
 // 不同的是回测知道「没有」，这里只能等：一根线到了以后，再等 bar_wait 别的品种还没来，就当它没有。
+// 断线后补的线，各个品种补完的先后能差很多，等得更久。
 bool Strategies::pump(Instance& s, std::int64_t now) {
     const auto& instruments = s.host->instruments();
     if (s.warm_until_ns == 0) {
@@ -394,27 +429,71 @@ bool Strategies::pump(Instance& s, std::int64_t now) {
     }
     if (open_time == INT64_MAX)
         return false;
-    if (!complete) {
-        for (const auto& i : instruments) {
-            const auto& bars = series_[i.id].bars;
-            auto it = std::ranges::lower_bound(bars, open_time, {},
-                                               [](const Bar& b) { return b.k.open_time_ns; });
-            if (it != bars.end() && it->k.open_time_ns == open_time)
-                first_arrival = std::min(first_arrival, it->arrived_ns);
+    bool backfill = false;
+    for (const auto& i : instruments)
+        if (const Bar* b = bar_at(i.id, open_time)) {
+            first_arrival = std::min(first_arrival, b->arrived_ns);
+            backfill |= b->k.backfill != 0;
         }
-        if (now < first_arrival + config_.bar_wait_ns)
-            return false;
-    }
+    if (!complete && now < first_arrival + (backfill ? kHistoryWaitNs : config_.bar_wait_ns))
+        return false;
+    if (wait_for_funding(s, open_time, first_arrival, now))
+        return false;
     run(s, open_time, now);
     return true;
+}
+
+const Strategies::Bar* Strategies::bar_at(std::uint32_t id, std::int64_t open_time) {
+    const auto& bars = series_[id].bars;
+    auto it = std::ranges::lower_bound(bars, open_time, {},
+                                       [](const Bar& b) { return b.k.open_time_ns; });
+    return it != bars.end() && it->k.open_time_ns == open_time ? &*it : nullptr;
+}
+
+// 收盘正好在结算时刻（或之后）的线，要带上刚结的费率，回测就是这么算的。可是交易所的结算结果要过
+// 几秒才查得到，比线晚。返回还要不要等。
+bool Strategies::wait_for_funding(const Instance& s, std::int64_t open_time,
+                                  std::int64_t first_arrival, std::int64_t now) {
+    const std::int64_t close = open_time + kMinuteNs;
+    for (const auto& i : s.host->instruments()) {
+        Series& x = series_[i.id];
+        const std::int64_t due = x.next_ns > 0 && close >= x.next_ns ? x.next_ns : x.due_ns;
+        const std::int64_t known =
+            std::max(x.gave_up_ns, x.rates.empty() ? 0 : x.rates.back().first);
+        if (due <= known || close < due || !bar_at(i.id, open_time))
+            continue;
+        if (now < first_arrival + kFundingWaitNs)
+            return true;
+        x.gave_up_ns = due;
+        events_.add(kThread, {.ts = now,
+                              .kind = "funding_late",
+                              .scope = "instrument:" + std::to_string(i.id),
+                              .detail = {{"due_ns", due},
+                                         {"why", "等不到这次结算的费率，先用上一次的调用策略"}}});
+    }
+    return false;
+}
+
+// 断线期间的线都补完了。那时候的目标核心线程嫌晚没有执行，而策略不会再说一遍，
+// 所以告诉它：可以按最后一次说的来了。
+void Strategies::caught_up(Instance& s, std::int64_t now) {
+    status(s.spec.strategy_id, StrategyStatus::State::Loaded, now);
+    if (now - s.owed_since_ns > s.spec.bar_minutes * kMinuteNs)
+        events_.add(kThread, {.ts = now,
+                              .kind = "strategy_caught_up",
+                              .scope = scope_of(s.spec.strategy_id),
+                              .detail = {{"late_since_ns", s.owed_since_ns},
+                                         {"why", "补回来的线给出的目标太晚，没有逐个执行，"
+                                                 "现在按最后一次说的调整"}}});
+    s.owed_since_ns = 0;
 }
 
 void Strategies::run(Instance& s, std::int64_t open_time, std::int64_t now) {
     const std::int64_t close = open_time + kMinuteNs;
     s.cursor_ns = close;
-    // 断线很久才补回来的线，核心线程反正不收它的目标（晚于一根 K 线的周期），也按预热算
-    const bool warmup = close <= s.warm_until_ns || now - close > s.spec.bar_minutes * kMinuteNs;
-    if (close <= s.warm_until_ns)
+    // 断线后补回来的线不算预热：策略给的目标虽然晚了，也是它现在要的样子，照样发给核心线程
+    const bool warmup = close <= s.warm_until_ns;
+    if (warmup)
         ++s.warm_minutes;
     else if (s.warm_minutes != SIZE_MAX) {
         const std::size_t need = std::size_t{s.host->spec().warmup_bars} * s.spec.bar_minutes;
@@ -433,12 +512,11 @@ void Strategies::run(Instance& s, std::int64_t open_time, std::int64_t now) {
         for (std::size_t k = 0; k < instruments.size(); ++k) {
             const std::uint32_t id = instruments[k].id;
             const Series& series = series_[id];
-            auto it = std::ranges::lower_bound(series.bars, open_time, {},
-                                               [](const Bar& b) { return b.k.open_time_ns; });
-            if (it == series.bars.end() || it->k.open_time_ns != open_time)
+            const Bar* bar = bar_at(id, open_time);
+            if (!bar)
                 continue;
-            const Kline& b = it->k;
-            mono = std::max(mono, it->mono_ns);
+            const Kline& b = bar->k;
+            mono = std::max(mono, bar->mono_ns);
             // 收盘时刻（含）之前最近一次结算的费率
             auto next = std::ranges::upper_bound(series.rates, close, {},
                                                  [](const auto& r) { return r.first; });
@@ -453,6 +531,10 @@ void Strategies::run(Instance& s, std::int64_t open_time, std::int64_t now) {
         alive_();
         if (warmup)
             return; // 预热是补状态，不是要按那时候的目标下单
+        // 核心线程超过一根 K 线的周期就不收。两边看的时钟差一点，所以过了一半就先记着
+        if (!targets.empty() && s.owed_since_ns == 0 &&
+            now - close > s.spec.bar_minutes * kMinuteNs / 2)
+            s.owed_since_ns = close;
         for (std::uint32_t i = 0; i < targets.size(); ++i)
             send_({.msg = TargetWeight{.bar_close_ns = close,
                                        .strategy_id = s.spec.strategy_id,

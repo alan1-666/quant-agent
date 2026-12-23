@@ -7,7 +7,7 @@
 //   core-<启动时刻>.rec             输入。按实际消费的先后，先写后处理
 //   core-<启动时刻>.accounts.jsonl  重放还需要的东西：第一行是启动时的熔断和配置的哈希，
 //                                   之后每加一个账户一行。它对应输入里第几条「策略加载了」，按顺序就能对上
-//   core-<启动时刻>.out             输出。每条命令、每个熔断事件一行文字
+//   core-<启动时刻>.out             输出。每条命令、每个熔断事件一行文字。正常退出时最后一行是 end
 
 #include <cstdint>
 #include <deque>
@@ -68,7 +68,7 @@ public:
     void account(const AccountSpec& spec); // 马上写盘
     void output(const std::string& text) { output_.append(text); }
     void flush();
-    void sync(); // 退出时：断电也不丢
+    void finish(); // 正常退出时：写上结束标记，断电也不丢
 
 private:
     core::RecWriter input_;
@@ -79,7 +79,9 @@ struct ReplayResult {
     std::uint64_t messages = 0, commands = 0;
     std::string output;                    // 重放出来的全部输出
     std::optional<std::string> first_diff; // 和当时的输出第一处不同，写明第几行、两边各是什么
-    // 进程被杀时，最后几行输出可能没来得及写。只是少了结尾不算不同，这里记少了几行。
+    // 进程被杀时，最后几行输出可能没来得及写，不算不同，这里记少了几行。每个 Tick
+    // 处理完都会写一次盘， 所以最多少掉最后一个 Tick
+    // 之后的。比这更多，或者是正常退出的，少一行也算不一致。
     std::uint64_t missing_lines = 0;
     std::uint64_t tail_bytes = 0; // 输入日志末尾写了一半的字节
 };

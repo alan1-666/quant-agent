@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -38,6 +39,7 @@
 
 #include "fake_gateway.hpp"
 #include "quant/core/recfile.hpp"
+#include "quant/wasm/abi.hpp"
 #include "quant/wasm/input_log.hpp"
 #include "trader.hpp"
 
@@ -96,7 +98,26 @@ inline std::vector<std::uint8_t> constant_strategy(double weight, std::uint32_t 
     return wasmtime::wat2wasm(wat).unwrap();
 }
 
-// 同上，但是有品种 1 和 2，各给一个目标，不管这一分钟谁有线。
+// 1 分钟线。exit_at 收盘之前每分钟都给 weight，那一根给 0，之后不再开口：只在变化时才输出的策略。
+inline std::vector<std::uint8_t> exit_once_strategy(double weight, std::int64_t exit_at) {
+    char wat[4096];
+    std::snprintf(wat, sizeof wat, R"((module (memory (export "memory") 1)
+        (data (i32.const 0) "\02\00\00\00\01\00\00\00\01\00\00\00\01\00\00\00\00\00\00\00\01\00\00\00")
+        (data (i32.const 520) "\01\00\00\00")
+        (func (export "qs_spec") (result i32) i32.const 0)
+        (func (export "qs_input") (param i32) (result i32) i32.const 128)
+        (func (export "qs_panic_buf") (result i32) i32.const 64)
+        (func (export "qs_on_bar") (param i32) (result i32)
+            (i32.store (i32.const 512) (i64.le_s (i64.load (i32.const 128)) (i64.const %lld)))
+            (f64.store (i32.const 528)
+                (select (f64.const %.17g) (f64.const 0)
+                        (i64.lt_s (i64.load (i32.const 128)) (i64.const %lld))))
+            i32.const 512)))",
+                  static_cast<long long>(exit_at), weight, static_cast<long long>(exit_at));
+    return wasmtime::wat2wasm(wat).unwrap();
+}
+
+// 同 constant_strategy，但是有品种 1 和 2，各给一个目标，不管这一分钟谁有线。
 inline std::vector<std::uint8_t> pair_strategy() {
     return wasmtime::wat2wasm(R"((module (memory (export "memory") 1)
         (data (i32.const 0) "\02\00\00\00\01\00\00\00\01\00\00\00\02\00\00\00\00\00\00\00\01\00\00\00\02\00\00\00")
@@ -160,7 +181,8 @@ struct World {
     json config;
     std::optional<SigningKey> key;
     std::unique_ptr<Trader> trader;
-    FakeGateway* fake = nullptr; // trader 活着的时候有效
+    std::vector<FakeGateway*> fakes; // 每个场所一个，trader 活着的时候有效
+    FakeGateway* fake = nullptr;     // 第一个
     std::function<void(FakeGateway&)> before_start;
     std::int64_t step_ns = 5 * kSecondNs;
 
@@ -269,6 +291,7 @@ struct World {
     }
 
     void start() {
+        fakes.clear();
         trader = std::make_unique<Trader>(
             load(), clock(),
             [this](const VenueSettings& v, venues::MarketConfig m,
@@ -277,11 +300,12 @@ struct World {
                 for (const auto& a : live)
                     o.accounts.insert(a.account_id);
                 auto g = std::make_unique<FakeGateway>(v.venue, std::move(m), std::move(o));
-                fake = g.get();
+                fakes.push_back(g.get());
                 if (before_start)
-                    before_start(*fake);
+                    before_start(*g);
                 return g;
             });
+        fake = fakes.at(0);
         trader->start();
         settle();
     }
@@ -289,6 +313,7 @@ struct World {
         trader->stop();
         trader.reset();
         fake = nullptr;
+        fakes.clear();
     }
 
     template <class Pred> static void wait_until(Pred pred, const char* what) {
@@ -302,12 +327,15 @@ struct World {
     // 现在这一刻的事都处理完。命令从 core 到网关、回报再回来，一来一回要确认两遍。
     void settle() const {
         const std::int64_t t = now->load();
-        wait_until([&] { return fake->polled_at() >= t; }, "网关发完行情");
+        for (auto* f : fakes)
+            wait_until([&] { return f->polled_at() >= t; }, "网关发完行情");
         for (int i = 0; i < 2; ++i) {
             wait_until([&] { return trader->settled(t); }, "各线程处理完");
-            auto done = std::make_shared<std::atomic<bool>>(false);
-            fake->post([done] { *done = true; });
-            wait_until([&] { return done->load(); }, "网关处理完命令");
+            for (auto* f : fakes) {
+                auto done = std::make_shared<std::atomic<bool>>(false);
+                f->post([done] { *done = true; });
+                wait_until([&] { return done->load(); }, "网关处理完命令");
+            }
         }
         wait_until([&] { return trader->settled(t); }, "各线程处理完");
     }
@@ -399,6 +427,34 @@ struct World {
         auto all = results("event");
         std::erase_if(all, [&](const json& e) { return e["kind"] != kind; });
         return all;
+    }
+
+    // 策略输入日志里的每一次调用，按先后。
+    struct Call {
+        wasm::layout::InputHeader head;
+        std::vector<wasm::layout::BarInput> bars;
+    };
+    static std::vector<Call> calls_in(const fs::path& log) {
+        std::vector<Call> out;
+        wasm::InputLogReader r(log);
+        while (r.next()) {
+            if (r.is_boot())
+                continue;
+            Call& c = out.emplace_back();
+            std::memcpy(&c.head, r.input().data(), sizeof c.head);
+            c.bars.resize(c.head.n_bars);
+            std::memcpy(c.bars.data(), r.input().data() + sizeof c.head,
+                        c.bars.size() * sizeof c.bars[0]);
+        }
+        return out;
+    }
+    // 只有一个策略、一个版本时用。
+    std::vector<Call> calls() const {
+        std::vector<fs::path> logs;
+        for (const auto& e : fs::directory_iterator(root / "state/inputs"))
+            logs.push_back(e.path());
+        EXPECT_EQ(logs.size(), 1u);
+        return calls_in(logs.at(0));
     }
 
     std::vector<std::string> core_logs() const {

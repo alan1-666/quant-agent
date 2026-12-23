@@ -6,12 +6,14 @@
 #include <cstdlib>
 #include <string_view>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <sys/un.h>
 #include <utility>
 
 #include "paper_gateway.hpp"
 #include "recorder.hpp"
 #include "results.hpp"
+#include "strategies.hpp"
 
 using namespace quant;
 using namespace quant::core;
@@ -73,6 +75,21 @@ TEST(TraderConfig, MistakesAreRefused) {
     bad("tick_ms", [](json& c) { c["tick_ms"] = 18446744073709551615ull; });
 }
 
+// 实盘账户的密钥就写在配置里。写错一个引号，报错会进日志，不能把密钥带出来。
+TEST(TraderConfig, SyntaxErrorsNeverQuoteTheFile) {
+    World w;
+    const std::string path = (w.root / "broken.json").string();
+    put(path, "{\n  \"accounts\": [\n    {\"api_secret\": \"TOPSECRET-VALUE\n\"}]}");
+    try {
+        load_config(path);
+        ADD_FAILURE() << "应该报错";
+    } catch (const std::exception& e) {
+        const std::string what = e.what();
+        EXPECT_EQ(what.find("TOPSECRET"), std::string::npos) << what;
+        EXPECT_NE(what.find("第 3 行"), std::string::npos) << what;
+    }
+}
+
 TEST(TraderProcess, RefusesASecondInstanceOnTheSameState) {
     World w;
     w.start();
@@ -126,10 +143,12 @@ TEST(TraderState, RoundTrip) {
                        .fees = -1,
                        .funding = 2};
     s.disabled = {4, 5};
+    s.leftovers[101] = {{1, 1}, {2, INT64_MIN}};
     save_state(path, s);
     const SavedState back = load_state(path);
     EXPECT_EQ(to_json(back), to_json(s));
     EXPECT_EQ(back.accounts, s.accounts);
+    EXPECT_EQ(back.leftovers, s.leftovers);
 }
 
 // ---- 重放能不能发现不一致 ----
@@ -139,6 +158,7 @@ TEST(TraderReplay, NoticesEveryKindOfMismatch) {
     w.strategy(3, 101, constant_strategy(0.5));
     w.start();
     ASSERT_TRUE(w.advance_until([&] { return w.holds(101); }));
+    w.advance(kMinuteNs);
     w.stop();
     const std::string rec = w.core_logs().at(0);
     const fs::path out = fs::path(rec).replace_extension(".out");
@@ -152,10 +172,40 @@ TEST(TraderReplay, NoticesEveryKindOfMismatch) {
     EXPECT_TRUE(replay().first_diff);
     put(out, good + "cmd t=1\n"); // 当时多出一条
     EXPECT_TRUE(replay().first_diff);
-    const auto last = good.rfind('\n', good.size() - 2) + 1;
-    put(out, good.substr(0, last + 5)); // 最后一行只写了一半：进程被杀，不算不一致
+
+    // 正常退出的，少一行都不行
+    ASSERT_TRUE(good.ends_with("\nend\n"));
+    const std::string lines = good.substr(0, good.size() - 4);
+    const auto last = lines.rfind('\n', lines.size() - 2) + 1;
+    put(out, "");
+    EXPECT_TRUE(replay().first_diff);
+    put(out, lines.substr(0, last) + "end\n");
+    EXPECT_TRUE(replay().first_diff);
+    // 被杀的没有 end。每个 Tick 都写一次盘，后面还有别的消息，说明那时已经写进去了：少了也不行
+    put(out, lines);
+    EXPECT_FALSE(replay().first_diff);
+    put(out, lines.substr(0, last));
+    EXPECT_TRUE(replay().first_diff);
+    // 正好死在写出最后一条命令的那个 Tick 上，那一行只写了一半：说得通，报少了一行
+    const std::string whole = read_all(rec);
+    long long sent = 0;
+    ASSERT_EQ(std::sscanf(lines.c_str() + last, "cmd t=%lld", &sent), 1);
+    std::size_t end = 0;
+    {
+        RecReader r(rec);
+        while (auto m = r.next())
+            if (auto* t = std::get_if<Tick>(&*m); t && t->now_ns == sent) {
+                end = r.offset();
+                break;
+            }
+        ASSERT_GT(end, 0u);
+        ASSERT_LT(end, r.size());
+    }
+    fs::resize_file(rec, end);
+    put(out, lines.substr(0, last + 5));
     EXPECT_FALSE(replay().first_diff);
     EXPECT_EQ(replay().missing_lines, 1u);
+    put(rec, whole);
     put(out, good);
 
     throws_with("另一个构建", [&] { replay_core(w.load(), rec, std::string(64, 'a')); });
@@ -205,6 +255,7 @@ struct Paper : ::testing::Test, venues::EventSink {
     std::int64_t now = kNoon;
     std::vector<Msg> events;
     std::vector<GatewayCmd> inner;
+    Events told;
     venues::EventSink* feed = nullptr;
     std::unique_ptr<PaperGateway> gw;
 
@@ -219,7 +270,7 @@ struct Paper : ::testing::Test, venues::EventSink {
         gw = std::make_unique<PaperGateway>(
             std::make_unique<StubGateway>(&feed, &inner), std::move(instruments),
             std::vector<PaperAccount>{{101, 10'000 * kMoneyOne}}, std::set<std::uint32_t>{7},
-            dir.string(), [this] { return now; });
+            dir.string(), [this] { return now; }, told);
         gw->start(*this);
     }
     void on_event(const Msg& m) override { events.push_back(m); }
@@ -359,6 +410,40 @@ TEST_F(Paper, FundingUsesThePositionAtSettlement) {
     EXPECT_EQ(saved()["funding"], 50'000'000);
 }
 
+// 进程停着的时候跨过了结算。
+TEST_F(Paper, ASettlementDuringARestartIsNotForgotten) {
+    const std::int64_t at = kNoon + 4 * kHourNs;
+    funding(at, false, 5'000'000);
+    quote(5'000'000, 5'000'010);
+    send(GatewayCmd::Kind::New, order(1, Side::Buy, OrderKind::Ioc, 5'050'000, 100));
+    now = at + 30 * kSecondNs;
+    open();
+    // 起来以后又加了仓，结算消息才来：按结算那一刻的持仓算
+    quote(5'000'000, 5'000'010);
+    funding(at + 8 * kHourNs, false, 5'000'000);
+    send(GatewayCmd::Kind::New, order(2, Side::Buy, OrderKind::Ioc, 5'050'000, 100));
+    const Money before = saved()["cash"];
+    open(); // 记下来的持仓也要扛得住再重启一次
+    funding(at, true, 5'000'000);
+    EXPECT_EQ(saved()["cash"].get<Money>(), before - 50'000'000);
+    now += kHourNs;
+    quote(5'000'000, 5'000'010);
+    EXPECT_TRUE(told.take().empty());
+
+    // 一直没有来：不猜费率，但要说出来，只说一次
+    now = at + 8 * kHourNs + kSecondNs;
+    open();
+    for (int i = 0; i < 30; ++i, now += kMinuteNs)
+        quote(5'000'000, 5'000'010);
+    EXPECT_EQ(saved()["cash"].get<Money>(), before - 50'000'000);
+    const auto e = told.take();
+    ASSERT_EQ(e.size(), 1u);
+    EXPECT_EQ(e[0].kind, "funding_missed");
+    EXPECT_EQ(e[0].scope, "account:101");
+    EXPECT_EQ(e[0].detail["due_ns"], at + 8 * kHourNs);
+    EXPECT_EQ(e[0].detail["position"], 200);
+}
+
 TEST_F(Paper, RestartKeepsTheMoneyAndWaitsForAPrice) {
     funding(kNoon + kHourNs, false, 5'000'000);
     quote(5'000'000, 5'000'010);
@@ -397,9 +482,55 @@ TEST_F(Paper, OnlyListedLiveAccountsReachTheVenue) {
     EXPECT_TRUE(inner.empty());
     send(GatewayCmd::Kind::New, o, 7);
     EXPECT_EQ(inner.size(), 1u);
-    EXPECT_THROW(PaperGateway(std::make_unique<StubGateway>(&feed, &inner), {perp()},
-                              {{7, kMoneyOne}}, {7}, dir.string(), [] { return kNoon; }),
+    EXPECT_THROW(PaperGateway(
+                     std::make_unique<StubGateway>(&feed, &inner), {perp()}, {{7, kMoneyOne}}, {7},
+                     dir.string(), [] { return kNoon; }, told),
                  std::invalid_argument); // 同一个账户不能既是模拟又是实盘
+}
+
+// ---- 策略线程 ----
+
+// 网关保证每个品种的线严格递增。没做到的那根不能给策略，还要说出来。
+TEST(TraderStrategies, BarsOutOfOrderAreRefusedAndReported) {
+    World w;
+    w.strategy(3, 101, constant_strategy(0.5));
+    const Config c = w.load();
+    Events events;
+    {
+        std::vector<Msg> sent;
+        Strategies s(
+            c, events, {},
+            [&](const FromStrategy& m) {
+                delete m.spec;
+                sent.push_back(m.msg);
+            },
+            [] {});
+        const Instrument& i = c.refdata.at(0);
+        auto feed = [&](std::int64_t open) {
+            s.on_market({.msg = FakeGateway::bar(i, open), .mono_ns = 0}, *w.now);
+            s.step(*w.now);
+        };
+        s.step(*w.now);
+        for (std::int64_t t = kNoon - 5 * kMinuteNs; t < kNoon; t += kMinuteNs)
+            feed(t);
+        *w.now = kNoon + kMinuteNs;
+        feed(kNoon);
+        EXPECT_TRUE(std::ranges::none_of(
+            events.take(), [](const Event& e) { return e.kind != "strategy_loaded"; }));
+        feed(kNoon);                 // 重复
+        feed(kNoon - 2 * kMinuteNs); // 倒退
+        const auto told = events.take();
+        ASSERT_EQ(told.size(), 2u);
+        EXPECT_EQ(told[0].kind, "bar_out_of_order");
+        EXPECT_EQ(told[1].kind, "bar_out_of_order");
+        EXPECT_EQ(std::ranges::count_if(
+                      sent, [](const Msg& m) { return std::holds_alternative<TargetWeight>(m); }),
+                  1);
+    }
+    const auto calls = w.calls();
+    ASSERT_EQ(calls.size(), 6u);
+    for (std::size_t k = 1; k < calls.size(); ++k)
+        EXPECT_EQ(calls[k].head.now_ns, calls[k - 1].head.now_ns + kMinuteNs);
 }
 
 // ---- 录制 ----
@@ -491,6 +622,17 @@ TEST(TraderWatchdog, SendsADatagramOnlyUnderSystemd) {
         w.start();
         EXPECT_EQ(receive(), "READY=1");
         EXPECT_EQ(receive(), "WATCHDOG=1");
+        EXPECT_EQ(receive(), "WATCHDOG=1");
+        // 有一个线程的心跳停了 5 秒，就不再喂
+        const timeval limit{.tv_sec = 2, .tv_usec = 500'000}; // 平时每秒一条
+        ASSERT_EQ(::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &limit, sizeof limit), 0);
+        w.fake->set_stuck(true);
+        int fed = 0;
+        while (fed < 30 && receive() == "WATCHDOG=1")
+            ++fed;
+        EXPECT_LT(fed, 30);
+        EXPECT_EQ(receive(), "");
+        w.fake->set_stuck(false);
         EXPECT_EQ(receive(), "WATCHDOG=1");
         w.stop();
         std::string last;

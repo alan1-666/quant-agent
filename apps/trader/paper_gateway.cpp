@@ -11,6 +11,8 @@ using namespace core;
 using nlohmann::json;
 
 namespace {
+constexpr std::int64_t kFundingGiveUpNs = 10 * kMinuteNs; // 到点之后这么久没有结算消息，就当漏了
+
 bool finished(OrderStatus s) {
     return s == OrderStatus::Filled || s == OrderStatus::Canceled || s == OrderStatus::Rejected;
 }
@@ -19,9 +21,9 @@ bool finished(OrderStatus s) {
 PaperGateway::PaperGateway(std::unique_ptr<venues::Gateway> inner,
                            std::vector<Instrument> instruments,
                            const std::vector<PaperAccount>& paper, std::set<std::uint32_t> live,
-                           std::string dir, Clock clock)
+                           std::string dir, Clock clock, Events& events)
     : inner_(std::move(inner)), instruments_(std::move(instruments)), live_(std::move(live)),
-      clock_(std::move(clock)) {
+      clock_(std::move(clock)), events_(events) {
     for (const auto& p : paper) {
         if (live_.contains(p.account_id))
             throw std::invalid_argument("账户 " + std::to_string(p.account_id) +
@@ -182,27 +184,47 @@ void PaperGateway::snapshot(Account& a, std::int64_t request) {
 }
 
 // 结算消息可能过几分钟才来，那时的持仓已经不是结算时的了。所以一到点就把持仓记下来。
-// ponytail: 记下来的不存盘。刚好在「到点」和「结算消息来」之间重启，按重启后的持仓算。
+// 「下一次是什么时候」和记下来的持仓都存盘：进程停着的时候跨过了结算，重启后第一眼就能发现。
 void PaperGateway::capture_funding(Account& a, std::int64_t now) {
-    for (auto& [id, f] : a.funding)
+    bool changed = false;
+    for (auto& [id, f] : a.funding) {
         if (f.next_ns > 0 && now >= f.next_ns) {
-            f.held[f.next_ns] = a.sim.position(id);
+            f.held[f.next_ns] = {.position = a.sim.position(id), .since_ns = now};
             f.next_ns = 0;
+            changed = true;
         }
+        for (auto& [at, due] : f.held)
+            if (due.position != 0 && !due.told && now - due.since_ns >= kFundingGiveUpNs) {
+                due.told = true;
+                events_.add(
+                    "paper",
+                    {.ts = now,
+                     .kind = "funding_missed",
+                     .scope = scope_name(AdminCmd::Scope::Account, a.id),
+                     .detail = {{"instrument_id", id},
+                                {"due_ns", at},
+                                {"position", due.position},
+                                {"why", "一直没有收到这次结算，模拟账户没有扣或收这笔钱"}}});
+            }
+    }
+    if (changed)
+        save(a);
 }
 
 void PaperGateway::settle_funding(Account& a, const core::Funding& m) {
     Funding& f = a.funding[m.instrument_id];
     if (!m.settled) {
-        if (m.next_ns > m.recv_ts)
+        if (m.next_ns > m.recv_ts && m.next_ns != f.next_ns) {
             f.next_ns = m.next_ns;
+            save(a);
+        }
         return;
     }
     if (m.next_ns <= f.settled_ns)
         return; // 重发的
     std::int64_t position = a.sim.position(m.instrument_id);
     if (auto it = f.held.find(m.next_ns); it != f.held.end())
-        position = it->second;
+        position = it->second.position;
     f.held.erase(f.held.begin(), f.held.upper_bound(m.next_ns));
     if (f.next_ns <= m.next_ns)
         f.next_ns = 0;
@@ -235,16 +257,22 @@ void PaperGateway::deliver(Account& a, std::vector<ExecReport>& reports) {
 // ---- 存盘 ----
 
 void PaperGateway::save(const Account& a) const {
-    json positions = json::array(), settled = json::object();
+    json positions = json::array(), settlements = json::array();
     for (const auto& i : instruments_)
         if (std::int64_t p = a.sim.position(i.id); p != 0)
             positions.push_back({{"instrument_id", i.id}, {"position", p}});
-    for (const auto& [id, f] : a.funding)
-        if (f.settled_ns > 0)
-            settled[std::to_string(id)] = f.settled_ns;
+    for (const auto& [id, f] : a.funding) {
+        json held = json::array();
+        for (const auto& [at, due] : f.held)
+            held.push_back({{"at_ns", at}, {"position", due.position}});
+        settlements.push_back({{"instrument_id", id},
+                               {"settled_ns", f.settled_ns},
+                               {"next_ns", f.next_ns},
+                               {"held", held}});
+    }
     json doc = {{"account_id", a.id},        {"cash", a.sim.cash()},
                 {"fees", a.sim.fees_paid()}, {"funding", a.sim.funding_paid()},
-                {"positions", positions},    {"funding_settled_ns", settled}};
+                {"positions", positions},    {"settlements", settlements}};
     try {
         write_atomically(a.path, doc.dump(2) + "\n");
     } catch (const std::exception& e) {
@@ -262,8 +290,13 @@ void PaperGateway::load(Account& a) {
         for (const auto& p : j.at("positions"))
             held.push_back({p.at("instrument_id"), p.at("position"), 0});
         a.sim.restore(j.at("cash"), j.at("fees"), j.at("funding"), held);
-        for (const auto& [id, ns] : j.at("funding_settled_ns").items())
-            a.funding[static_cast<std::uint32_t>(std::stoul(id))].settled_ns = ns;
+        for (const auto& s : j.at("settlements")) {
+            Funding& f = a.funding[s.at("instrument_id")];
+            f.settled_ns = s.at("settled_ns");
+            f.next_ns = s.at("next_ns");
+            for (const auto& h : s.at("held"))
+                f.held[h.at("at_ns")] = {.position = h.at("position"), .since_ns = clock_()};
+        }
     } catch (const std::exception& e) {
         throw std::runtime_error("模拟账户的存盘 " + a.path + " 用不了：" + e.what());
     }

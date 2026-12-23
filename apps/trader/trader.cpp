@@ -24,6 +24,11 @@ namespace quant::trader {
 
 using namespace core;
 
+namespace {
+// 时钟往回跳了这么多就退出重来，见 run_core
+constexpr std::int64_t kMaxClockBack = 5 * kSecondNs;
+} // namespace
+
 // 一个场所：网关，加上它发往三个线程的队列。同时是网关的 sink，跑在它的 io 线程上。
 struct Trader::Venue final : venues::EventSink {
     core::Venue id{};
@@ -118,8 +123,9 @@ Trader::Trader(Config config, Clock clock, Factory factory)
         auto instruments = market.instruments;
         auto inner = factory(settings, std::move(market), live, clock_);
         // 不管有没有模拟账户都包一层：没有实盘账户时，命令没有路能走到真网关
-        v->gateway = std::make_unique<PaperGateway>(std::move(inner), std::move(instruments), paper,
-                                                    std::move(live_ids), config_.state_dir, clock_);
+        v->gateway =
+            std::make_unique<PaperGateway>(std::move(inner), std::move(instruments), paper,
+                                           std::move(live_ids), config_.state_dir, clock_, events_);
         venues_.push_back(std::move(v));
     }
 
@@ -128,8 +134,7 @@ Trader::Trader(Config config, Clock clock, Factory factory)
     recorder_ =
         std::make_unique<Recorder>(config_.record_dir, build_, config_.min_free_bytes, events_);
     strategies_ = std::make_unique<Strategies>(
-        config_, events_, saved_.disabled,
-        [this](const FromStrategy& m) { strategy_to_core_.push(m); },
+        config_, events_, saved_.disabled, [this](const FromStrategy& m) { to_core(m); },
         [this] { strategy_beat_.mono = mono_now_ns(); });
     admin_ = std::make_unique<Admin>(
         config_, boot_ns_, build_, saved_, events_,
@@ -210,6 +215,21 @@ void Trader::stop() {
 
 // ---- 策略线程、录制线程 ----
 
+// 断线很久以后补跑，策略一口气能给出几千组目标，比核心线程取得快。那不是对方卡死，等它一下。
+void Trader::to_core(const FromStrategy& m) {
+    const std::int64_t deadline = mono_now_ns() + 5 * kSecondNs;
+    while (strategy_to_core_.depth() > kSmallQueue / 2) {
+        if (stop_core_) { // 正在退出，没有人取了
+            delete m.spec;
+            return;
+        }
+        if (mono_now_ns() > deadline)
+            fatal(strategy_to_core_.name(), "等了 5 秒，消费方一直没跟上，当它卡死，退出");
+        std::this_thread::yield();
+    }
+    strategy_to_core_.push(m);
+}
+
 void Trader::run_strategy() {
     Idle idle(config_.idle);
     while (!stop_strategy_) {
@@ -279,6 +299,14 @@ void Trader::run_core() {
     while (!stop_core_) {
         const std::int64_t now = clock_();
         bool worked = false;
+        if (now < last_tick_ - kMaxClockBack) {
+            // 订单什么时候发的、行情什么时候到的，记的都是跳之前的时刻，和现在没法比了：超时、对账、
+            // 行情陈旧全都不准。等时钟自己追上来，这段时间就没有人管；不如退出，重启后从头恢复。
+            // 只跳几秒的不用管，相当于少了几个 Tick。
+            core_log_->flush();
+            fatal("core", "系统时钟往回跳了 " + std::to_string((last_tick_ - now) / kSecondNs) +
+                              " 秒，退出重来");
+        }
         if (now - last_tick_ >= config_.tick_ns) {
             last_tick_ = now;
             process({.msg = Tick{now}, .mono_ns = 0, .spec = nullptr});
@@ -307,7 +335,7 @@ void Trader::run_core() {
         }
     }
     shut_down_orders();
-    core_log_->sync();
+    core_log_->finish();
 }
 
 venues::Gateway& Trader::gateway_of(std::uint32_t account) {
@@ -332,6 +360,8 @@ void Trader::process(const FromStrategy& in) {
         if (auto it = saved_.accounts.find(spec->account_id);
             it != saved_.accounts.end() && it->second.strategy_id == spec->strategy_id)
             spec->marks = it->second.marks;
+        if (auto it = saved_.leftovers.find(spec->account_id); it != saved_.leftovers.end())
+            spec->leftovers = it->second;
         strategy_of_[spec->account_id] = spec->strategy_id;
         core_log_->account(*spec);
     }
@@ -409,21 +439,23 @@ void Trader::publish(const Msg& msg) {
         publish_accounts(now, false);
     }
 
-    for (std::uint32_t strategy : desk.take_unloaded()) {
+    for (const oms::Unloaded& u : desk.take_unloaded()) {
         // 账户已经从 Desk 里去掉了，剩下的只有号
-        const auto it =
-            std::ranges::find(strategy_of_, strategy, [](const auto& x) { return x.second; });
         AccountView gone{};
         gone.ts = now;
-        gone.account_id = it->first;
-        gone.strategy_id = strategy;
-        gone.disabled = saved_.disabled.contains(strategy);
+        gone.account_id = u.account_id;
+        gone.strategy_id = u.strategy_id;
+        gone.disabled = saved_.disabled.contains(u.strategy_id);
         gone.removed = true;
-        gone.marks = saved_.accounts[it->first].marks;
+        gone.marks = saved_.accounts[u.account_id].marks;
         core_to_admin_.push(gone);
-        std::erase_if(sent_weights_, [&](const auto& w) { return w.first.first == strategy; });
+        saved_.leftovers[u.account_id] = u.leftovers;
+        for (const auto& [id, position] : u.leftovers)
+            core_to_admin_.push(LeftoverView{
+                .ts = now, .account_id = u.account_id, .instrument_id = id, .position = position});
+        std::erase_if(sent_weights_, [&](const auto& w) { return w.first.first == u.strategy_id; });
         core_to_strategy_.push(StrategyStatus{
-            .ts = now, .strategy_id = strategy, .state = StrategyStatus::State::Unloaded});
+            .ts = now, .strategy_id = u.strategy_id, .state = StrategyStatus::State::Unloaded});
     }
 }
 

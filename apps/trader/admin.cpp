@@ -310,6 +310,7 @@ void Admin::take(const CoreOut& m) {
             accounts_.erase(a->account_id);
             std::erase_if(positions_,
                           [&](const auto& p) { return p.first.first == a->account_id; });
+            urgent_ |= saved_.leftovers.erase(a->account_id) > 0; // 还有的话，紧接着就来
         } else {
             accounts_[a->account_id] = *a;
         }
@@ -324,6 +325,17 @@ void Admin::take(const CoreOut& m) {
         urgent_ = true;
     } else if (auto* paid = std::get_if<FundingView>(&m)) {
         saved_.accounts[paid->account_id].funding += paid->paid;
+    } else if (auto* l = std::get_if<LeftoverView>(&m)) {
+        saved_.leftovers[l->account_id][l->instrument_id] = l->position;
+        urgent_ = true;
+        const Instrument* i = config_.instrument(l->instrument_id);
+        events_.add(kThread,
+                    {.ts = l->ts,
+                     .kind = "leftover_position",
+                     .scope = scope_name(AdminCmd::Scope::Account, l->account_id),
+                     .detail = {{"instrument_id", l->instrument_id},
+                                {"position", format_fixed(l->position, i ? i->qty_exp : 0)},
+                                {"why", "小于最小名义价值，交易所不收，留在账户里了"}}});
     } else if (auto* e = std::get_if<EquityView>(&m)) {
         const auto& saved = saved_.accounts[e->account_id];
         results_.equity(*e, saved.fees, saved.funding);

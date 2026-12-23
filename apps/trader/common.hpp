@@ -5,6 +5,7 @@
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -95,6 +96,7 @@ struct AccountSpec {
     std::uint32_t start_sec{}; // 编订单号用
     bool disabled = false;
     risk::EquityMarks marks;
+    std::map<std::uint32_t, std::int64_t> leftovers; // 见 oms::AccountConfig
     friend bool operator==(const AccountSpec& a, const AccountSpec& b) {
         return a.strategy_id == b.strategy_id && a.account_id == b.account_id &&
                a.capital == b.capital && a.leverage_bp == b.leverage_bp &&
@@ -145,6 +147,12 @@ struct FundingView { // 按收到结算消息时的持仓算的资金费
     std::uint32_t account_id{};
     Money paid{};
 };
+struct LeftoverView { // 下线的账户里还剩一点平不掉的。跟在 removed 的 AccountView
+                      // 后面，一个品种一条
+    std::int64_t ts{};
+    std::uint32_t account_id{}, instrument_id{};
+    std::int64_t position{};
+};
 struct EquityView { // 每分钟一条，落库用
     std::int64_t ts{};
     std::uint32_t account_id{}, strategy_id{};
@@ -156,8 +164,8 @@ struct LevelView { // 一级熔断现在的样子
 struct CoreStats {
     std::uint64_t bad_admin_cmds{};
 };
-using CoreOut = std::variant<AccountView, PositionView, FillView, FundingView, EquityView,
-                             LevelView, risk::CircuitEvent, CoreStats>;
+using CoreOut = std::variant<AccountView, PositionView, FillView, FundingView, LeftoverView,
+                             EquityView, LevelView, risk::CircuitEvent, CoreStats>;
 static_assert(std::is_trivially_copyable_v<CoreOut>);
 
 // 事件：写进结果文件，也打一行日志。都是冷路径，用锁。核心线程不用它，走上面的队列。

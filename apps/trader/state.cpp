@@ -16,6 +16,20 @@ risk::EquityMarks marks_from(const json& j) {
     return {.day = j.at("day"), .day_start = j.at("day_start"), .peak = j.at("peak")};
 }
 
+// 品种号 → 数量。JSON 的键只能是字符串，写成一对对的数组省得来回转
+json leftovers_json(const std::map<std::uint32_t, std::int64_t>& m) {
+    json out = json::array();
+    for (const auto& [id, qty] : m)
+        out.push_back({{"instrument_id", id}, {"position", qty}});
+    return out;
+}
+std::map<std::uint32_t, std::int64_t> leftovers_from(const json& j) {
+    std::map<std::uint32_t, std::int64_t> out;
+    for (const auto& x : j)
+        out[x.at("instrument_id")] = x.at("position");
+    return out;
+}
+
 template <class E> E enum_from(const json& j, E last) {
     const auto v = j.get<std::uint32_t>();
     if (v > static_cast<std::uint32_t>(last))
@@ -26,7 +40,7 @@ template <class E> E enum_from(const json& j, E last) {
 } // namespace
 
 json to_json(const SavedState& s) {
-    json circuits = json::array(), accounts = json::object();
+    json circuits = json::array(), accounts = json::object(), leftovers = json::object();
     for (const auto& [key, t] : s.circuits)
         circuits.push_back({{"scope", key.first},
                             {"id", key.second},
@@ -40,11 +54,10 @@ json to_json(const SavedState& s) {
                                         {"marks", marks_json(a.marks)},
                                         {"fees", a.fees},
                                         {"funding", a.funding}};
-    return {{"version", 1},
-            {"start_sec", s.start_sec},
-            {"circuits", circuits},
-            {"accounts", accounts},
-            {"disabled", s.disabled}};
+    for (const auto& [id, m] : s.leftovers)
+        leftovers[std::to_string(id)] = leftovers_json(m);
+    return {{"version", 1},         {"start_sec", s.start_sec}, {"circuits", circuits},
+            {"accounts", accounts}, {"disabled", s.disabled},   {"leftovers", leftovers}};
 }
 
 SavedState state_from_json(const json& j) {
@@ -69,6 +82,8 @@ SavedState state_from_json(const json& j) {
             .fees = a.at("fees"),
             .funding = a.at("funding")};
     s.disabled = j.at("disabled").get<std::set<std::uint32_t>>();
+    for (const auto& [id, m] : j.at("leftovers").items())
+        s.leftovers[static_cast<std::uint32_t>(std::stoul(id))] = leftovers_from(m);
     return s;
 }
 
@@ -92,7 +107,7 @@ json to_json(const AccountSpec& s) {
             {"capital", s.capital},         {"leverage_bp", s.leverage_bp},
             {"bar_minutes", s.bar_minutes}, {"instruments", s.instruments},
             {"start_sec", s.start_sec},     {"disabled", s.disabled},
-            {"marks", marks_json(s.marks)}};
+            {"marks", marks_json(s.marks)}, {"leftovers", leftovers_json(s.leftovers)}};
 }
 
 AccountSpec spec_from_json(const json& j) {
@@ -106,6 +121,7 @@ AccountSpec spec_from_json(const json& j) {
     s.start_sec = j.at("start_sec");
     s.disabled = j.at("disabled");
     s.marks = marks_from(j.at("marks"));
+    s.leftovers = leftovers_from(j.at("leftovers"));
     return s;
 }
 

@@ -11,6 +11,7 @@
 //            最高价可能是别人吃单吃出来的，盘口未必真的到过那里。
 //   池子     回测按上一分钟收盘的状态成交，并看这一分钟有没有越过保护价；这里按最近一次的价格。
 //   资金费   回测按每分钟末的持仓结；这里按结算那一刻的持仓结，结算消息晚到也一样。
+//            进程停着的时候错过的结算补不回来：网关不发，也就不知道费率。能发现，会记一条事件。
 //   保证金   两边都不模拟强平，快照里的维持保证金和强平价填 0。
 //
 // 线程：撮合都在里面那个网关的 io 线程上做（靠 post），和行情同线程，不用加锁。
@@ -41,7 +42,7 @@ public:
     // 存盘的内容读不懂，或者里面有不认识的品种，抛 std::runtime_error。
     PaperGateway(std::unique_ptr<venues::Gateway> inner, std::vector<core::Instrument> instruments,
                  const std::vector<PaperAccount>& paper, std::set<std::uint32_t> live,
-                 std::string dir, Clock clock);
+                 std::string dir, Clock clock, Events& events);
 
     core::Venue venue() const override { return inner_->venue(); }
     void start(venues::EventSink& sink) override;
@@ -53,9 +54,13 @@ public:
 
 private:
     struct Funding {
-        std::int64_t next_ns = 0;                  // 下一次结算的时刻，来自预测值
-        std::int64_t settled_ns = 0;               // 已经结过的最近一次
-        std::map<std::int64_t, std::int64_t> held; // 结算时刻 → 那一刻的持仓，等结算消息来
+        std::int64_t next_ns = 0;    // 下一次结算的时刻，来自预测值
+        std::int64_t settled_ns = 0; // 已经结过的最近一次
+        struct Due {
+            std::int64_t position{}, since_ns{}; // 结算那一刻的持仓；从什么时候开始等结算消息
+            bool told = false;                   // 等太久，已经报过了
+        };
+        std::map<std::int64_t, Due> held; // 到了点、还没等到结算消息的
     };
     struct Account {
         std::uint32_t id{};
@@ -82,6 +87,7 @@ private:
     std::vector<core::Instrument> instruments_;
     std::set<std::uint32_t> live_;
     Clock clock_;
+    Events& events_;
     venues::EventSink* sink_ = nullptr;
     std::map<std::uint32_t, Account> accounts_;
     std::set<std::uint32_t> marked_; // 这次启动以来收到过价格的品种

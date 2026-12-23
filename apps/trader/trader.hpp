@@ -66,6 +66,7 @@ private:
     void run_core();
     void run_strategy();
     void run_recorder();
+    void to_core(const FromStrategy& m); // 只在策略线程上用
     template <class F> void spawn(const char* name, int cpu, std::thread& t, F body);
 
     // 下面几个只在核心线程上用

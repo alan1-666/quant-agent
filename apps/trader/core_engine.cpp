@@ -2,7 +2,9 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <cstddef>
 #include <cstdio>
+#include <cstring>
 #include <sstream>
 #include <stdexcept>
 #include <system_error>
@@ -16,6 +18,8 @@ using namespace core;
 using nlohmann::json;
 
 namespace {
+
+constexpr const char* kEnd = "end\n";
 
 std::string line(const GatewayCmd& c) {
     char buf[256];
@@ -127,8 +131,9 @@ void CoreLog::flush() {
     output_.flush();
 }
 
-void CoreLog::sync() {
+void CoreLog::finish() {
     input_.sync();
+    output_.append(kEnd);
     output_.flush();
 }
 
@@ -148,8 +153,13 @@ ReplayResult replay_core(const Config& config, const std::string& rec, const std
     CoreEngine engine(config, state_from_json(head.at("state")), head.at("boot_ns"));
 
     ReplayResult r;
+    std::ptrdiff_t lines = 0, written = 0; // 重放出了几行；其中当时一定已经写进文件的有几行
+    bool after_tick = false;
     while (auto msg = reader.next()) {
         ++r.messages;
+        if (after_tick) // 上一个 Tick 的输出写完了，才会记下这一条输入
+            written = lines;
+        after_tick = std::holds_alternative<Tick>(*msg);
         std::optional<AccountSpec> spec;
         if (auto* st = std::get_if<StrategyStatus>(&*msg);
             st && st->state == StrategyStatus::State::Loaded &&
@@ -163,24 +173,29 @@ ReplayResult replay_core(const Config& config, const std::string& rec, const std
         engine.on(*msg, spec ? &*spec : nullptr);
         engine.desk().take_unloaded();
         r.commands += engine.commands().size();
-        r.output += engine.output();
+        const std::string output = engine.output();
+        lines += std::ranges::count(output, '\n');
+        r.output += output;
     }
     r.tail_bytes = reader.size() - reader.offset();
 
     std::string before = read_all(stem(rec) + ".out");
     before.resize(before.rfind('\n') + 1); // 被杀时可能只写了半行，那半行不算
+    const bool finished = before.ends_with(kEnd);
+    if (finished)
+        before.resize(before.size() - std::strlen(kEnd));
     std::istringstream then(before), now(r.output);
-    for (std::uint64_t n = 1;; ++n) {
+    for (std::ptrdiff_t n = 1;; ++n) {
         std::string a, b;
         const bool have_a = static_cast<bool>(std::getline(then, a));
         const bool have_b = static_cast<bool>(std::getline(now, b));
         if (!have_a && !have_b)
             break;
-        if (!have_a) {
+        if (!have_a && !finished && n > written) {
             ++r.missing_lines;
-        } else if (a != b) {
-            r.first_diff =
-                "第 " + std::to_string(n) + " 行。当时：" + a + "。重放：" + (have_b ? b : "没有");
+        } else if (!have_a || a != b) {
+            r.first_diff = "第 " + std::to_string(n) + " 行。当时：" + (have_a ? a : "没有") +
+                           "。重放：" + (have_b ? b : "没有");
             break;
         }
     }

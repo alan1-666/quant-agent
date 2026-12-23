@@ -53,8 +53,9 @@ FakeGateway::~FakeGateway() {
 
 void FakeGateway::start(venues::EventSink& sink) {
     sink_ = &sink;
-    next_bar_ = market_.bars_from_ns;
-    next_funding_ = (options_.clock() / kFundingEvery + 1) * kFundingEvery;
+    for (const auto& i : market_.instruments)
+        next_bar_[i.id] = market_.bars_from_ns;
+    next_funding_ = next_settle_ = (options_.clock() / kFundingEvery + 1) * kFundingEvery;
     heartbeat_ = mono_now_ns();
     thread_ = std::thread([this] {
         loop();
@@ -78,29 +79,44 @@ void FakeGateway::loop() {
     timer_.async_wait([this](boost::system::error_code) { loop(); });
 }
 
+// 发到 now 为止的线。连上之前就收盘的算补的。
+void FakeGateway::send_bars(std::int64_t now) {
+    for (const auto& i : market_.instruments) {
+        if (auto late = backfill_delay_.find(i.id);
+            late != backfill_delay_.end() && now < up_since_ + late->second)
+            continue;
+        for (std::int64_t& next = next_bar_[i.id]; next + kMinuteNs <= now; next += kMinuteNs) {
+            if (dropped_.contains({i.id, next}))
+                continue;
+            Kline k = bar(i, next);
+            k.recv_ts = now;
+            k.backfill = next + kMinuteNs <= up_since_ ? 1 : 0;
+            sink_->on_event(k);
+        }
+    }
+}
+
 void FakeGateway::poll() {
-    heartbeat_ = mono_now_ns();
+    if (!stuck_)
+        heartbeat_ = mono_now_ns();
     const std::int64_t now = options_.clock();
     if (now == polled_at_)
         return;
     if (const bool down = down_; was_down_ != down) {
         was_down_ = down;
-        if (!down) // 先补线再报恢复，和真网关一样
-            for (; next_bar_ + kMinuteNs <= now; next_bar_ += kMinuteNs)
-                for (const auto& i : market_.instruments) {
-                    if (dropped_.contains({i.id, next_bar_}))
-                        continue;
-                    Kline k = bar(i, next_bar_);
-                    k.recv_ts = now;
-                    k.backfill = 1;
-                    sink_->on_event(k);
-                }
+        if (!down) { // 先补线再报恢复，和真网关一样
+            up_since_ = now;
+            send_bars(now);
+        }
         sink_->on_event(
             MdStatus{.recv_ts = now,
                      .venue = venue_,
                      .state = down ? MdStatus::State::Unavailable : MdStatus::State::Ok});
     }
     if (!*was_down_) {
+        // 一到点，预测值就是再下一次的了；这一次的结果要过一会儿才有
+        while (next_funding_ <= now)
+            next_funding_ += kFundingEvery;
         for (const auto& i : market_.instruments) {
             const std::int64_t p = price(i, now);
             if (market_.raw) {
@@ -121,27 +137,20 @@ void FakeGateway::poll() {
                                         .instrument_id = i.id,
                                         .mark = p,
                                         .index = p,
-                                        .rate = kRate,
+                                        .rate = rate(next_funding_),
                                         .next_ns = next_funding_});
         }
-        for (; next_funding_ <= now; next_funding_ += kFundingEvery)
+        for (; next_settle_ + settle_delay_ <= now; next_settle_ += kFundingEvery)
             for (const auto& i : market_.instruments)
                 if (i.kind == Kind::Perp)
-                    sink_->on_event(Funding{.exch_ts = next_funding_,
+                    sink_->on_event(Funding{.exch_ts = next_settle_,
                                             .recv_ts = now,
                                             .instrument_id = i.id,
                                             .settled = 1,
-                                            .mark = price(i, next_funding_),
-                                            .rate = kRate,
-                                            .next_ns = next_funding_});
-        for (; next_bar_ + kMinuteNs <= now; next_bar_ += kMinuteNs)
-            for (const auto& i : market_.instruments) {
-                if (dropped_.contains({i.id, next_bar_}))
-                    continue;
-                Kline k = bar(i, next_bar_);
-                k.recv_ts = now;
-                sink_->on_event(k);
-            }
+                                            .mark = price(i, next_settle_),
+                                            .rate = rate(next_settle_),
+                                            .next_ns = next_settle_});
+        send_bars(now);
     }
     polled_at_ = now;
 }
@@ -175,15 +184,31 @@ void FakeGateway::handle(const GatewayCmd& cmd) {
                                      .account_id = cmd.account_id,
                                      .wallet = 10'000 * kMoneyOne,
                                      .equity = 10'000 * kMoneyOne});
-    } else if (cmd.kind == GatewayCmd::Kind::New || cmd.kind == GatewayCmd::Kind::Cancel) {
+        return;
+    }
+    auto report = [&](const OrderRequest& o, OrderStatus status) {
         Exec e{.recv_ts = now, .account_id = cmd.account_id, .report = {}};
         e.report.ts_ns = now;
-        e.report.cl_id = cmd.order.cl_id;
-        e.report.instrument_id = cmd.order.instrument_id;
-        e.report.side = cmd.order.side;
-        e.report.status =
-            cmd.kind == GatewayCmd::Kind::New ? OrderStatus::New : OrderStatus::Canceled;
+        e.report.cl_id = o.cl_id;
+        e.report.instrument_id = o.instrument_id;
+        e.report.side = o.side;
+        e.report.status = status;
         sink_->on_event(e);
+    };
+    std::lock_guard lock(m_);
+    if (cmd.kind == GatewayCmd::Kind::New) {
+        open_[cmd.order.cl_id] = cmd;
+        report(cmd.order, OrderStatus::New);
+    } else if (cmd.kind == GatewayCmd::Kind::Cancel) {
+        open_.erase(cmd.order.cl_id);
+        report(cmd.order, OrderStatus::Canceled);
+    } else if (cmd.kind == GatewayCmd::Kind::CancelAll) {
+        std::erase_if(open_, [&](const auto& o) {
+            if (o.second.account_id != cmd.account_id)
+                return false;
+            report(o.second.order, OrderStatus::Canceled);
+            return true;
+        });
     }
 }
 
@@ -192,9 +217,18 @@ std::vector<GatewayCmd> FakeGateway::received() const {
     return received_;
 }
 
+std::size_t FakeGateway::open_orders() const {
+    std::lock_guard lock(m_);
+    return open_.size();
+}
+
 void FakeGateway::write_metrics(std::string& out) const {
-    out += "# TYPE quant_gateway_commands_total counter\nquant_gateway_commands_total{venue=\"" +
-           std::string(to_string(venue_)) + "\"} " + std::to_string(commands_.load()) + "\n";
+    // 几个场所的指标接在同一页里，TYPE 只能有一行，否则 Prometheus 整页都不收
+    const std::string type = "# TYPE quant_gateway_commands_total counter\n";
+    if (out.find(type) == std::string::npos)
+        out += type;
+    out += "quant_gateway_commands_total{venue=\"" + std::string(to_string(venue_)) + "\"} " +
+           std::to_string(commands_.load()) + "\n";
 }
 
 } // namespace quant::trader

@@ -1,6 +1,7 @@
 #include "config.hpp"
 
 #include <algorithm>
+#include <cstddef>
 #include <initializer_list>
 #include <set>
 #include <span>
@@ -177,7 +178,12 @@ Config load_config(const std::string& path) {
     try {
         j = json::parse(text);
     } catch (const json::parse_error& e) {
-        bad(path, std::string("不是合法的 JSON：") + e.what());
+        // 只报位置。e.what() 里带着出错地方的原文，而实盘账户的密钥就写在这个文件里。
+        // byte 从 1 数起，指着读不懂的那个字符，它前面有几个换行就是第几行
+        const std::size_t before = std::min(e.byte - std::min<std::size_t>(e.byte, 1), text.size());
+        bad(path, "不是合法的 JSON，第 " +
+                      std::to_string(1 + std::ranges::count(text.substr(0, before), '\n')) +
+                      " 行附近");
     }
     Object o(j, "");
     Config c;
@@ -291,6 +297,7 @@ oms::AccountConfig make_account(const Config& config, const AccountSpec& spec) {
     a.risk = s.risk;
     a.marks = spec.marks;
     a.disabled = spec.disabled;
+    a.leftovers = spec.leftovers;
     a.bar_ns = spec.bar_minutes * kMinuteNs;
     return a;
 }

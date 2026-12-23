@@ -44,7 +44,7 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "输入日志末尾有写了一半的 %llu 字节，没有重放\n",
                              static_cast<unsigned long long>(r.tail_bytes));
             if (r.missing_lines > 0)
-                std::fprintf(stderr, "当时的输出少了最后 %llu 行，进程多半是被杀的\n",
+                std::fprintf(stderr, "进程是被杀的，最后 %llu 行输出没来得及写\n",
                              static_cast<unsigned long long>(r.missing_lines));
             if (r.first_diff) {
                 std::fprintf(stderr, "和当时的输出不一致，%s\n", r.first_diff->c_str());

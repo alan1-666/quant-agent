@@ -8,6 +8,7 @@
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -44,19 +45,29 @@ public:
 
     // ---- 测试用 ----
     void set_down(bool down) { down_ = down; }
-    // 这些分钟没有线（open_time_ns）。start 之前调。
+    void set_stuck(bool stuck) { stuck_ = stuck; } // 心跳不动，像是卡死了
+    // 下面三个 start 之前调。
+    // 这些分钟没有线（open_time_ns）。
     void drop_bar(std::uint32_t id, std::int64_t open_time) { dropped_.insert({id, open_time}); }
-    std::int64_t polled_at() const { return polled_at_.load(); } // 行情已经发到哪个时刻
-    std::vector<core::GatewayCmd> received() const;              // 真的到了「交易所」的命令
+    void delay_backfill(std::uint32_t id, std::int64_t ns) { backfill_delay_[id] = ns; }
+    void delay_settlement(std::int64_t ns) { settle_delay_ = ns; } // 真交易所要过几秒才查得到
+    std::int64_t polled_at() const { return polled_at_.load(); }   // 行情已经发到哪个时刻
+    std::vector<core::GatewayCmd> received() const;                // 真的到了「交易所」的命令
+    std::size_t open_orders() const;                               // 还挂着几张
 
     // 一分钟里开盘在 price(t)、收盘在 price(t + 1 分钟)。
     static std::int64_t price(const core::Instrument& i, std::int64_t t);
     static core::Kline bar(const core::Instrument& i, std::int64_t open_time);
-    static constexpr std::int64_t kFundingEvery = 8 * kHourNs, kRate = 10'000; // 每 8 小时 0.01%
+    // 每 8 小时结算一次，每次的费率都不一样，用错了哪一次看得出来
+    static constexpr std::int64_t kFundingEvery = 8 * kHourNs;
+    static std::int64_t rate(std::int64_t settled_at) {
+        return 10'000 + settled_at / kFundingEvery % 7 * 1'000; // 0.010% 到 0.016%
+    }
 
 private:
     void loop();
     void poll();
+    void send_bars(std::int64_t now);
     void handle(const core::GatewayCmd& cmd);
 
     core::Venue venue_;
@@ -67,9 +78,12 @@ private:
     std::thread thread_;
     venues::EventSink* sink_ = nullptr;
     std::set<std::pair<std::uint32_t, std::int64_t>> dropped_;
-    std::int64_t next_bar_ = 0, next_funding_ = 0;
+    std::map<std::uint32_t, std::int64_t> next_bar_, backfill_delay_;
+    std::int64_t next_funding_ = 0, next_settle_ = 0, settle_delay_ = 0;
+    std::int64_t up_since_ = 0;                      // 最近一次连上的时刻
+    std::map<std::uint64_t, core::GatewayCmd> open_; // 挂着的单
     std::optional<bool> was_down_;
-    std::atomic<bool> down_{false}, stopped_{false};
+    std::atomic<bool> down_{false}, stuck_{false}, stopped_{false};
     std::atomic<std::int64_t> heartbeat_{0}, polled_at_{0};
     std::atomic<std::uint64_t> commands_{0};
     mutable std::mutex m_;

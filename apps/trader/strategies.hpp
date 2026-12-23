@@ -52,6 +52,10 @@ private:
     struct Series {
         std::deque<Bar> bars;                                    // 按开盘时间递增
         std::deque<std::pair<std::int64_t, std::int64_t>> rates; // 已结算的资金费率：时刻、费率
+        std::int64_t next_ns = 0;                                // 预测值里说的下一次结算
+        std::int64_t due_ns = 0;     // 最近一次到了点的结算，费率可能还没来
+        std::int64_t gave_up_ns = 0; // 到这一次为止不再等了
+        bool too_late = false;       // 最近这根线来得太晚，已经报过
     };
     enum class State : std::uint8_t {
         Running,
@@ -63,13 +67,14 @@ private:
         std::string name, sha256;
         std::vector<std::uint8_t> wasm;
         std::int64_t expires_at_ns = 0;
-        approval::Mode mode{};
         State state = State::Running;
         std::unique_ptr<wasm::InputLogWriter> log;
         std::unique_ptr<backtest::StrategyHost> host;
         std::int64_t created_ns = 0, cursor_ns = 0; // 下一根要处理的线不早于 cursor
         std::int64_t warm_until_ns = 0;             // 收盘不晚于它的线算预热。0：还没开始预热
         std::size_t warm_minutes = 0;
+        // 从这一分钟起，给出的目标核心线程可能嫌晚、没有执行。0：没有
+        std::int64_t owed_since_ns = 0;
     };
 
     void scan(std::int64_t now);
@@ -80,7 +85,11 @@ private:
     void close_module(Instance& s);
     void trap(Instance& s, std::int64_t now, const std::string& why);
     bool pump(Instance& s, std::int64_t now);
+    const Bar* bar_at(std::uint32_t id, std::int64_t open_time);
+    bool wait_for_funding(const Instance& s, std::int64_t open_time, std::int64_t first_arrival,
+                          std::int64_t now);
     void run(Instance& s, std::int64_t open_time, std::int64_t now);
+    void caught_up(Instance& s, std::int64_t now);
     void status(std::uint32_t strategy, core::StrategyStatus::State state, std::int64_t now,
                 const AccountSpec* spec = nullptr);
     void save_loaded() const;

@@ -36,6 +36,8 @@ struct SavedState {
     };
     std::map<std::uint32_t, Account> accounts;
     std::set<std::uint32_t> disabled; // 停用的策略号
+    // 账户 → 品种 → 平不掉的零头。换了策略也要留着，见 oms::AccountConfig::leftovers
+    std::map<std::uint32_t, std::map<std::uint32_t, std::int64_t>> leftovers;
 };
 
 nlohmann::json to_json(const SavedState& s);
