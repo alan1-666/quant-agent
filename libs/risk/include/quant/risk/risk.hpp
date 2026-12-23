@@ -94,6 +94,10 @@ public:
             sent_.pop_front();
         return static_cast<int>(sent_.size());
     }
+    // 最早什么时候能腾出一个名额。先调过 count，过期的已经清掉。
+    std::int64_t next_expiry(std::int64_t now_ns) const {
+        return (sent_.empty() ? now_ns : sent_.front()) + length_ns_;
+    }
 
 private:
     std::int64_t length_ns_;

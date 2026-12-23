@@ -9,6 +9,10 @@
 // 用法：trader 的 core 线程建一个 Desk，start 一次，之后每条输入都交给 on，
 // 把 out 里的命令按 account_id 发给对应的网关，把 circuits().take_events() 拿去告警。
 // 定时靠 Tick，建议每秒几次：超时、重挂、风控都在 Tick 里推进。
+//
+// 快照要对得上号：每条 Snapshot 命令的 order.cl_id 是这次请求的编号，网关要把它原样填进
+// AccountState 和 PositionState 的 snapshot_id。对不上当前这次请求的快照一律不用，只计数。
+// 没有编号就分不清一份快照是哪次请求的回答，超时之后重新要，旧的那份晚到会被当成新的。
 
 #include <algorithm>
 #include <cstdint>
@@ -51,7 +55,10 @@ struct RuntimeCounters {
     std::uint64_t bad_targets = 0;      // 没收齐、顺序不对、数值不合理
     std::uint64_t snapshot_timeouts = 0;
     std::uint64_t bad_snapshots = 0; // 没收齐，或者同一个品种出现两次
-    // 连续多少次对账时，有品种因为正在下单而没法比。一直涨说明这个账户长期没有真正对过账，要告警。
+    // 编号对不上当前请求的快照。偶尔一次是晚到的；每次都涨说明网关没有把编号填回来
+    std::uint64_t late_snapshots = 0;
+    // 连续多少次对账没有结论：有品种正在下单没法比，或者看到了差异但还没确认。
+    // 一直涨说明这个账户长期没有真正对过账，要告警。
     std::uint64_t reconcile_skipped_in_a_row = 0;
 };
 
@@ -81,8 +88,8 @@ private:
         std::int64_t mark = 0, mark_ns = 0;
         std::int64_t snap_position = 0, liq_price = 0; // 上一次快照里的
         std::int64_t last_activity_ns = 0;             // 最近一次发单或收到回报
-        std::int64_t suspect_diff = 0;                 // 上一次能比的快照差了多少
-        std::int64_t diff = 0;                         // 确认过的差额
+        // 上一次快照差了多少，还没确认。中间又发过单就清掉。确认过的差额在 Oms::venue_diff
+        std::int64_t suspect_diff = 0;
         bool ready() const { return bid > 0 && ask > 0 && mark > 0; }
     };
     struct TargetGroup {
@@ -110,7 +117,6 @@ private:
     void on_snapshot(const Snapshot& s);
     void reconcile();
 
-    void begin_cancel(std::vector<core::GatewayCmd>& out);
     void request_snapshot(std::vector<core::GatewayCmd>& out);
     void recover(std::vector<core::GatewayCmd>& out);
     void apply_target();
@@ -124,7 +130,12 @@ private:
 
     Phase phase_ = Phase::Reconciling;
     bool started_ = false;
-    bool cancelling_ = false;       // Reconciling 分两步：撤单、等快照
+    // Reconciling 里走到哪一步
+    enum class Step : std::uint8_t {
+        Cancel,   // 还没发撤单：刚开始，或者场所不可用
+        Quiet,    // 撤单发了，等安静下来
+        Snapshot, // 等快照
+    } step_ = Step::Cancel;
     std::int64_t step_ns_ = 0;      // 这一步什么时候开始的
     std::int64_t last_exec_ns_ = 0; // 恢复期间最近一条回报
 
@@ -132,7 +143,7 @@ private:
     std::int64_t last_bar_ns_ = 0;
 
     std::optional<Snapshot> snapshot_;   // 正在收的
-    std::int64_t snapshot_asked_ns_ = 0; // 最近一次要快照的时间
+    std::int64_t snapshot_asked_ns_ = 0; // 最近一次要快照的时间，也是这次请求的编号
     bool snapshot_waiting_ = false;
     std::int64_t next_snapshot_ns_ = 0;
 

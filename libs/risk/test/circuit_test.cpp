@@ -217,6 +217,8 @@ TEST(OrderWindow, CountsOnlyWhatIsStillInside) {
     w.add(0);
     w.add(5);
     EXPECT_EQ(w.count(9), 2);
-    EXPECT_EQ(w.count(10), 1); // 刚好满 10：滑出去
+    EXPECT_EQ(w.count(10), 1);        // 刚好满 10：滑出去
+    EXPECT_EQ(w.next_expiry(10), 15); // 剩下的那个是 5 发的
     EXPECT_EQ(w.count(15), 0);
+    EXPECT_EQ(w.next_expiry(15), 25); // 空的：等满一个窗口
 }

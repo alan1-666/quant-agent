@@ -68,10 +68,13 @@ void AccountRuntime::command(GatewayCmd::Kind kind, const OrderRequest& order,
 void AccountRuntime::flush(std::vector<GatewayCmd>& out) {
     for (const auto& c : cmds_) {
         switch (c.kind) {
-        case Command::Kind::New:
-            book(c.order.instrument_id)->last_activity_ns = now_;
+        case Command::Kind::New: {
+            Book* b = book(c.order.instrument_id);
+            b->last_activity_ns = now_;
+            b->suspect_diff = 0; // 有了新的一单，上一次的怀疑作废，见 reconcile
             command(GatewayCmd::Kind::New, c.order, out);
             break;
+        }
         case Command::Kind::Cancel:
             command(GatewayCmd::Kind::Cancel, c.order, out);
             break;
@@ -91,39 +94,48 @@ void AccountRuntime::start(std::int64_t now, std::vector<GatewayCmd>& out) {
     phase_ = Phase::Reconciling;
     circuits_.set_automatic(Scope::Account, config_.oms.account_id, CircuitState::Halted,
                             Reason::Recovering, now_);
-    begin_cancel(out);
-}
-
-void AccountRuntime::begin_cancel(std::vector<GatewayCmd>& out) {
-    cancelling_ = true;
-    step_ns_ = now_;
-    snapshot_.reset();
-    command(GatewayCmd::Kind::CancelAll, {}, out);
+    step_ = Step::Cancel;
+    snapshot_waiting_ = false;
+    recover(out);
 }
 
 void AccountRuntime::request_snapshot(std::vector<GatewayCmd>& out) {
-    snapshot_asked_ns_ = now_;
+    // 用时间当编号，重启前后也不会重复；同一时刻要两次就往后错 1 纳秒
+    snapshot_asked_ns_ = std::max(snapshot_asked_ns_ + 1, now_);
     snapshot_waiting_ = true;
     next_snapshot_ns_ = now_ + config_.snapshot_every_ns;
-    command(GatewayCmd::Kind::Snapshot, {}, out);
+    OrderRequest request;
+    request.cl_id = static_cast<std::uint64_t>(snapshot_asked_ns_);
+    command(GatewayCmd::Kind::Snapshot, request, out);
 }
 
 // 撤单没有「全部撤完」的回执（本来就没有挂单时一条回报也不会来），所以用「安静了一段时间」当完成。
 // 拉快照期间又来了回报，说明还有单在动，快照可能是动之前的，从撤单重来。
+//
+// 撤单没发出去时同样是安静的。所以场所不可用期间停在第一步、什么都不发，之前发出去的也当作丢了，
+// 恢复之后从撤单重来。
 void AccountRuntime::recover(std::vector<GatewayCmd>& out) {
-    if (cancelling_) {
-        if (now_ - std::max(step_ns_, last_exec_ns_) >= config_.cancel_quiet_ns) {
-            cancelling_ = false;
-            step_ns_ = now_;
-            request_snapshot(out);
-        } else if (now_ - step_ns_ >= config_.step_timeout_ns) {
-            ++counters_.recovery_retries;
-            begin_cancel(out);
-        }
-    } else if (last_exec_ns_ >= step_ns_ || now_ - step_ns_ >= config_.step_timeout_ns) {
-        ++counters_.recovery_retries;
-        begin_cancel(out);
+    if (!venue_down_ && step_ == Step::Quiet &&
+        now_ - std::max(step_ns_, last_exec_ns_) >= config_.cancel_quiet_ns) {
+        step_ = Step::Snapshot;
+        step_ns_ = now_;
+        request_snapshot(out);
+        return;
     }
+    if (step_ != Step::Cancel) {
+        bool timeout = now_ - step_ns_ >= config_.step_timeout_ns;
+        bool moved = step_ == Step::Snapshot && last_exec_ns_ >= step_ns_;
+        if (!venue_down_ && !timeout && !moved)
+            return;
+        ++counters_.recovery_retries;
+        step_ = Step::Cancel;
+        snapshot_waiting_ = false; // 之前要的快照，什么时候到都不用了
+    }
+    if (venue_down_)
+        return;
+    step_ = Step::Quiet;
+    step_ns_ = now_;
+    command(GatewayCmd::Kind::CancelAll, {}, out);
 }
 
 // ---- 行情 ----
@@ -136,8 +148,8 @@ void AccountRuntime::push_market(const Book& b) {
 void AccountRuntime::on_mark(Book& b, std::int64_t mark, std::int64_t ts) {
     // 两次快照之间，权益跟着标记价格走。价格乘数量是精确的，不会越加越偏
     if (b.mark > 0)
-        equity_ +=
-            notional(mark - b.mark, b.info.price_exp, oms_.position(b.info.id), b.info.qty_exp);
+        equity_ += notional(mark - b.mark, b.info.price_exp, oms_.venue_position(b.info.id),
+                            b.info.qty_exp);
     b.mark = mark;
     b.mark_ns = ts;
 }
@@ -256,6 +268,11 @@ void AccountRuntime::apply_target() {
 // ---- 快照和对账 ----
 
 void AccountRuntime::on_snapshot(const Snapshot& s) {
+    // 不是当前这次请求的回答：晚到的旧快照，或者恢复已经从撤单重来了
+    if (!snapshot_waiting_ || s.account.snapshot_id != snapshot_asked_ns_) {
+        ++counters_.late_snapshots;
+        return;
+    }
     std::set<std::uint32_t> seen;
     for (const auto& p : s.positions)
         if (!seen.insert(p.instrument_id).second) {
@@ -263,10 +280,6 @@ void AccountRuntime::on_snapshot(const Snapshot& s) {
             ++counters_.bad_snapshots;
             return;
         }
-    // 恢复时撤单还没安静下来，这份快照可能是撤单之前的
-    if (phase_ == Phase::Reconciling && (cancelling_ || last_exec_ns_ >= step_ns_))
-        return;
-
     snapshot_waiting_ = false;
     equity_ = s.account.equity;
     maint_margin_ = s.account.maint_margin;
@@ -286,7 +299,7 @@ void AccountRuntime::on_snapshot(const Snapshot& s) {
     if (phase_ == Phase::Reconciling) {
         for (auto& b : books_) {
             oms_.adopt(b.info.id, b.snap_position);
-            b.suspect_diff = b.diff = 0;
+            b.suspect_diff = 0;
         }
         venue_rejects_ = 0;
         phase_ = Phase::WaitingTarget;
@@ -302,9 +315,10 @@ void AccountRuntime::on_snapshot(const Snapshot& s) {
 //   1. 只在「安静」的时候比：这个品种没有活着的单，而且从要快照到现在没有任何动静。
 //      成交总是发生在一张活着的单上，它的回报没到之前这张单在我们这里一直是活的，
 //      所以快照里多出来的在途成交，都会被这一条挡掉。
-//   2. 连续两次能比的快照，差额相同且不为 0，才算数。挡的是交易所那边的快照本身慢半拍：
-//      刚成交完，REST 返回的还是旧持仓，下一次就对了。
-// 不安静的那次既不算确认，也不清掉上一次的怀疑。
+//   2. 连续两次快照差额相同且不为 0，两次之间也没有发过单，才算数。挡的是交易所那边的快照
+//      本身慢半拍：刚成交完，REST 返回的还是旧持仓，下一次就对了。中间发过单就从头数：
+//      每笔数量相同时，两笔成交各慢一次，差额也相同，那不是同一个差异。
+// 已经确认的差额要变成另一个数，也要走同样的两次：平仓是按它算数量的。
 void AccountRuntime::reconcile() {
     bool skipped = false;
     for (auto& b : books_) {
@@ -313,12 +327,12 @@ void AccountRuntime::reconcile() {
             continue;
         }
         std::int64_t diff = b.snap_position - oms_.position(b.info.id);
-        if (diff == 0)
-            b.diff = 0;
-        else if (b.diff != 0 || diff == b.suspect_diff)
-            b.diff = diff;
-        else
+        if (diff == 0 || diff == b.suspect_diff) {
+            oms_.set_venue_diff(b.info.id, diff);
+        } else {
             next_snapshot_ns_ = now_ + config_.snapshot_confirm_ns; // 第一次发现，尽快再看一次
+            skipped = true;
+        }
         b.suspect_diff = diff;
     }
     counters_.reconcile_skipped_in_a_row = skipped ? counters_.reconcile_skipped_in_a_row + 1 : 0;
@@ -343,9 +357,10 @@ void AccountRuntime::evaluate(std::int64_t now) {
     f.reconcile_diff = foreign_position_;
     f.diff_instrument = foreign_position_ ? foreign_instrument_ : 0;
     for (const auto& b : books_) {
-        std::int64_t position = oms_.position(b.info.id);
-        if (b.diff != 0 && f.reconcile_diff == 0) {
-            f.reconcile_diff = b.diff;
+        // 对不上时按交易所那边的持仓算离强平多远，否则本地是 0、交易所还有仓位时没人盯着
+        std::int64_t position = oms_.venue_position(b.info.id);
+        if (std::int64_t diff = oms_.venue_diff(b.info.id); diff != 0 && f.reconcile_diff == 0) {
+            f.reconcile_diff = diff;
             f.diff_instrument = b.info.id;
         }
         // 强平价是按快照里的持仓算的，方向变了就不能再用，等下一次快照
@@ -385,6 +400,10 @@ void AccountRuntime::settle(std::vector<GatewayCmd>& out) {
     apply_target();
     oms_.on_timer(now_, cmds_);
     flush(out);
+    if (venue_down_) {
+        snapshot_waiting_ = false; // 不可用期间什么都不发，之前要的也当作丢了
+        return;
+    }
     if (snapshot_waiting_ && now_ - snapshot_asked_ns_ >= config_.step_timeout_ns) {
         ++counters_.snapshot_timeouts;
         request_snapshot(out);

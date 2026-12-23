@@ -731,6 +731,22 @@ TEST(Unavailable, NothingIsSentUntilTheVenueIsBack) {
     EXPECT_EQ(out[0].kind, Command::Kind::Cancel); // 查到还挂着：停机状态下撤掉
 }
 
+// 只有一个品种不可用（交易所停了这个合约）：定时之外的两条路也不能发。
+TEST(Unavailable, ASingleInstrumentIsFrozenOnEveryPath) {
+    Fixture f(clamped());
+    f.oms.on_target(1, 0.5, 0, f.out);
+    auto o = f.only().order;
+    f.oms.on_md_status(1, MdStatus::State::Unavailable);
+    f.report(o, OrderStatus::PartiallyFilled, 1 * kSec, 40);
+    f.report(o, OrderStatus::Canceled, 1 * kSec); // 还差 60，平时会马上再挂一张
+    EXPECT_TRUE(f.take().empty());
+    f.oms.on_target(1, -0.5, 2 * kSec, f.out);
+    EXPECT_TRUE(f.take().empty());
+    f.oms.on_md_status(1, MdStatus::State::Ok);
+    f.oms.on_timer(3 * kSec, f.out);
+    EXPECT_EQ(f.only().order.side, Side::Sell);
+}
+
 TEST(Unavailable, ATargetReceivedDuringAnOutageDoesNotUndoAFlatten) {
     quant::risk::Circuits circuits;
     Instrument info = btc();

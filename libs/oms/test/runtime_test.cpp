@@ -71,14 +71,22 @@ struct Rig {
     Desk desk;
     std::vector<GatewayCmd> out;
     std::int64_t now = kT0;
-    std::int64_t snapshot_id = 0;
+    std::int64_t asked_ = 0;
 
     explicit Rig(AccountConfig a = account(7, 3)) : desk({std::move(a)}) {}
 
     AccountRuntime& rt() { return *desk.accounts()[0]; }
     std::int64_t position(std::uint32_t id = 1) { return rt().oms().position(id); }
     CircuitState state() { return rt().oms().state(); }
+    // 最近一次要快照的编号
+    std::int64_t asked() {
+        for (const auto& c : out)
+            if (c.kind == CmdKind::Snapshot)
+                asked_ = static_cast<std::int64_t>(c.order.cl_id);
+        return asked_;
+    }
     std::vector<GatewayCmd> take(std::optional<CmdKind> only = {}) {
+        asked();
         auto all = std::exchange(out, {});
         if (only)
             std::erase_if(all, [&](const GatewayCmd& c) { return c.kind != *only; });
@@ -98,9 +106,11 @@ struct Rig {
         desk.on(Bbo{.recv_ts = now, .instrument_id = id, .bid = mark - 1, .ask = mark + 1}, out);
         desk.on(Funding{.recv_ts = now, .instrument_id = id, .mark = mark}, out);
     }
+    // 回答最近一次请求；给了 request 就是回答那一次。
     void snapshot(std::vector<std::pair<std::uint32_t, std::int64_t>> positions,
-                  Money equity = 10'000 * kUsd, std::int64_t liq = 0, Money maint = 0) {
-        ++snapshot_id;
+                  Money equity = 10'000 * kUsd, std::int64_t liq = 0, Money maint = 0,
+                  std::int64_t request = 0) {
+        const std::int64_t snapshot_id = request ? request : asked();
         desk.on(AccountState{.recv_ts = now,
                              .snapshot_id = snapshot_id,
                              .account_id = 3,
@@ -116,6 +126,19 @@ struct Rig {
                                   .position = qty,
                                   .liq_price = liq},
                     out);
+    }
+    // 过 30 秒，定时要一次快照并马上回答。
+    void sync(std::vector<std::pair<std::uint32_t, std::int64_t>> positions,
+              Money equity = 10'000 * kUsd, std::int64_t liq = 0, Money maint = 0) {
+        tick(30 * kSec);
+        now += 100 * kMs;
+        snapshot(std::move(positions), equity, liq, maint);
+    }
+    void venue(MdStatus::State s, std::uint32_t instrument = 0) {
+        desk.on(
+            MdStatus{
+                .recv_ts = now, .venue = Venue::BinanceUm, .instrument_id = instrument, .state = s},
+            out);
     }
     void target(double weight, std::int64_t bar_close = 0) {
         desk.on(TargetWeight{.bar_close_ns = bar_close ? bar_close : now,
@@ -268,14 +291,100 @@ TEST(Recovery, EndlessReportsDoNotStallTheCancelStepSilently) {
     EXPECT_EQ(r.rt().counters().recovery_retries, 1u);
 }
 
+// 撤单没发出去时同样是安静的，不能当成撤完了。
+TEST(Recovery, AnOutageAtStartPostponesTheCancelInsteadOfAssumingIt) {
+    Rig r;
+    r.venue(MdStatus::State::Unavailable);
+    r.desk.start(r.now, r.out);
+    for (int i = 0; i < 60; ++i)
+        r.tick(kSec);
+    EXPECT_TRUE(r.take().empty());
+    EXPECT_EQ(r.rt().counters().recovery_retries, 0u); // 还没开始，不算重来
+
+    r.venue(MdStatus::State::Ok);
+    EXPECT_EQ(r.count(CmdKind::CancelAll), 1u);
+    r.tick(2 * kSec - 1); // 安静时间从真正发出撤单算起
+    EXPECT_TRUE(r.take().empty());
+    r.tick(1);
+    EXPECT_EQ(r.count(CmdKind::Snapshot), 1u);
+    r.snapshot({{1, 40}});
+    EXPECT_EQ(r.rt().phase(), Phase::WaitingTarget);
+}
+
+TEST(Recovery, AnOutageHalfwayStartsOverFromTheCancel) {
+    // 断在等安静的时候、安静刚好够久的那一刻、等快照的时候
+    for (std::int64_t quiet : {kSec, 2 * kSec, 3 * kSec}) {
+        SCOPED_TRACE(quiet);
+        Rig r;
+        r.desk.start(r.now, r.out);
+        if (quiet > 2 * kSec)
+            r.tick(2 * kSec);
+        r.now = kT0 + quiet;
+        r.take();
+        r.venue(MdStatus::State::Unavailable);
+        EXPECT_TRUE(r.take().empty());
+        EXPECT_EQ(r.rt().counters().recovery_retries, 1u);
+        r.snapshot({{1, 40}}); // 断线前要的，这时才到：不用
+        r.tick(20 * kSec);
+        EXPECT_TRUE(r.take().empty());
+        EXPECT_EQ(r.rt().phase(), Phase::Reconciling);
+        r.venue(MdStatus::State::Ok);
+        EXPECT_EQ(r.count(CmdKind::CancelAll), 1u);
+        r.tick(2 * kSec);
+        r.snapshot({{1, 40}});
+        EXPECT_EQ(r.position(), 40);
+        EXPECT_EQ(r.rt().counters().recovery_retries, 1u);
+    }
+}
+
+// 超时重来之后，上一次请求的回答才到。
+TEST(Recovery, OnlyTheAnswerToTheCurrentRequestIsAdopted) {
+    Rig r;
+    r.desk.start(r.now, r.out);
+    r.market();
+    r.tick(2 * kSec);
+    const std::int64_t first = r.asked();
+    r.tick(10 * kSec); // 超时，从撤单重来
+    r.now += 100 * kMs;
+    OrderRequest old{
+        .cl_id = 5, .instrument_id = 1, .side = Side::Buy, .kind = {}, .price = 1, .qty = 50};
+    r.report(old, OrderStatus::Filled, 50); // 交易所的持仓变成 50
+    r.tick(2 * kSec);
+    ASSERT_NE(r.asked(), first);
+    r.snapshot({}, 10'000 * kUsd, 0, 0, first);
+    EXPECT_EQ(r.rt().phase(), Phase::Reconciling);
+    EXPECT_EQ(r.rt().counters().late_snapshots, 1u);
+    r.take();
+    r.snapshot({{1, 50}});
+    EXPECT_EQ(r.position(), 50);
+    r.target(0.5);
+    EXPECT_EQ(r.new_order().qty, 50); // 目标 100，已有 50
+}
+
+TEST(Recovery, StartingOverIgnoresASnapshotAskedForBefore) {
+    Rig r;
+    r.boot({{1, 40}});
+    r.tick(30 * kSec);
+    const std::int64_t before = r.asked();
+    r.desk.start(r.now, r.out); // 同一时刻重来：编号也不能一样
+    r.snapshot({{1, 40}});
+    EXPECT_EQ(r.rt().phase(), Phase::Reconciling);
+    r.tick(2 * kSec);
+    r.snapshot({{1, 40}}, 10'000 * kUsd, 0, 0, before);
+    EXPECT_EQ(r.rt().phase(), Phase::Reconciling);
+    r.snapshot({{1, 43}});
+    EXPECT_EQ(r.position(), 43);
+}
+
 TEST(Recovery, IncompleteOrAmbiguousSnapshotsAreNotAdopted) {
     Rig r;
     r.desk.start(r.now, r.out);
     r.tick(2 * kSec);
-    r.desk.on(AccountState{.recv_ts = r.now, .snapshot_id = 90, .account_id = 3, .n_positions = 2},
-              r.out);
+    r.desk.on(
+        AccountState{.recv_ts = r.now, .snapshot_id = r.asked(), .account_id = 3, .n_positions = 2},
+        r.out);
     r.desk.on(PositionState{.recv_ts = r.now,
-                            .snapshot_id = 90,
+                            .snapshot_id = r.asked(),
                             .account_id = 3,
                             .instrument_id = 1,
                             .position = 1},
@@ -362,6 +471,17 @@ TEST(Targets, LateOnesAreDroppedAndCounted) {
     r.target(0.9, r.now - kMin - 1);
     r.target(0.9, r.now - 2 * kMin); // 比已经执行的还旧
     EXPECT_EQ(r.rt().counters().late_targets, 3u);
+}
+
+TEST(Targets, OlderThanTheOneAlreadyExecutedAreDropped) {
+    Rig r;
+    r.boot();
+    r.target(0.5);
+    r.take();
+    r.target(-0.5, r.now - kSec); // 没过一根 K 线，但比已经执行的旧
+    r.tick(kSec);
+    EXPECT_TRUE(r.take().empty());
+    EXPECT_EQ(r.rt().counters().late_targets, 1u);
 }
 
 TEST(Targets, WaitForMarketDataInsteadOfVanishing) {
@@ -492,24 +612,146 @@ TEST(Reconcile, FillsStillOnTheirWayNeverCount) {
     }
     EXPECT_EQ(r.rt().counters().reconcile_skipped_in_a_row, 4u);
     EXPECT_EQ(r.state(), CircuitState::Active);
+    r.tick(30 * kSec);
     r.report(o, OrderStatus::PartiallyFilled, 60);
     r.report(o, OrderStatus::Filled, 40);
     // 快照是在成交之前要的，到得比成交晚：这一次也不能比
     r.snapshot({{1, 60}});
     EXPECT_EQ(r.rt().counters().reconcile_skipped_in_a_row, 5u);
-    r.tick(30 * kSec);
+    r.take();
+    r.tick(5 * kSec);
+    EXPECT_EQ(r.count(CmdKind::Snapshot), 0u); // 没有起疑，不用提前再看
+    r.tick(25 * kSec);
     r.now += 1;
     r.snapshot({{1, 100}});
     EXPECT_EQ(r.rt().counters().reconcile_skipped_in_a_row, 0u);
     EXPECT_EQ(r.state(), CircuitState::Active);
 }
 
+// 每笔成交 50，两次快照各慢一笔：差额都是 -50，但不是同一个差异。
+TEST(Reconcile, EqualLagsWithAFillInBetweenAreNotAConfirmation) {
+    Rig r;
+    r.boot();
+    r.target(0.25);
+    r.report(r.new_order(), OrderStatus::Filled, 50);
+    r.sync({}); // 慢一笔：先怀疑
+    r.target(0.5);
+    auto o = r.new_order();
+    r.report(o, OrderStatus::New);
+    r.tick(5 * kSec);
+    r.now += 100 * kMs;
+    r.snapshot({{1, 50}}); // 快照是对的，但有活着的单，没法比
+    r.report(o, OrderStatus::Filled, 50);
+    r.sync({{1, 50}}); // 又慢一笔
+    EXPECT_EQ(r.state(), CircuitState::Active);
+    // 一直停在「怀疑」也没有结论，要能从计数里看出来
+    EXPECT_EQ(r.rt().counters().reconcile_skipped_in_a_row, 3u);
+    r.tick(5 * kSec);
+    r.now += 100 * kMs;
+    r.snapshot({{1, 50}}); // 这次中间没有动静，是真的
+    EXPECT_EQ(r.state(), CircuitState::Halted);
+}
+
+TEST(Reconcile, ALateAnswerToAnEarlierRequestIsNotCompared) {
+    Rig r;
+    r.boot();
+    r.target(0.5);
+    auto o = r.new_order();
+    r.report(o, OrderStatus::New);
+    r.tick(30 * kSec);
+    const std::int64_t first = r.asked();
+    r.report(o, OrderStatus::Filled, 100);
+    r.tick(10 * kSec); // 超时，再要一次
+    ASSERT_NE(r.asked(), first);
+    r.now += kMs;
+    for (int i = 0; i < 2; ++i) // 成交之前取的。只看时间的话，它像是成交之后要的
+        r.snapshot({}, 10'000 * kUsd, 0, 0, first);
+    EXPECT_EQ(r.state(), CircuitState::Active);
+    r.snapshot({{1, 100}});
+    EXPECT_EQ(r.rt().counters().reconcile_skipped_in_a_row, 0u);
+    EXPECT_EQ(r.rt().counters().late_snapshots, 2u);
+}
+
+// 持仓确认对不上之后再平仓：平的是交易所那边有的数量，不是本地记错的数量。
+TEST(Reconcile, FlattenClosesWhatTheVenueHolds) {
+    for (std::int64_t real : {30, 0, 160, -20}) {
+        SCOPED_TRACE(real);
+        Rig r;
+        r.boot({{1, 100}});
+        r.target(0.5);
+        r.sync({{1, real}});
+        r.sync({{1, real}});
+        EXPECT_EQ(r.state(), CircuitState::Halted);
+        r.take();
+        r.admin(AdminCmd::Kind::Flatten, Scope::Account, 3);
+        if (real == 0) {
+            EXPECT_EQ(r.count(CmdKind::New), 0u);
+            continue;
+        }
+        auto o = r.new_order();
+        EXPECT_EQ(o.side, real > 0 ? Side::Sell : Side::Buy);
+        EXPECT_EQ(o.qty, std::abs(real));
+        r.report(o, OrderStatus::Filled, o.qty);
+        EXPECT_EQ(r.rt().oms().venue_position(1), 0);
+        EXPECT_EQ(r.position(), 100 - real); // 本地的数不改，只跟着成交走
+        r.sync({{1, real}});                 // 快照慢半拍，还是平仓前的：不能再平一遍
+        r.sync({});
+        EXPECT_EQ(r.count(CmdKind::New), 0u);
+        EXPECT_EQ(r.state(), CircuitState::Flatten);
+    }
+}
+
+TEST(Reconcile, LiquidationDistanceFollowsTheVenuePosition) {
+    Rig r;
+    r.boot({{1, 100}});
+    r.target(0.5);
+    r.sync({{1, 30}}, 10'000 * kUsd, 470'000);
+    r.sync({{1, 30}}, 10'000 * kUsd, 470'000);
+    r.take();
+    r.market(490'000); // 离强平价 4.08%
+    r.tick(kSec);
+    EXPECT_EQ(r.state(), CircuitState::Flatten);
+    EXPECT_EQ(r.new_order().qty, 30);
+
+    Rig hidden; // 本地以为是空仓，交易所还有
+    hidden.boot();
+    hidden.target(0.0);
+    hidden.sync({{1, 30}}, 10'000 * kUsd, 470'000);
+    hidden.sync({{1, 30}}, 10'000 * kUsd, 470'000);
+    hidden.take();
+    hidden.market(490'000);
+    EXPECT_EQ(hidden.rt().equity(), 9'970 * kUsd); // 0.03 个跌了 1000 美元
+    hidden.tick(kSec);
+    EXPECT_EQ(hidden.new_order().qty, 30);
+}
+
+// 差异还没确认就平仓，会按本地的数量平过头。确认之后要自己补平回来。
+TEST(Reconcile, OvershootBeforeConfirmationIsCorrected) {
+    Rig r;
+    r.boot({{1, 100}});
+    r.target(0.5);
+    r.sync({{1, 30}}); // 只看到一次
+    r.take();
+    r.admin(AdminCmd::Kind::Flatten, Scope::Account, 3);
+    auto o = r.new_order();
+    EXPECT_EQ(o.qty, 100);
+    r.report(o, OrderStatus::Filled, 100);
+    for (int i = 0; i < 2; ++i) {
+        r.tick(5 * kSec);
+        r.now += 100 * kMs;
+        r.snapshot({{1, -70}});
+    }
+    o = r.new_order();
+    EXPECT_EQ(o.side, Side::Buy);
+    EXPECT_EQ(o.qty, 70);
+}
+
 TEST(Reconcile, APositionInAnInstrumentWeDoNotTradeCountsAtOnce) {
     Rig r;
     r.boot();
-    r.snapshot({{9, 0}}); // 有这一条但数量是 0：没事
+    r.sync({{9, 0}}); // 有这一条但数量是 0：没事
     EXPECT_NE(r.state(), CircuitState::Halted);
-    r.snapshot({{9, -2}});
+    r.sync({{9, -2}});
     EXPECT_EQ(r.state(), CircuitState::Halted);
     EXPECT_EQ(r.desk.circuits().take_events().back().cause.instrument_id, 9u);
 }
@@ -522,8 +764,24 @@ TEST(Reconcile, AFillWeCannotPlaceTriggersAnImmediateSnapshot) {
     OrderRequest stranger{
         .cl_id = 99, .instrument_id = 1, .side = {}, .kind = {}, .price = 1, .qty = 1};
     r.report(stranger, OrderStatus::Filled, 1);
-    EXPECT_EQ(r.count(CmdKind::Snapshot), 1u);
+    r.report(stranger, OrderStatus::Filled, 1); // 同一时刻又一条：两次请求的编号要不同
+    auto asks = r.take(CmdKind::Snapshot);
+    ASSERT_EQ(asks.size(), 2u);
+    EXPECT_NE(asks[0].order.cl_id, asks[1].order.cl_id);
     EXPECT_EQ(r.position(), 0);
+}
+
+TEST(Reconcile, AShortOutageIsFollowedByASnapshotAtOnce) {
+    Rig r;
+    r.boot();
+    r.tick(30 * kSec);
+    EXPECT_EQ(r.count(CmdKind::Snapshot), 1u); // 要了，还没答就断了
+    r.venue(MdStatus::State::Unavailable);
+    r.tick(15 * kSec);
+    EXPECT_TRUE(r.take().empty());
+    r.venue(MdStatus::State::Ok); // 断线期间可能漏了成交
+    EXPECT_EQ(r.count(CmdKind::Snapshot), 1u);
+    EXPECT_EQ(r.rt().counters().snapshot_timeouts, 0u); // 断线丢的不算交易所没答
 }
 
 TEST(Reconcile, MissingSnapshotsAreAskedForAgain) {
@@ -591,7 +849,7 @@ TEST(Live, LiquidationDistanceAndMarginRatio) {
     Rig r;
     r.boot({{1, -100}});
     r.target(-0.5);
-    r.snapshot({{1, -100}}, 10'000 * kUsd, 530'000); // 空头，强平价在上方 6%
+    r.sync({{1, -100}}, 10'000 * kUsd, 530'000); // 空头，强平价在上方 6%
     EXPECT_EQ(r.state(), CircuitState::Active);
     r.market(505'000); // 离强平价 4.95%
     r.tick(kSec);
@@ -604,8 +862,49 @@ TEST(Live, LiquidationDistanceAndMarginRatio) {
     Rig m;
     m.boot({{1, 100}});
     m.target(0.5);
-    m.snapshot({{1, 100}}, 10'000 * kUsd, 0, 5'000 * kUsd);
+    m.sync({{1, 100}}, 10'000 * kUsd, 0, 5'000 * kUsd);
     EXPECT_EQ(m.state(), CircuitState::ReduceOnly);
+}
+
+// 反手之后，快照里的强平价还是按旧方向算的。
+TEST(Live, ALiquidationPriceForTheOldSideIsNotUsed) {
+    Rig r;
+    r.boot({{1, 100}});
+    r.target(0.5);
+    r.sync({{1, 100}}, 10'000 * kUsd, 400'000); // 多头，强平价在下方 20%
+    r.take();
+    r.target(-0.5);
+    auto o = r.new_order();
+    r.report(o, OrderStatus::Filled, 200);
+    EXPECT_EQ(r.position(), -100);
+    r.tick(kSec);
+    EXPECT_EQ(r.state(), CircuitState::Active);
+    r.sync({{1, -100}}, 10'000 * kUsd, 520'000); // 新的一份：上方 4%
+    EXPECT_EQ(r.state(), CircuitState::Flatten);
+}
+
+// 盘口和标记价格两条流，断了哪一条都只许减仓。
+TEST(Live, EitherFeedGoingQuietCountsAsStale) {
+    for (bool bbo_alive : {true, false}) {
+        SCOPED_TRACE(bbo_alive);
+        auto cfg = account(7, 3);
+        cfg.oms.limits.stale_after_ns = 5 * kSec;
+        Rig r(cfg);
+        r.boot({{1, 40}});
+        for (int i = 0; i < 10; ++i) {
+            r.now += kSec;
+            if (bbo_alive)
+                r.desk.on(Bbo{.recv_ts = r.now, .instrument_id = 1, .bid = 499'999, .ask = 500'001},
+                          r.out);
+            else
+                r.desk.on(Funding{.recv_ts = r.now, .instrument_id = 1, .mark = 500'000}, r.out);
+        }
+        r.target(0.5);
+        r.tick();
+        EXPECT_EQ(r.count(CmdKind::New), 0u); // 不加仓
+        r.target(0.0);
+        EXPECT_EQ(r.count(CmdKind::New), 1u); // 减仓可以
+    }
 }
 
 TEST(Live, TrapHoldsUntilTheStrategyIsReloaded) {
@@ -694,19 +993,14 @@ TEST(Live, AVenueOutageFreezesAndThenResumesByItself) {
     r.target(0.5);
     auto o = r.new_order();
     r.report(o, OrderStatus::New);
-    auto venue = [&](MdStatus::State s) {
-        r.desk.on(MdStatus{.recv_ts = r.now, .venue = Venue::BinanceUm, .state = s}, r.out);
-    };
-    venue(MdStatus::State::Unavailable);
+    r.venue(MdStatus::State::Unavailable);
     EXPECT_EQ(r.state(), CircuitState::Unavailable);
     r.target(-0.5); // 新目标要撤单重下，但现在发什么都没用
     for (int i = 0; i < 60; ++i)
         r.tick(kSec);
-    auto during = r.take();
-    EXPECT_TRUE(std::all_of(during.begin(), during.end(),
-                            [](const GatewayCmd& c) { return c.kind == CmdKind::Snapshot; }));
+    EXPECT_TRUE(r.take().empty()); // 快照也不要：要了也没人答
     r.now += kMs;
-    venue(MdStatus::State::Ok);
+    r.venue(MdStatus::State::Ok);
     EXPECT_EQ(r.state(), CircuitState::Active);
     auto after = r.take();
     EXPECT_TRUE(std::any_of(after.begin(), after.end(),
@@ -738,10 +1032,11 @@ TEST(Desk, AResumedVenueIsReviewedByEveryoneBeforeAnyoneTrades) {
     quote();
     d.on(Tick{now += 2 * kSec}, out);
     for (std::uint32_t id : {11u, 12u})
-        d.on(
-            AccountState{
-                .recv_ts = now, .snapshot_id = 1, .account_id = id, .equity = 10'000 * kUsd},
-            out);
+        d.on(AccountState{.recv_ts = now,
+                          .snapshot_id = now, // 编号就是要快照的时间
+                          .account_id = id,
+                          .equity = 10'000 * kUsd},
+             out);
     target(2); // 账户 12 的单一直没有回音
     for (int i = 0; i < 40; ++i)
         d.on(Tick{now += kSec}, out);
@@ -753,6 +1048,159 @@ TEST(Desk, AResumedVenueIsReviewedByEveryoneBeforeAnyoneTrades) {
     EXPECT_EQ(d.circuits().level(Scope::Venue, 1), CircuitState::ReduceOnly);
     EXPECT_TRUE(std::none_of(out.begin(), out.end(),
                              [](const GatewayCmd& c) { return c.kind == CmdKind::New; }));
+}
+
+namespace {
+// 同一家场所的两个账户：策略 1 是账户 11，策略 2 是账户 12。都已经恢复完，有行情。
+struct Two {
+    std::vector<GatewayCmd> out;
+    Desk d;
+    std::int64_t now = kT0;
+
+    Two(AccountConfig a, AccountConfig b) : d({std::move(a), std::move(b)}) {
+        d.start(now, out);
+        quote(500'000);
+        d.on(Tick{now += 2 * kSec}, out);
+    }
+    void quote(std::int64_t mark) {
+        for (std::uint32_t id : {1u, 2u}) {
+            d.on(Bbo{.recv_ts = now, .instrument_id = id, .bid = mark - 1, .ask = mark + 1}, out);
+            d.on(Funding{.recv_ts = now, .instrument_id = id, .mark = mark}, out);
+        }
+    }
+    void snapshot(std::uint32_t account_id, std::int64_t position, std::int64_t liq = 0) {
+        d.on(AccountState{.recv_ts = now,
+                          .snapshot_id = now,
+                          .account_id = account_id,
+                          .n_positions = 1,
+                          .equity = 10'000 * kUsd},
+             out);
+        d.on(PositionState{.recv_ts = now,
+                           .snapshot_id = now,
+                           .account_id = account_id,
+                           .instrument_id = 1,
+                           .position = position,
+                           .liq_price = liq},
+             out);
+    }
+    void target(std::uint32_t strategy, std::vector<double> weights) {
+        for (std::uint32_t i = 0; i < weights.size(); ++i)
+            d.on(TargetWeight{.bar_close_ns = now,
+                              .strategy_id = strategy,
+                              .instrument_id = i + 1,
+                              .index = i,
+                              .n = static_cast<std::uint32_t>(weights.size()),
+                              .weight = weights[i]},
+                 out);
+    }
+    std::vector<OrderRequest> orders(std::uint32_t account_id) {
+        std::vector<OrderRequest> r;
+        for (const auto& c : out)
+            if (c.kind == CmdKind::New && c.account_id == account_id)
+                r.push_back(c.order);
+        out.clear();
+        return r;
+    }
+};
+AccountConfig rated(std::uint32_t strategy, std::uint32_t account_id, int venue_orders) {
+    auto a = account(strategy, account_id, {perp(1), perp(2)});
+    a.oms.limits.venue_orders_per_window = venue_orders;
+    a.oms.limits.max_consecutive_rejects = 2;
+    return a;
+}
+} // namespace
+
+// 场所的频率是合起来数的。别的账户占满了，不能挡住快被强平的账户平仓。
+TEST(Desk, FlattenIsNotHeldUpByOtherAccountsOrders) {
+    Two t(rated(1, 11, 2), rated(2, 12, 2));
+    t.snapshot(11, 0);
+    t.snapshot(12, 100, 474'000);
+    t.target(2, {0.5, 0.0});
+    t.target(1, {0.2, 0.2}); // 两张，占满
+    EXPECT_EQ(t.orders(11).size(), 2u);
+    t.now += kSec;
+    t.quote(498'000); // 账户 12 离强平价 4.8%
+    t.d.on(Tick{t.now += 100 * kMs}, t.out);
+    EXPECT_EQ(t.d.account(12).oms().state(), CircuitState::Flatten);
+    auto close = t.orders(12);
+    ASSERT_EQ(close.size(), 1u);
+    EXPECT_EQ(close[0].qty, 100);
+}
+
+// 被别人挤掉的普通单：有名额就发，不等 60 秒；也不能算成自己连续被拒而降级。
+TEST(Desk, OrdersCrowdedOutByOthersGoAsSoonAsThereIsRoom) {
+    Two t(rated(1, 11, 2), rated(2, 12, 2));
+    t.snapshot(11, 0);
+    t.snapshot(12, 0);
+    t.target(1, {0.2, 0.2});
+    const std::int64_t full = t.now;
+    t.out.clear();
+    for (int i = 0; i < 5; ++i) { // 五个新目标都被挤掉，上限是连续两次
+        t.d.on(Tick{t.now += kSec}, t.out);
+        t.target(2, {0.1 + 0.05 * i, 0.0});
+    }
+    EXPECT_TRUE(t.orders(12).empty());
+    EXPECT_EQ(t.d.account(12).oms().counters().last_risk_verdict, quant::risk::Verdict::VenueRate);
+    EXPECT_EQ(t.d.account(12).oms().state(), CircuitState::Active);
+    t.d.on(Tick{t.now = full + 10 * kSec - 1}, t.out);
+    EXPECT_TRUE(t.orders(12).empty());
+    t.d.on(Tick{t.now += 1}, t.out);
+    EXPECT_EQ(t.orders(12).size(), 1u);
+}
+
+// 自己的策略级频率在平仓时仍然管着，但也是一有名额就接着平。
+TEST(Desk, AFlattenInSlicesContinuesWhenItsOwnWindowFrees) {
+    auto b = rated(2, 12, 100);
+    b.oms.limits.strategy_orders_per_window = 2;
+    b.oms.limits.instruments[1].max_order_qty = 30;
+    Two t(rated(1, 11, 100), b);
+    t.snapshot(11, 0);
+    t.snapshot(12, 100);
+    t.out.clear();
+    const std::int64_t begin = t.now;
+    t.d.on(
+        AdminCmd{
+            .ts = t.now, .kind = AdminCmd::Kind::Flatten, .scope = Scope::Account, .scope_id = 12},
+        t.out);
+    std::vector<std::int64_t> qty, at;
+    while (t.now < begin + 15 * kSec) {
+        for (const auto& o : t.orders(12)) {
+            qty.push_back(o.qty);
+            at.push_back((t.now - begin) / kSec);
+            Exec e{.recv_ts = t.now, .account_id = 12, .report = {}};
+            e.report.cl_id = o.cl_id;
+            e.report.instrument_id = 1;
+            e.report.status = OrderStatus::Filled;
+            e.report.side = o.side;
+            e.report.fill_price = o.price;
+            e.report.fill_qty = o.qty;
+            t.d.on(e, t.out);
+        }
+        t.d.on(Tick{t.now += 100 * kMs}, t.out);
+    }
+    EXPECT_EQ(qty, (std::vector<std::int64_t>{30, 30, 30, 10}));
+    EXPECT_EQ(at, (std::vector<std::int64_t>{0, 0, 10, 10}));
+}
+
+// 窗口长度不同时取最长的，和账户的先后顺序无关。
+TEST(Desk, TheVenueUsesTheLongestRateWindow) {
+    for (bool longest_first : {true, false}) {
+        SCOPED_TRACE(longest_first);
+        auto a = rated(1, 11, 1), b = rated(2, 12, 1);
+        (longest_first ? a : b).oms.rate_window_ns = 20 * kSec;
+        Two t(a, b);
+        t.snapshot(11, 0);
+        t.snapshot(12, 0);
+        t.target(1, {0.2, 0.0});
+        EXPECT_EQ(t.orders(11).size(), 1u);
+        const std::int64_t sent = t.now;
+        t.now += 15 * kSec;
+        t.quote(500'000);
+        t.target(2, {0.2, 0.0});
+        EXPECT_TRUE(t.orders(12).empty());
+        t.d.on(Tick{t.now = sent + 20 * kSec}, t.out);
+        EXPECT_EQ(t.orders(12).size(), 1u);
+    }
 }
 
 TEST(Desk, ScopesReachTheRightAccounts) {
@@ -794,7 +1242,8 @@ TEST(Desk, RejectsConfigsThatCannotBeSafe) {
 namespace {
 
 // 假场所：命令、回报、快照各有随机延迟。回报按顺序到（和网关的约定一样），
-// 快照走另一条路，可能比更早的成交回报先到，也可能晚到。
+// 快照走另一条路，可能比更早的成交回报先到，也可能晚到超时，晚到下一次请求之后。
+// 断线期间到的命令直接丢掉，不会有任何回报。
 class FakeVenue {
 public:
     FakeVenue(std::uint64_t seed, bool lose_reports) : rng_(seed), lose_(lose_reports) {}
@@ -806,7 +1255,12 @@ public:
     std::map<std::uint32_t, std::map<std::uint32_t, std::int64_t>> position; // 账户 → 品种 → 持仓
     std::map<std::uint32_t, std::map<std::uint64_t, Resting>> orders;
     std::map<std::uint32_t, std::int64_t> mark;
-    int lost = 0;
+    std::set<Venue> down;
+    int lost = 0, dropped = 0;
+
+    static Venue venue_of(std::uint32_t account) {
+        return account == 13 ? Venue::Hyperliquid : Venue::BinanceUm;
+    }
 
     std::int64_t rand(std::int64_t n) {
         return static_cast<std::int64_t>(rng_() % static_cast<std::uint64_t>(n));
@@ -883,9 +1337,14 @@ private:
         return r.left == 0;
     }
     void handle(const GatewayCmd& c, std::int64_t now) {
+        if (down.contains(venue_of(c.account_id))) {
+            ++dropped;
+            return;
+        }
         auto& book = orders[c.account_id];
         switch (c.kind) {
         case CmdKind::New: {
+            seen_.insert(c.order.cl_id);
             if (chance(4)) {
                 report(c.account_id, c.order, OrderStatus::Rejected, 0, now,
                        RejectReason::WouldCross);
@@ -921,13 +1380,19 @@ private:
         case CmdKind::Query:
             if (auto it = book.find(c.order.cl_id); it != book.end()) {
                 report(c.account_id, it->second.order, OrderStatus::New, 0, now);
+            } else if (!seen_.contains(c.order.cl_id)) {
+                post(now + rand(300) * kMs, {NotFound{.recv_ts = 0,
+                                                      .cl_id = c.order.cl_id,
+                                                      .account_id = c.account_id,
+                                                      .instrument_id = c.order.instrument_id}});
             } // 已经结束的：最终回报还在路上，这里不重复发
             break;
         case CmdKind::Snapshot: {
+            const auto request = static_cast<std::int64_t>(c.order.cl_id);
             std::vector<Msg> batch;
             AccountState a{.exch_ts = now,
                            .recv_ts = 0,
-                           .snapshot_id = ++snapshot_id_,
+                           .snapshot_id = request,
                            .account_id = c.account_id,
                            .n_positions = 0,
                            .wallet = 10'000 * kUsd,
@@ -936,7 +1401,7 @@ private:
                 if (qty != 0) {
                     ++a.n_positions;
                     batch.push_back(PositionState{.recv_ts = 0,
-                                                  .snapshot_id = snapshot_id_,
+                                                  .snapshot_id = request,
                                                   .account_id = c.account_id,
                                                   .instrument_id = id,
                                                   .position = qty});
@@ -951,7 +1416,7 @@ private:
     std::mt19937_64 rng_;
     bool lose_;
     std::uint64_t seq_ = 0;
-    std::int64_t snapshot_id_ = 0;
+    std::set<std::uint64_t> seen_; // 到过的单
     std::map<std::uint32_t, std::int64_t> cmd_clock_, report_clock_;
     std::map<std::pair<std::int64_t, std::uint64_t>, GatewayCmd> inbox_;
     std::map<std::pair<std::int64_t, std::uint64_t>, std::vector<Msg>> outbox_;
@@ -960,7 +1425,7 @@ private:
 struct Outcome {
     std::string log; // 全部命令和熔断事件，用来比两次运行
     int orders = 0, restarts = 0, recovered = 0, reduce_only_orders = 0, restricted_steps = 0;
-    int false_alarms = 0, diffs = 0, lost = 0;
+    int diffs = 0, lost = 0, dropped = 0, late_snapshots = 0;
     int unnoticed = 0; // 最后仍然对不上、却没有任何反应的账户
 };
 
@@ -988,6 +1453,15 @@ Outcome play(std::uint64_t seed, int minutes, bool lose_reports) {
     for (std::uint32_t id : {1u, 2u, 5u})
         venue.mark[id] = 500'000;
 
+    auto send = [&] {
+        for (const auto& c : out) {
+            res.log += std::to_string(c.sent_ns) + "," + std::to_string(static_cast<int>(c.kind)) +
+                       "," + std::to_string(c.account_id) + "," + std::to_string(c.order.cl_id) +
+                       "," + std::to_string(c.order.price) + "," + std::to_string(c.order.qty) +
+                       "\n";
+            venue.send(c, now);
+        }
+    };
     auto feed = [&](const Msg& m) {
         std::map<std::uint32_t, std::pair<CircuitState, Phase>> before;
         std::map<std::pair<std::uint32_t, std::uint32_t>, std::int64_t> pos;
@@ -997,6 +1471,7 @@ Outcome play(std::uint64_t seed, int minutes, bool lose_reports) {
             for (const auto& i : a->config().instruments)
                 pos[{id, i.id}] = a->oms().position(i.id);
         }
+        const auto* exec = std::get_if<Exec>(&m);
         out.clear();
         desk->on(m, out);
         for (const auto& a : desk->accounts()) {
@@ -1009,6 +1484,10 @@ Outcome play(std::uint64_t seed, int minutes, bool lose_reports) {
                             was == CircuitState::Flatten || is == CircuitState::Flatten;
             bool may_grow = was == CircuitState::Active || is == CircuitState::Active;
             res.restricted_steps += !may_grow;
+            if (was == CircuitState::Unavailable && is == CircuitState::Unavailable)
+                EXPECT_TRUE(std::none_of(out.begin(), out.end(), [&](const GatewayCmd& c) {
+                    return c.account_id == id;
+                })) << "场所不可用时发了命令";
             for (const auto& c : out) {
                 if (c.account_id != id || c.kind != CmdKind::New)
                     continue;
@@ -1018,7 +1497,8 @@ Outcome play(std::uint64_t seed, int minutes, bool lose_reports) {
                 may_add[c.order.cl_id] = may_grow;
                 if (!may_grow) {
                     ++res.reduce_only_orders;
-                    std::int64_t p = a->oms().position(c.order.instrument_id);
+                    // 对账有差异时，平仓按交易所那边的持仓算
+                    std::int64_t p = a->oms().venue_position(c.order.instrument_id);
                     EXPECT_TRUE(c.order.side == Side::Buy ? p < 0 : p > 0) << "只减仓时发了加仓单";
                     EXPECT_LE(c.order.qty, std::abs(p));
                 }
@@ -1029,37 +1509,57 @@ Outcome play(std::uint64_t seed, int minutes, bool lose_reports) {
                     for (const auto& i : a->config().instruments)
                         EXPECT_EQ(a->oms().position(i.id), venue.position[id][i.id])
                             << "恢复后持仓不对";
+                    EXPECT_TRUE(venue.orders[id].empty()) << "恢复后交易所还有旧的挂单";
                 }
                 continue;
             }
             for (const auto& i : a->config().instruments) {
                 std::int64_t p0 = pos[{id, i.id}], p1 = a->oms().position(i.id);
+                if (p0 != p1)
+                    ASSERT_TRUE(exec) << "持仓只能跟着成交变";
+                std::int64_t diff = a->oms().venue_diff(i.id);
+                p0 += diff, p1 += diff; // 只看交易所那边的仓位有没有变大；成交不会改差额
                 if (std::abs(p1) > std::abs(p0) || (p0 != 0 && (p0 > 0) != (p1 > 0) && p1 != 0)) {
-                    const auto* e = std::get_if<Exec>(&m);
-                    ASSERT_TRUE(e);
-                    EXPECT_TRUE(may_add[e->report.cl_id]) << "只减仓时发的单把仓位变大了";
+                    ASSERT_TRUE(exec);
+                    EXPECT_TRUE(may_add[exec->report.cl_id]) << "只减仓时发的单把仓位变大了";
                 }
             }
         }
-        for (const auto& c : out) {
-            res.log += std::to_string(c.sent_ns) + "," + std::to_string(static_cast<int>(c.kind)) +
-                       "," + std::to_string(c.account_id) + "," + std::to_string(c.order.cl_id) +
-                       "," + std::to_string(c.order.price) + "," + std::to_string(c.order.qty) +
-                       "\n";
-            venue.send(c, now);
-        }
+        send();
         for (const auto& e : desk->circuits().take_events()) {
             res.log += std::to_string(e.ts_ns) + " " + describe(e) + "\n";
             res.diffs += e.cause.reason == Reason::ReconcileDiff;
         }
     };
+    // 断线要过一会儿才被发现，这段时间里发的命令已经丢了
+    std::map<Venue, std::int64_t> notice;
+    auto status = [&](Venue v, MdStatus::State s) {
+        feed(MdStatus{.recv_ts = now, .venue = v, .instrument_id = 0, .state = s});
+    };
+    auto set_status = [&](Venue v, MdStatus::State s) {
+        if (s == MdStatus::State::Unavailable) {
+            if (venue.down.insert(v).second)
+                notice[v] = now + rand(3'000) * kMs;
+            return;
+        }
+        if (venue.down.erase(v) && notice.erase(v)) // 断过就一定会报，哪怕已经好了
+            status(v, MdStatus::State::Unavailable);
+        status(v, s);
+    };
+    auto count_late = [&] {
+        for (const auto& a : desk->accounts())
+            res.late_snapshots += static_cast<int>(a->counters().late_snapshots);
+    };
     auto restart = [&](std::uint32_t boot) {
         // 进程崩溃：本地状态全丢，路上的回报和交易所的挂单都还在
+        if (desk)
+            count_late();
         desk = std::make_unique<Desk>(configs(boot));
         out.clear();
         desk->start(now, out);
-        for (const auto& c : out)
-            venue.send(c, now);
+        send();
+        for (Venue v : venue.down) // 新进程不知道场所断着，要自己再发现一次
+            notice[v] = now + rand(3'000) * kMs;
     };
     restart(0);
 
@@ -1118,15 +1618,18 @@ Outcome play(std::uint64_t seed, int minutes, bool lose_reports) {
                                       .kind = AdminCmd::Kind::Resume,
                                       .scope = static_cast<Scope>(scope),
                                       .scope_id = id});
-        if (!calm && rand(150) == 0)
-            feed(MdStatus{.recv_ts = now,
-                          .venue = rand(2) ? Venue::BinanceUm : Venue::Hyperliquid,
-                          .instrument_id = 0,
-                          .state = static_cast<MdStatus::State>(rand(3))});
+        if (!calm && rand(150) == 0) {
+            Venue v = rand(2) ? Venue::BinanceUm : Venue::Hyperliquid;
+            set_status(v, static_cast<MdStatus::State>(rand(3)));
+        }
+        for (Venue v : {Venue::BinanceUm, Venue::Hyperliquid})
+            if (auto it = notice.find(v); it != notice.end() && it->second <= now) {
+                notice.erase(it);
+                status(v, MdStatus::State::Unavailable);
+            }
         if (now == end || now % (30 * kSec) == 0) // 坏掉的场所过一会儿会好
             for (Venue v : {Venue::BinanceUm, Venue::Hyperliquid})
-                feed(MdStatus{
-                    .recv_ts = now, .venue = v, .instrument_id = 0, .state = MdStatus::State::Ok});
+                set_status(v, MdStatus::State::Ok);
         if (!calm && rand(600) == 0)
             feed(StrategyStatus{.ts = now,
                                 .strategy_id = 1 + static_cast<std::uint32_t>(rand(3)),
@@ -1135,9 +1638,17 @@ Outcome play(std::uint64_t seed, int minutes, bool lose_reports) {
             ++res.restarts;
             restart(++boot);
         }
+        if (!calm && rand(1'000) == 0) { // 不重启进程，让一个账户重新恢复一遍
+            ++res.restarts;
+            out.clear();
+            desk->account(11 + static_cast<std::uint32_t>(rand(3))).start(now, out);
+            send();
+        }
         feed(Tick{now});
     }
     res.lost = venue.lost;
+    res.dropped = venue.dropped;
+    count_late();
     for (const auto& a : desk->accounts()) {
         std::uint32_t id = a->config().oms.account_id;
         bool same = true;
@@ -1168,6 +1679,8 @@ TEST(Random, InvariantsHoldThroughHaltsOutagesAndRestarts) {
         sum.recovered += r.recovered;
         sum.reduce_only_orders += r.reduce_only_orders;
         sum.restricted_steps += r.restricted_steps;
+        sum.dropped += r.dropped;
+        sum.late_snapshots += r.late_snapshots;
     }
     // 确认真的走到了那些分支，不是空转
     EXPECT_GT(sum.orders, 1'000);
@@ -1175,6 +1688,8 @@ TEST(Random, InvariantsHoldThroughHaltsOutagesAndRestarts) {
     EXPECT_GT(sum.restarts, 50);
     EXPECT_GT(sum.recovered, sum.restarts);
     EXPECT_GT(sum.restricted_steps, 10'000);
+    EXPECT_GT(sum.dropped, 30);
+    EXPECT_GT(sum.late_snapshots, 50);
 }
 
 TEST(Random, SameInputGivesTheSameOutput) {

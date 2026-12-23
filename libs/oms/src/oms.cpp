@@ -41,6 +41,16 @@ std::int64_t Oms::position(std::uint32_t id) const {
     return l ? l->position : 0;
 }
 
+std::int64_t Oms::venue_diff(std::uint32_t id) const {
+    const Leg* l = leg(id);
+    return l ? l->venue_diff : 0;
+}
+
+void Oms::set_venue_diff(std::uint32_t id, std::int64_t diff) {
+    if (Leg* l = leg(id))
+        l->venue_diff = diff;
+}
+
 std::optional<State> Oms::live_order_state(std::uint32_t id) const {
     const Leg* l = leg(id);
     return l && l->live ? std::optional(l->live->state) : std::nullopt;
@@ -147,14 +157,14 @@ void Oms::pump(Leg& l, std::int64_t now_ns, std::vector<Command>& out) {
         l.next_try_ns = 0;
     }
 
+    const std::int64_t held = l.position + l.venue_diff; // 交易所那边真正有多少
     std::int64_t goal = l.target_qty;
     bool stale = md_state(l) == MdState::Stale;
     bool reduce_only = circuit == CircuitState::ReduceOnly || stale ||
                        now_ns - l.market_ts_ns > config_.limits.stale_after_ns;
     if (config_.clamp_to_reduce && reduce_only)
-        goal = std::clamp(goal, std::min<std::int64_t>(l.position, 0),
-                          std::max<std::int64_t>(l.position, 0));
-    std::int64_t delta = goal - l.position;
+        goal = std::clamp(goal, std::min<std::int64_t>(held, 0), std::max<std::int64_t>(held, 0));
+    std::int64_t delta = goal - held;
 
     if (l.live) {
         const Live& o = *l.live;
@@ -235,12 +245,16 @@ void Oms::pump(Leg& l, std::int64_t now_ns, std::vector<Command>& out) {
     ctx.mark_price = l.mark;
     ctx.market_ts_ns = l.market_ts_ns;
     ctx.stale = stale;
-    ctx.position = l.position;
+    ctx.position = held;
     ctx.strategy_gross_other = ctx.account_gross_other = gross_except(l);
     ctx.equity = equity_;
     ctx.strategy_orders_in_window = own_orders_.count(now_ns);
     ctx.venue_orders_in_window =
         venue_orders_ ? venue_orders_->count(now_ns) : ctx.strategy_orders_in_window;
+    // 几个账户共用场所的频率时，别人把名额占满不能挡住平仓。发出去照样计数，让别人等；
+    // 自己的策略级频率仍然管着，不会失控。
+    if (venue_orders_ && circuit == CircuitState::Flatten)
+        ctx.venue_orders_in_window = 0;
     // 上限小到连一个最小下单量都放不下：按「单笔超限」拒绝，不能发出数量为 0 的单
     auto verdict =
         order.qty > 0 ? risk::check(config_.limits, ctx, order) : risk::Verdict::OrderTooLarge;
@@ -250,9 +264,18 @@ void Oms::pump(Leg& l, std::int64_t now_ns, std::vector<Command>& out) {
         counters_.last_risk_verdict = verdict;
         ++counters_.risk_rejects_by_verdict[static_cast<std::size_t>(verdict)];
         l.next_try_ns = now_ns + config_.retry_ns;
+        // 频率超了只是要等，有名额就再试，不等 retry_ns。只在共用场所频率时这样（实盘）：
+        // 回测保持原来的等法，结果不变。
+        bool crowded = venue_orders_ && verdict == risk::Verdict::VenueRate;
+        if (crowded)
+            l.next_try_ns = venue_orders_->next_expiry(now_ns);
+        else if (venue_orders_ && verdict == risk::Verdict::StrategyRate)
+            l.next_try_ns = own_orders_.next_expiry(now_ns);
         // 连续被拒：策略切到只许减仓。已经不是 Active 时不重复计。
         // 行情断了不算：那是数据的问题，不是策略在乱下单，行情恢复后应当能接着交易。
-        if (verdict != risk::Verdict::StaleMarketData && circuit == CircuitState::Active &&
+        // 共用的场所频率被占满也不算：多半是别的账户占的。
+        if (verdict != risk::Verdict::StaleMarketData && !crowded &&
+            circuit == CircuitState::Active &&
             ++consecutive_rejects_ >= config_.limits.max_consecutive_rejects)
             // 计数清零：人工恢复之后重新数满才会再降
             circuits().escalate(config_.strategy_id,
@@ -352,6 +375,7 @@ void Oms::adopt(std::uint32_t id, std::int64_t position) {
     if (!l)
         throw std::invalid_argument("要接管的持仓不在品种表里：" + std::to_string(id));
     l->position = position;
+    l->venue_diff = 0;
     l->live.reset();
     l->target_qty = 0;
     l->has_target = l->executing = false;

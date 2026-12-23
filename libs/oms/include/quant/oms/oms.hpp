@@ -106,6 +106,9 @@ public:
 
     // 重启恢复：以交易所的持仓为准，忘掉本地的订单和目标。行情留着。
     void adopt(std::uint32_t instrument_id, std::int64_t position);
+    // 对账确认的差额：交易所 − 本地，0 表示对得上。不改持仓，只影响之后怎么下单：
+    // 平仓平的是交易所那边的数量，按本地错的数量平会在交易所开出反向的仓位。
+    void set_venue_diff(std::uint32_t instrument_id, std::int64_t diff);
 
     // 人工切策略这一级的熔断。只能变严；恢复用 resume。Halted 及以上会撤掉所有挂单，
     // Flatten 还会平仓。共用 Circuits 时，别处引起的变化在下一次定时生效。
@@ -120,6 +123,11 @@ public:
         return circuits().effective(config_.venue, config_.account_id, config_.strategy_id);
     }
     std::int64_t position(std::uint32_t instrument_id) const;
+    std::int64_t venue_diff(std::uint32_t instrument_id) const;
+    // 交易所那边的持仓：本地持仓加上确认过的差额。没有差异时就是 position。
+    std::int64_t venue_position(std::uint32_t instrument_id) const {
+        return position(instrument_id) + venue_diff(instrument_id);
+    }
     // 当前持仓占「资金 × 杠杆」的比例，交给策略的 position_weight。
     double position_weight(std::uint32_t instrument_id) const;
     std::optional<State> live_order_state(std::uint32_t instrument_id) const;
@@ -145,6 +153,7 @@ private:
         core::Instrument info;
         std::int64_t bid = 0, ask = 0, mark = 0, market_ts_ns = 0;
         std::int64_t position = 0;
+        std::int64_t venue_diff = 0; // 见 set_venue_diff
         std::int64_t target_qty = 0;
         bool has_target = false;
         bool executing = false;       // 正在为当前目标下单
