@@ -238,17 +238,18 @@ Quote quote_order(const Instrument& i, const core::OrderRequest& o, const Int& p
     const auto fee = static_cast<std::uint32_t>(i.taker_fee / 100);
     const Int amount = base_units(i, o.qty);
     const bool buy = o.side == Side::Buy;
-    sim::univ3::Swap s;
     try {
-        s = buy ? sim::univ3::exact_out(p, liquidity, amount, false, fee)
-                : sim::univ3::exact_in(p, liquidity, amount, true, fee);
-    } catch (const std::domain_error&) {
+        const sim::univ3::Swap s = buy ? sim::univ3::exact_out(p, liquidity, amount, false, fee)
+                                       : sim::univ3::exact_in(p, liquidity, amount, true, fee);
+        const Int before = p * p, after = s.price_after * s.price_after;
+        const Int moved = before < after ? Int(after - before) : Int(before - after);
+        return {.too_far = moved * kMoneyOne > before * i.pool.max_impact,
+                .quote_units = buy ? s.in : s.out};
+    } catch (const std::domain_error&) { // 流动性不够
+        return {.too_far = true, .quote_units = 0};
+    } catch (const std::overflow_error&) { // 流动性刚刚够，价格被推到了天上
         return {.too_far = true, .quote_units = 0};
     }
-    const Int before = p * p, after = s.price_after * s.price_after;
-    const Int moved = before < after ? Int(after - before) : Int(before - after);
-    return {.too_far = moved * kMoneyOne > before * i.pool.max_impact,
-            .quote_units = buy ? s.in : s.out};
 }
 
 Money gas_cost(const Instrument& i, const Int& wei, std::int64_t price) {

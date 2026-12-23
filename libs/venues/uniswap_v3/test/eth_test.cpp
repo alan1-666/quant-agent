@@ -192,6 +192,25 @@ TEST(Eth, AccountingMatchesSimulator) {
     EXPECT_GE(filled, 8);
 }
 
+// 流动性几乎刚好够：价格会被推到天上，是拒单，不是崩溃。
+TEST(Eth, NearlyExhaustedLiquidityIsTooFar) {
+    const core::Instrument i = weth_usdc();
+    core::OrderRequest o{.cl_id = 1,
+                         .instrument_id = 3,
+                         .side = Side::Buy,
+                         .kind = OrderKind::Ioc,
+                         .price = 1,
+                         .qty = 1'000,
+                         .reduce_only = false};
+    // 池子里的 WETH 是 L × 2^96 ÷ √价格，取比要买的多一点点的 L
+    const Int edge = base_units(i, o.qty) * kSqrtPrice / (Int(1) << 96);
+    for (int extra = 0; extra < 5; ++extra)
+        EXPECT_TRUE(quote_order(i, o, kSqrtPrice, edge + extra).too_far) << extra;
+    EXPECT_TRUE(quote_order(i, o, kSqrtPrice, 0).too_far);
+    EXPECT_TRUE(quote_order(i, o, (Int(1) << 150) + 1, (Int(1) << 64) + 1).too_far);
+    EXPECT_FALSE(quote_order(i, o, kSqrtPrice, Int(1) << 70).too_far);
+}
+
 // 限额往保护我们的方向取整。
 TEST(Eth, LimitsRoundToProtectUs) {
     core::Instrument i = weth_usdc();

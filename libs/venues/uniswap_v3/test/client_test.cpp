@@ -314,6 +314,25 @@ TEST_F(ClientTest, RevertCostsOnlyGas) {
     EXPECT_EQ(run(c().wallet()).cash, before.cash);
 }
 
+// 授权成了，轮到兑换时价格已经跑了：报过 New 的单只能以撤销结束，授权的 gas 记在它头上。
+TEST_F(ClientTest, PriceMovesAfterApproval) {
+    const Wallet before = run(c().wallet());
+    a.before = [&](const std::string&) {
+        if (chain.wallet(me).allowance[kUsdc] > 0 && chain.logs.empty())
+            chain.foreign_swap(true, 200'000);
+    };
+    const OrderRequest o = order(Side::Buy);
+    execute(o);
+    ASSERT_EQ(got.size(), 2U);
+    EXPECT_EQ(std::get<core::Exec>(got[0]).report.status, OrderStatus::New);
+    const core::ExecReport r = result();
+    EXPECT_EQ(r.status, OrderStatus::Canceled);
+    EXPECT_EQ(r.fee, gas(before.price));
+    EXPECT_EQ(sends(), 1);
+    ASSERT_TRUE(c().lookup(o));
+    EXPECT_EQ(std::get<core::Exec>(*c().lookup(o)).report.status, OrderStatus::Canceled);
+}
+
 // 授权那笔回滚了，这张单到此为止，不会接着去兑换。
 TEST_F(ClientTest, FailedApprovalEndsTheOrder) {
     chain.force_revert = "nope";
@@ -655,6 +674,39 @@ TEST_F(ClientTest, FlattenSellsEverythingWithinTheBand) {
     EXPECT_FALSE(run(c().flatten(1'000'000, 78, report())));
     EXPECT_TRUE(got.empty());
     EXPECT_THROW(run(c().flatten(0, 79, report())), std::invalid_argument);
+}
+
+// 紧急平仓不等别人的交易：抢同一个 nonce，谁先上链算谁的。
+TEST_F(ClientTest, FlattenCompetesWithTransactionInFlight) {
+    chain.wallet(me).allowance[kUsdc] = chain.wallet(me).allowance[kWeth] = Int(1) << 70;
+    chain.min_tip = 3; // trader 那笔的优先费不够，卡着
+    config.max_bumps = 0;
+    Client& trader = make();
+    std::vector<core::Msg> theirs;
+    auto stuck =
+        spawn(trader.execute(order(Side::Buy), [&](const core::Msg& m) { theirs.push_back(m); }));
+    ASSERT_TRUE(run_until([&] { return !chain.mempool.empty(); }));
+
+    Config guard_config = config;
+    guard_config.journal_dir = (dir / "guard").string();
+    fs::create_directories(guard_config.journal_dir);
+    guard_config.max_bumps = 5;
+    Client guard(io, tls, guard_config, 9);
+    EXPECT_TRUE(run(guard.flatten(1'000'000, 77, report())));
+    EXPECT_EQ(result().status, OrderStatus::Filled);
+    finish(stuck);
+    ASSERT_FALSE(theirs.empty());
+    EXPECT_TRUE(std::holds_alternative<core::NotFound>(theirs.back()));
+    EXPECT_EQ(chain.wallet(me).nonce, 8U);
+    EXPECT_EQ(chain.wallet(me).weth, 0);
+}
+
+// 节点给了大得离谱的数：算它答错了，不能把进程弄崩。
+TEST_F(ClientTest, AbsurdBalancesAreNodeErrors) {
+    chain.wallet(me).usdc = Int(1) << 200;
+    EXPECT_THROW(run(c().wallet()), NodeError);
+    execute(order(Side::Buy));
+    EXPECT_EQ(result().status, OrderStatus::Rejected);
 }
 
 TEST_F(ClientTest, SetupChecksTheChain) {

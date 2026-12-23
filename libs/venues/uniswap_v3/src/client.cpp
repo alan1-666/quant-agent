@@ -178,6 +178,7 @@ struct Client::Impl {
         Slot0 slot0;
         Int liquidity;
         std::int64_t price{};
+        Wallet wallet;
     };
 
     State parse_state(const std::string& body) {
@@ -195,6 +196,7 @@ struct Client::Impl {
                 .slot0 = parse_slot0(r.at(8)),
                 .liquidity = word(9, "(uint128)")};
         s.price = price_fixed(s.slot0.sqrt_price, instrument);
+        s.wallet = wallet_of(s); // 大得离谱的余额在这里就溢出报错，算节点的错
         check_head(s.head);
         if (s.nonce < min_nonce)
             throw NodeError("节点还没跟上我们最近的一笔交易");
@@ -301,6 +303,9 @@ struct Client::Impl {
     void reject(RejectReason reason, const std::string& why, Money carried, const Report& report) {
         const OrderRequest o = working->order;
         rpc.log("单 " + std::to_string(o.cl_id) + " 没有发出去：" + why);
+        // 授权那笔已经让我们报过 New 了：报过 New 的单不能再说被拒（核心的状态机不收），算撤销
+        if (working->acked)
+            return cancel_now(carried, report);
         finish(exec(o, OrderStatus::Rejected, reason, carried), Journal::End::Rejected, report);
     }
 
@@ -478,8 +483,9 @@ struct Client::Impl {
 
     // 查到有结果为止。resend：卡住了要不要重发、提价。节点断了就一直等。
     asio::awaitable<Outcome> track(Pending& p, bool resend, const Report& report) {
-        // 换过节点还是同样的说法，才下「上不了链」的结论
-        const int sure = static_cast<int>(3 * rpc.size());
+        // 每个节点都问过好几遍还是同样的说法，才下「上不了链」的结论。默认的间隔下至少 5 秒：
+        // 回执可能比 nonce 晚一点查得到，下早了就把一笔成交说成了没有
+        const int sure = std::max(20, static_cast<int>(3 * rpc.size()));
         int gone = 0, late = 0;
         std::int64_t priced = core::mono_now_ns(), last_send = priced;
         for (;;) {
@@ -692,11 +698,11 @@ struct Client::Impl {
     }
 
     // 发之前按链上的现状再查一遍。返回不能做的原因。
-    std::optional<Refused> check_state(const OrderRequest& o, const State& s,
-                                       const Int& need) const {
+    std::optional<Refused> check_state(const OrderRequest& o, const State& s, const Int& need,
+                                       bool compete) const {
         const bool buy = o.side == Side::Buy;
         const auto& old = journal.expired();
-        if (s.pending_nonce > s.nonce && !(old && old->nonce == s.nonce))
+        if (!compete && s.pending_nonce > s.nonce && !(old && old->nonce == s.nonce))
             return Refused{RejectReason::None, "这个地址有别人发的交易在途"};
         if (need > (buy ? s.quote : s.base))
             return Refused{RejectReason::InsufficientFunds, "余额不够"};
@@ -706,13 +712,13 @@ struct Client::Impl {
         const Int limit = limit_units(instrument, o);
         if (buy ? q.quote_units > limit : q.quote_units < limit)
             return Refused{RejectReason::None, "现在的价格已经越过保护价"};
-        const Wallet w = wallet_of(s);
-        if (buy && w.equity + w.gas_balance > config.max_funds)
+        if (buy && s.wallet.equity + s.wallet.gas_balance > config.max_funds)
             return Refused{RejectReason::None, "地址里的资金超过上限，只许卖"};
         return std::nullopt;
     }
 
-    asio::awaitable<void> execute(OrderRequest o, const Report& report) {
+    // compete：地址上有别人发的交易在途也照发，抢同一个 nonce。只有紧急平仓才这样。
+    asio::awaitable<void> execute(OrderRequest o, const Report& report, bool compete = false) {
         if (working)
             throw std::logic_error("上一张单还没做完");
         if (journal.open()) { // 没有先 resume，或者上一张的结果没写进流水
@@ -737,7 +743,7 @@ struct Client::Impl {
                     cancel_now(carried, report);
                     co_return;
                 }
-                if (const auto no = check_state(o, s, need)) {
+                if (const auto no = check_state(o, s, need, compete)) {
                     reject(no->reason, no->why, carried, report);
                     co_return;
                 }
@@ -833,8 +839,7 @@ asio::awaitable<void> Client::check_setup() {
 }
 
 asio::awaitable<Wallet> Client::wallet() {
-    const Impl::State s = co_await impl_->read_state(impl_->quote);
-    co_return impl_->wallet_of(s);
+    co_return (co_await impl_->read_state(impl_->quote)).wallet;
 }
 
 asio::awaitable<void> Client::resume(Report report) {
@@ -863,7 +868,7 @@ asio::awaitable<bool> Client::flatten(std::int64_t band, std::uint64_t cl_id, Re
     const __int128 exact = static_cast<__int128>(w.price) * (core::kMoneyOne - band);
     o.price = core::ceil_to_step(
         static_cast<std::int64_t>((exact + core::kMoneyOne - 1) / core::kMoneyOne), i.tick);
-    co_await impl_->execute(o, report);
+    co_await impl_->execute(o, report, true);
     co_return true;
 }
 

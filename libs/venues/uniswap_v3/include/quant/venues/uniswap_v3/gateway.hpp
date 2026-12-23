@@ -40,9 +40,10 @@ struct Config {
     std::string journal_dir{};
 
     // 钱包的限额（libs/risk 的 wallet.hpp）。授权按代币的最小单位。
-    std::uint64_t max_allowance_base = 5'000'000'000'000'000'000; // 5 WETH
-    std::uint64_t max_allowance_quote = 20'000'000'000;           // 2 万 USDC
-    std::uint64_t max_gas_fee_wei = 2'000'000'000'000'000;        // 单笔最坏的 gas 费，0.002 ETH
+    // 卖出一单的数量超过 max_allowance_base 会被拒，所以它要大于可能持有的数量，不然平不掉。
+    std::uint64_t max_allowance_base = 18'000'000'000'000'000'000ULL; // 18 WETH，64 位几乎放满
+    std::uint64_t max_allowance_quote = 20'000'000'000;               // 2 万 USDC
+    std::uint64_t max_gas_fee_wei = 2'000'000'000'000'000; // 单笔最坏的 gas 费，0.002 ETH
     std::uint64_t max_gas_units = 3'000'000;
     // 地址里的全部资产，包括付 gas 的 ETH。超过就不再买入。
     // 核心那边的 RealtimeLimits::max_funds 看不到 gas 用的 ETH，所以这里再查一遍。

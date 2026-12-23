@@ -14,8 +14,8 @@
 //   Wallet w = run_sync(io, client.wallet());
 //   run_sync(io, client.flatten(500'000, my_id, print));   // 最多比现价差 0.5%
 //
-// 链上没有挂单，所以没有「撤掉全部挂单」。trader 可能有一笔在途：flatten 用的是链上下一个 nonce，
-// 两笔只有一笔能上链，另一笔作废，不会重复卖。
+// 链上没有挂单，所以没有「撤掉全部挂单」。trader 可能有一笔在途：flatten 照样发，用的是同一个
+// nonce，两笔只有一笔能上链，不会重复卖。输了收到 NotFound，重新调一次就是。
 
 #include <chrono>
 #include <cstdint>
