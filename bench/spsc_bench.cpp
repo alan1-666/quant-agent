@@ -16,6 +16,7 @@
 #include <memory>
 #include <mutex>
 #include <thread>
+#include <type_traits>
 #include <variant>
 
 #include "common.hpp"
@@ -102,11 +103,26 @@ private:
     std::unique_ptr<Msg[]> slots_ = std::make_unique<Msg[]>(kCapacity);
 };
 
-// 一头不停地塞，一头不停地取。
+// 两个线程一共有多少时间真的在 CPU 上。都在自旋就是 100；睡过去等人叫醒的部分不算。
+class CpuShare {
+public:
+    void report(benchmark::State& state) const {
+        state.counters["cpu_pct"] = 100.0 * static_cast<double>(process_cpu_ns() - cpu_) /
+                                    static_cast<double>(2 * (mono_now_ns() - wall_));
+    }
+
+private:
+    std::int64_t cpu_ = process_cpu_ns(), wall_ = mono_now_ns();
+};
+
+// 一头不停地塞，一头不停地取。参数是消费方看到空的之后歇几下再看：
+// 平时是 1；64 以上是专门的对照，逼它攒一批再取，看「攒批」本身值多少。
 template <class Queue> void Throughput(benchmark::State& state) {
     constexpr std::int64_t kCount = 2'000'000;
+    const auto rest = state.range(0);
     double producer_reads = 0, consumer_reads = 0;
-    const auto switches = voluntary_switches();
+    const auto switches = context_switches();
+    const CpuShare cpu;
     for (auto _ : state) {
         pin_if_asked(false);
         auto queue = std::make_unique<Queue>();
@@ -123,7 +139,8 @@ template <class Queue> void Throughput(benchmark::State& state) {
         Msg m;
         for (std::int64_t i = 0; i < kCount; ++i) {
             while (!queue->try_pop(m))
-                cpu_relax();
+                for (std::int64_t r = 0; r < rest; ++r)
+                    cpu_relax();
             sum += std::get<Bbo>(m).recv_ts;
         }
         producer.join();
@@ -134,10 +151,11 @@ template <class Queue> void Throughput(benchmark::State& state) {
             consumer_reads += static_cast<double>(queue->consumer_reads());
         }
     }
+    cpu.report(state);
     const auto total = static_cast<double>(state.iterations() * kCount);
     state.SetItemsProcessed(state.iterations() * kCount);
-    state.counters["sleeps_per_1k"] =
-        1e3 * static_cast<double>(voluntary_switches() - switches) / total;
+    state.counters["switches_per_1k"] =
+        1e3 * static_cast<double>(context_switches() - switches) / total;
     if (producer_reads > 0) {
         // 每传一千条，两边各去读了多少次对方的索引（含读完发现还是空或满的）
         state.counters["producer_reads_per_1k"] = 1e3 * producer_reads / total;
@@ -148,8 +166,11 @@ template <class Queue> void Throughput(benchmark::State& state) {
 // 来回传：这边放一条，那边取出来马上放回来，收到了再放下一条。队列里永远最多一条。
 // 每一跳都要等对方那条缓存行传过来，除不掉也攒不了批。
 template <class Queue> void RoundTrip(benchmark::State& state) {
-    constexpr int kWarm = 20'000, kCount = 300'000;
+    // 锁那一行时快时慢，碰上慢的时候一趟要一百多微秒，少跑一些
+    constexpr int kCount = std::is_same_v<Queue, MutexQueue> ? 10'000 : 300'000;
+    constexpr int kWarm = kCount / 10;
     std::int64_t took = 0;
+    const CpuShare cpu;
     for (auto _ : state) {
         pin_if_asked(true);
         auto there = std::make_unique<Queue>(), back = std::make_unique<Queue>();
@@ -178,6 +199,7 @@ template <class Queue> void RoundTrip(benchmark::State& state) {
         took += t;
         state.SetIterationTime(static_cast<double>(t) / 1e9);
     }
+    cpu.report(state);
     state.counters["one_way_ns"] =
         static_cast<double>(took) / static_cast<double>(state.iterations()) / kCount / 2;
 }
@@ -187,6 +209,7 @@ template <class Queue> void RoundTrip(benchmark::State& state) {
 template <class Queue> void HopLatency(benchmark::State& state) {
     constexpr int kCount = 200'000;
     auto hist = std::make_unique<Histogram>();
+    const CpuShare cpu;
     for (auto _ : state) {
         pin_if_asked(false);
         auto queue = std::make_unique<Queue>();
@@ -211,6 +234,7 @@ template <class Queue> void HopLatency(benchmark::State& state) {
         }
         producer.join();
     }
+    cpu.report(state);
     state.counters["samples"] = static_cast<double>(hist->count());
     state.counters["p50_ns"] = static_cast<double>(hist->quantile(0.5));
     state.counters["p99_ns"] = static_cast<double>(hist->quantile(0.99));
@@ -231,7 +255,14 @@ using Neither = TestRing<false, false>;
     BENCHMARK(bench<Neither>)->__VA_ARGS__;                                                        \
     BENCHMARK(bench<BoostQueue>)->__VA_ARGS__;                                                     \
     BENCHMARK(bench<MutexQueue>)->__VA_ARGS__
-FOR_ALL(Throughput, UseRealTime()->Unit(benchmark::kMillisecond)->Iterations(10));
+FOR_ALL(Throughput, Arg(1)->UseRealTime()->Unit(benchmark::kMillisecond)->Iterations(10));
+BENCHMARK(Throughput<AsIs>)
+    ->Arg(64)
+    ->Arg(512)
+    ->Arg(4096)
+    ->UseRealTime()
+    ->Unit(benchmark::kMillisecond)
+    ->Iterations(10);
 FOR_ALL(RoundTrip, UseManualTime()->Unit(benchmark::kMillisecond)->Iterations(5));
 FOR_ALL(HopLatency, UseRealTime()->Unit(benchmark::kMillisecond)->Iterations(5));
 

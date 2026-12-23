@@ -157,6 +157,13 @@ TEST(Replay, BadFramesAreCountedAndChangeTheDigest) {
     EXPECT_EQ(bad.failures, 2u);
     EXPECT_TRUE(bad.first_error.starts_with("第 11 帧：")) << bad.first_error;
     EXPECT_NE(bad.digest, good.digest);
+
+    // 多一条坏帧，消息一条没变，摘要也要变
+    rec = fixture("binance_um.rec");
+    rec.frames.push_back(frame("oops"));
+    const Report extra = measure(rec, make, 1);
+    EXPECT_EQ(extra.messages, good.messages);
+    EXPECT_NE(extra.digest, good.digest);
 }
 
 // 解析结果每次不一样（比如用了没初始化的内存）时，不能照样给出数字。

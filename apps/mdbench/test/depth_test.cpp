@@ -353,6 +353,21 @@ TEST_F(DepthRecorderTest, ASnapshotOlderThanTheBufferIsFetchedAgain) {
     expect_books_match();
 }
 
+// 冷门品种可能很久才来一条推送，不能等下一条推送来了才去重取。
+TEST_F(DepthRecorderTest, AQuietSymbolIsRetriedWithoutWaitingForItsNextUpdate) {
+    start({"AAAUSDT"});
+    server->stale["AAAUSDT"] = server->snapshot("AAAUSDT");
+    server->push("AAAUSDT", false);
+    record();
+    ASSERT_TRUE(run_until([&] { return !server->sessions.empty(); }));
+    server->change("AAAUSDT");
+    server->push("AAAUSDT"); // 只推这一条
+    ASSERT_TRUE(run_until([&] { return recorder->stats().snapshots_failed >= 1; }));
+    server->stale.clear();
+    ASSERT_TRUE(run_until([&] { return all_usable(); }));
+    expect_books_match();
+}
+
 TEST_F(DepthRecorderTest, ALostUpdateTriggersANewSnapshotForThatSymbolOnly) {
     start({"AAAUSDT", "BBBUSDT"});
     record();
@@ -463,6 +478,31 @@ TEST_F(DepthRecorderTest, ChecksAgainstRestSpotAWrongBook) {
     };
     ASSERT_TRUE(trade_until([&] { return recorder->stats().checks_bad >= 1; }));
     EXPECT_NE(recorder->stats().last_problem.find("不一样"), std::string::npos);
+}
+
+// 推送是合并过的，REST 快照常常落在一条推送的中间。那条推送动过的价位没法比，不能报成不一致。
+TEST_F(DepthRecorderTest, ChecksAllowForASnapshotInTheMiddleOfAnUpdate) {
+    start({"AAAUSDT"});
+    config.check_every = 5ms;
+    record();
+    ASSERT_TRUE(trade_until([&] { return all_usable(); }));
+    for (int round = 0; round < 30; ++round) {
+        for (int i = 0; i < 5; ++i)
+            server->change("AAAUSDT");
+        // 等一次核对的请求在这批变化推出去之前到
+        const std::size_t asked = server->requests.size();
+        ASSERT_TRUE(run_until([&] { return server->requests.size() > asked; }));
+        for (int i = 0; i < 5; ++i)
+            server->change("AAAUSDT");
+        const auto before = recorder->stats();
+        server->push("AAAUSDT");
+        ASSERT_TRUE(run_until([&] {
+            const auto s = recorder->stats();
+            return s.checks_ok + s.checks_bad > before.checks_ok + before.checks_bad;
+        }));
+    }
+    EXPECT_EQ(recorder->stats().checks_bad, 0u) << recorder->stats().last_problem;
+    EXPECT_GE(recorder->stats().checks_ok, 30u);
 }
 
 TEST_F(DepthRecorderTest, GarbageFramesAreCountedAndRecorded) {

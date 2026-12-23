@@ -2,7 +2,7 @@
 //
 // 两种数据：
 //   随机造的：价格随机游走，九成的变化落在离中间价 20 档以内，其余散到 1000 档
-//   Real 开头的：录下来的币安增量深度，先全部解析好，只量改盘口（含编号核对）
+//   RealUpdate：录下来的币安增量深度，先全部解析好，只量改盘口（含编号核对）
 #include <benchmark/benchmark.h>
 
 #include <algorithm>
@@ -96,12 +96,20 @@ template <class Book> void Top20(benchmark::State& state) {
     }
 }
 
-// 真实的增量，先解析好放在内存里。每一轮从空盘口开始，把整段录制过一遍。
+// 真实的增量，先解析好放在内存里。开头一段（到每个品种都同步上为止）不算时间，
+// 装快照的开销另外有 Snapshot 量，数组第一次扩大的开销也在那一段里。
 struct Replayed {
     std::vector<quant::core::Instrument> instruments;
     std::vector<quant::mdbench::DepthFrame> frames;
-    std::int64_t levels = 0;
+    std::size_t warm = 0;    // 前面这么多条不算
+    std::int64_t levels = 0; // 后面这些一共多少档变化
 };
+template <class Books> void apply(Books& books, const quant::mdbench::DepthFrame& f) {
+    if (f.kind == quant::mdbench::DepthFrame::Kind::Snapshot)
+        books.on_snapshot(f);
+    else
+        books.on_update(f);
+}
 const Replayed& replayed() {
     static const Replayed r = [] {
         const auto rec = quant::mdbench::load({bench_file("depth.rec")});
@@ -111,27 +119,37 @@ const Replayed& replayed() {
             if (rec.frames[i].bytes.starts_with("{\"symbols\""))
                 continue;
             parser.parse(rec.frames[i].bytes, out.frames.emplace_back());
-            out.levels += static_cast<std::int64_t>(out.frames.back().bids.size() +
-                                                    out.frames.back().asks.size());
         }
+        quant::mdbench::DepthBooks<MapBook> books(out.instruments,
+                                                  [](const auto&) { return MapBook{}; });
+        while (out.warm < out.frames.size() && books.usable_count() < books.size())
+            apply(books, out.frames[out.warm++]);
+        for (std::size_t i = out.warm; i < out.frames.size(); ++i)
+            out.levels +=
+                static_cast<std::int64_t>(out.frames[i].bids.size() + out.frames[i].asks.size());
         return out;
     }();
     return r;
 }
 template <class Book> void RealUpdate(benchmark::State& state) {
-    using quant::mdbench::DepthFrame;
     const Replayed& r = replayed();
+    if (r.levels == 0)
+        return state.SkipWithError("录制太短，没有一刻是全部品种都同步着的");
     for (auto _ : state) {
+        state.PauseTiming();
         quant::mdbench::DepthBooks<Book> books(r.instruments, [](const auto&) {
             if constexpr (std::is_same_v<Book, LadderBook>)
                 return LadderBook(1); // 不能用品种的最小价格变动，见 depth_books.cpp
             else
                 return Book{};
         });
-        for (const DepthFrame& f : r.frames)
-            f.kind == DepthFrame::Kind::Snapshot ? books.on_snapshot(f) : books.on_update(f);
-        if (books.usable_count() != r.instruments.size())
-            state.SkipWithError("有品种没同步上");
+        for (std::size_t i = 0; i < r.warm; ++i)
+            apply(books, r.frames[i]);
+        state.ResumeTiming();
+        for (std::size_t i = r.warm; i < r.frames.size(); ++i)
+            apply(books, r.frames[i]);
+        if (books.usable_count() != books.size())
+            state.SkipWithError("最后有品种没同步上");
     }
     state.SetItemsProcessed(state.iterations() * r.levels);
 }

@@ -32,11 +32,18 @@ inline std::int64_t thread_cpu_ns() {
     return t.tv_sec * 1'000'000'000LL + t.tv_nsec;
 }
 
-// 整个进程到现在主动让出 CPU 的次数（睡觉、等锁）。基准里只有两个线程在跑。
-inline std::int64_t voluntary_switches() {
+// 整个进程到现在被换下 CPU 的次数：睡觉、等锁、时间片用完。Mac 把前两种也记在「被动」里
+// （睡 100 次，主动加 0、被动加 100），所以只能看总数。
+inline std::int64_t context_switches() {
     rusage u{};
     ::getrusage(RUSAGE_SELF, &u);
-    return u.ru_nvcsw;
+    return u.ru_nvcsw + u.ru_nivcsw;
+}
+// 整个进程到现在用掉的 CPU 时间。
+inline std::int64_t process_cpu_ns() {
+    timespec t{};
+    ::clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &t);
+    return t.tv_sec * 1'000'000'000LL + t.tv_nsec;
 }
 
 // 帧从哪读。默认是仓库里的小夹具；想换成自己录的大文件，QUANT_BENCH_DIR 指向一个目录，

@@ -156,10 +156,12 @@ TEST_F(OrderRttTest, RefusesToRunNextToExistingOrders) {
 
 TEST_F(OrderRttTest, FailuresAreCountedNotMeasuredAndStillCleanedUp) {
     // 第三次下单被拒；第五次交易所收下了，应答却说不清楚
-    int n = 0;
+    int n = 0, cancels = 0;
     more = [&](const Req& r) -> std::optional<Reply> {
         if (r.path == "/fapi/v1/order" && r.method == "POST" && ++n == 3)
             return venues::binance::test::error(400, -2019, "Margin is insufficient.");
+        if (r.path == "/fapi/v1/allOpenOrders" && ++cancels == 1)
+            return Reply{.body = R"({"code":200,"msg":"done"})"}; // 说撤了，其实没撤
         return std::nullopt;
     };
     int m = 0;
@@ -175,6 +177,7 @@ TEST_F(OrderRttTest, FailuresAreCountedNotMeasuredAndStillCleanedUp) {
     EXPECT_EQ(r.rest.place.size() + r.ws_api.place.size(), 9u);
     EXPECT_FALSE(r.last_error.empty());
     EXPECT_EQ(open_orders(), 0); // 说不清楚的那张也撤了
+    EXPECT_EQ(cancels, 2);       // 第一次全撤没撤掉，核对时发现，又撤了一次
 }
 
 TEST_F(OrderRttTest, StopsAfterTooManyFailures) {
