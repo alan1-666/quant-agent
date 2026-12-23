@@ -14,6 +14,7 @@
 #include <wasmtime.hh>
 
 #include "quant/wasm/abi.hpp"
+#include "quant/wasm/input_log.hpp"
 
 namespace quant::wasm {
 namespace {
@@ -56,6 +57,7 @@ struct StrategyModule::Impl {
     std::vector<double> standing; // 每个声明的品种当前生效的目标的绝对值
     std::uint64_t fuel_used = 0;
     bool dead = false;
+    InputLogWriter* log = nullptr;
 
     explicit Impl(Limits l) : limits(l), engine(make_engine()), store(engine) {
         store.limiter(static_cast<std::int64_t>(limits.memory_bytes), -1, 1, -1, 1);
@@ -185,6 +187,9 @@ StrategyModule& StrategyModule::operator=(StrategyModule&&) noexcept = default;
 const Spec& StrategyModule::spec() const {
     return impl_->spec;
 }
+void StrategyModule::set_input_log(InputLogWriter* log) {
+    impl_->log = log;
+}
 std::span<const std::uint8_t> StrategyModule::last_input() const {
     return impl_->input;
 }
@@ -197,7 +202,6 @@ StrategyModule::on_bar(std::int64_t now_ns, std::span<const layout::BarInput> ba
     auto& s = *impl_;
     if (s.dead)
         throw StrategyError("这个策略已经出过错，不能再调用");
-    s.dead = true; // 正常返回前都算出错；中途抛异常就一直是 true
 
     layout::InputHeader header{now_ns, static_cast<std::uint32_t>(bars.size()),
                                warmup ? layout::kFlagWarmup : 0};
@@ -206,6 +210,10 @@ StrategyModule::on_bar(std::int64_t now_ns, std::span<const layout::BarInput> ba
     if (!bars.empty())
         std::memcpy(s.input.data() + sizeof(header), bars.data(), bars.size_bytes());
 
+    if (s.log)
+        s.log->append(s.input);
+
+    s.dead = true; // 从这里到正常返回前都算出错；中途抛异常就一直是 true
     auto len = static_cast<std::uint32_t>(s.input.size());
     if (len > s.in_capacity) {
         s.in_addr = s.call<StrategyError>(*s.fn_input, len, "qs_input");

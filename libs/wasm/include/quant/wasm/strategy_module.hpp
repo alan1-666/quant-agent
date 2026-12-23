@@ -19,6 +19,8 @@
 
 namespace quant::wasm {
 
+class InputLogWriter;
+
 // 模块不符合约定，拒绝加载。
 struct LoadError : std::runtime_error {
     using std::runtime_error::runtime_error;
@@ -67,7 +69,12 @@ public:
     std::span<const Target> on_bar(std::int64_t now_ns, std::span<const layout::BarInput> bars,
                                    bool warmup = false);
 
-    // 上一次 on_bar 写给模块的原始字节，用来记策略输入日志。
+    // 从现在起，每次调用模块之前先把输入写进这份日志（input_log.hpp）。空指针表示不记。
+    // 在调用之前写，所以策略把整个进程拖死时，日志里也有害死它的那一条。
+    // 写日志失败时 on_bar 抛 std::runtime_error（不是 StrategyError），这一次没有喂给模块。
+    void set_input_log(InputLogWriter* log);
+
+    // 上一次 on_bar 写给模块的原始字节。
     std::span<const std::uint8_t> last_input() const;
 
     // 上一次调用用掉的指令数。

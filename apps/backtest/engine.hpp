@@ -30,6 +30,7 @@ struct Params {
     std::int64_t fee_mult_bp = 10'000;
     std::int64_t slip_mult_bp = 10'000;
     oms::Algo algo = oms::Algo::PassiveThenCross;
+    std::filesystem::path input_log; // 不空就顺便写一份策略输入日志，策略编号记 0
 };
 
 struct Fill {

@@ -1,7 +1,11 @@
 // backtest --strategy x.wasm --data data/col --refdata data/refdata.json --out runs/x
 //          [--from 2026-09-01] [--to 2026-12-01] [--capital 10000] [--leverage 1]
-//          [--fee-mult 1] [--slip-mult 1] [--algo passive|immediate]
+//          [--fee-mult 1] [--slip-mult 1] [--algo passive|immediate] [--input-log 文件]
+// backtest --replay 输入日志 --strategy x.wasm --out runs/x
+//
 // 日期是 UTC，--from 含、--to 不含。倍数最多四位小数。
+// --input-log 顺便写一份策略输入日志；文件已经有了就接着追加，相当于重启了一次。
+// --replay 不撮合，只把日志里的输入逐条喂给策略，写出每次的目标仓位（见 replay.hpp）。
 
 #include <chrono>
 #include <cstdio>
@@ -12,6 +16,7 @@
 
 #include "engine.hpp"
 #include "quant/wasm/strategy_module.hpp"
+#include "replay.hpp"
 
 using namespace quant;
 
@@ -42,6 +47,27 @@ std::int64_t parse_number(const std::string& s, int exp, const char* name) {
     return *v;
 }
 
+// 日志和模块对不上、日志损坏、模块装不上都是「没法重放」，退出码
+// 1；策略当时就崩了的照样算重放成功。
+int run_replay(const std::string& strategy, const std::string& log, const std::string& out) {
+    try {
+        auto r = backtest::replay(strategy, log);
+        backtest::write(r, out);
+        std::printf("重放 %zu 次调用（%zu 次启动），输出 %zu 个目标仓位\n", r.calls.size(), r.boots,
+                    r.targets.size());
+        if (r.tail_bytes > 0)
+            std::fprintf(stderr, "日志末尾有写了一半的 %llu 字节，没有重放\n",
+                         static_cast<unsigned long long>(r.tail_bytes));
+        for (const auto& t : r.traps)
+            std::fprintf(stderr, "策略在 %lld 出错：%s\n", static_cast<long long>(t.ts_ns),
+                         t.what.c_str());
+        return 0;
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "重放失败：%s\n", e.what());
+        return 1;
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -65,6 +91,12 @@ int main(int argc, char** argv) {
 
     backtest::Params p;
     p.strategy = take("strategy", true);
+    if (auto log = take("replay"); !log.empty()) {
+        std::string out = take("out", true);
+        if (!args.empty())
+            usage("重放时不能带 --" + args.begin()->first);
+        return run_replay(p.strategy, log, out);
+    }
     p.data = take("data", true);
     p.refdata = take("refdata", true);
     std::string out = take("out", true);
@@ -85,6 +117,7 @@ int main(int argc, char** argv) {
             usage("--algo 只能是 passive 或 immediate");
         p.algo = v == "immediate" ? oms::Algo::Immediate : oms::Algo::PassiveThenCross;
     }
+    p.input_log = take("input-log");
     if (!args.empty())
         usage("不认识的参数 --" + args.begin()->first);
 
