@@ -134,7 +134,12 @@ Trader::Trader(Config config, Clock clock, Factory factory)
     recorder_ =
         std::make_unique<Recorder>(config_.record_dir, build_, config_.min_free_bytes, events_);
     strategies_ = std::make_unique<Strategies>(
-        config_, events_, saved_.disabled, [this](const FromStrategy& m) { to_core(m); },
+        config_, events_, saved_.disabled,
+        [this](const FromStrategy& m) {
+            // 断线很久以后补跑，策略一口气能给出几万个目标
+            if (!strategy_to_core_.push_waiting(m, stop_core_))
+                delete m.spec;
+        },
         [this] { strategy_beat_.mono = mono_now_ns(); });
     admin_ = std::make_unique<Admin>(
         config_, boot_ns_, build_, saved_, events_,
@@ -214,21 +219,6 @@ void Trader::stop() {
 }
 
 // ---- 策略线程、录制线程 ----
-
-// 断线很久以后补跑，策略一口气能给出几千组目标，比核心线程取得快。那不是对方卡死，等它一下。
-void Trader::to_core(const FromStrategy& m) {
-    const std::int64_t deadline = mono_now_ns() + 5 * kSecondNs;
-    while (strategy_to_core_.depth() > kSmallQueue / 2) {
-        if (stop_core_) { // 正在退出，没有人取了
-            delete m.spec;
-            return;
-        }
-        if (mono_now_ns() > deadline)
-            fatal(strategy_to_core_.name(), "等了 5 秒，消费方一直没跟上，当它卡死，退出");
-        std::this_thread::yield();
-    }
-    strategy_to_core_.push(m);
-}
 
 void Trader::run_strategy() {
     Idle idle(config_.idle);

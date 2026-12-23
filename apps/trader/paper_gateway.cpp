@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <filesystem>
+#include <iterator>
 #include <stdexcept>
 #include <utility>
 
@@ -223,9 +224,11 @@ void PaperGateway::settle_funding(Account& a, const core::Funding& m) {
     if (m.next_ns <= f.settled_ns)
         return; // 重发的
     std::int64_t position = a.sim.position(m.instrument_id);
-    if (auto it = f.held.find(m.next_ns); it != f.held.end())
-        position = it->second.position;
-    f.held.erase(f.held.begin(), f.held.upper_bound(m.next_ns));
+    // 有的交易所实际结算比预告的整点晚几毫秒，所以找不晚于它的最近一次
+    const auto end = f.held.upper_bound(m.next_ns);
+    if (end != f.held.begin())
+        position = std::prev(end)->second.position;
+    f.held.erase(f.held.begin(), end);
     if (f.next_ns <= m.next_ns)
         f.next_ns = 0;
     f.settled_ns = m.next_ns;

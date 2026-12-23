@@ -9,12 +9,14 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <utility>
 #include <variant>
 #include <vector>
 
 #include <nlohmann/json.hpp>
 
+#include "quant/core/clock.hpp"
 #include "quant/core/msg.hpp"
 #include "quant/core/spsc_ring.hpp"
 #include "quant/risk/circuit.hpp"
@@ -53,6 +55,20 @@ public:
     void push(const T& v) {
         if (!try_push(v))
             fatal(name_, "队列满了，消费方卡死，退出");
+    }
+    // 给一口气能出几万条的生产方用：对方只是一时跟不上，过了半就等它一下，5 秒还下不来才当它卡死。
+    // stop 变成真说明没有人取了，放弃，返回 false。
+    bool push_waiting(const T& v, const std::atomic<bool>& stop) {
+        const std::int64_t deadline = core::mono_now_ns() + 5 * kSecondNs;
+        while (depth() > N / 2) {
+            if (stop)
+                return false;
+            if (core::mono_now_ns() > deadline)
+                fatal(name_, "等了 5 秒，消费方一直没跟上，当它卡死，退出");
+            std::this_thread::yield();
+        }
+        push(v);
+        return true;
     }
     bool try_pop(T& out) {
         if (!ring_.try_pop(out))

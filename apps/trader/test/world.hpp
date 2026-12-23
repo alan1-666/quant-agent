@@ -117,20 +117,34 @@ inline std::vector<std::uint8_t> exit_once_strategy(double weight, std::int64_t 
     return wasmtime::wat2wasm(wat).unwrap();
 }
 
-// 同 constant_strategy，但是有品种 1 和 2，各给一个目标，不管这一分钟谁有线。
-inline std::vector<std::uint8_t> pair_strategy() {
-    return wasmtime::wat2wasm(R"((module (memory (export "memory") 1)
-        (data (i32.const 0) "\02\00\00\00\01\00\00\00\01\00\00\00\02\00\00\00\00\00\00\00\01\00\00\00\02\00\00\00")
-        (data (i32.const 512) "\02\00\00\00\00\00\00\00\01\00\00\00\00\00\00\00")
-        (data (i32.const 536) "\02\00\00\00\00\00\00\00")
+// 1 分钟线，品种 1 到 n，每分钟给每个品种同一个目标，不管这一分钟谁有线。
+inline std::vector<std::uint8_t> basket_strategy(std::uint32_t n, double weight) {
+    auto escaped = [](const auto&... parts) { // WAT 里的字节串
+        std::string out;
+        auto add = [&](const auto& v) {
+            const std::string digits = hex(&v, sizeof v);
+            for (std::size_t i = 0; i < digits.size(); i += 2)
+                out += "\\" + digits.substr(i, 2);
+        };
+        (add(parts), ...);
+        return out;
+    };
+    std::string spec = escaped(wasm::layout::SpecHeader{wasm::layout::kAbiVersion, 1, 1, n, 0});
+    std::string output = escaped(wasm::layout::OutputHeader{n, 0});
+    for (std::uint32_t id = 1; id <= n; ++id) {
+        spec += escaped(id);
+        output += escaped(wasm::layout::Target{id, 0, weight});
+    }
+    return wasmtime::wat2wasm("(module (memory (export \"memory\") 1) (data (i32.const 0) \"" +
+                              spec + "\") (data (i32.const 1024) \"" + output + R"(")
         (func (export "qs_spec") (result i32) i32.const 0)
-        (func (export "qs_input") (param i32) (result i32) i32.const 128)
-        (func (export "qs_panic_buf") (result i32) i32.const 64)
-        (func (export "qs_on_bar") (param i32) (result i32)
-            (f64.store (i32.const 528) (f64.const 0.25))
-            (f64.store (i32.const 544) (f64.const 0.25))
-            i32.const 512)))")
+        (func (export "qs_input") (param i32) (result i32) i32.const 4096)
+        (func (export "qs_panic_buf") (result i32) i32.const 2048)
+        (func (export "qs_on_bar") (param i32) (result i32) i32.const 1024)))")
         .unwrap();
+}
+inline std::vector<std::uint8_t> pair_strategy() {
+    return basket_strategy(2, 0.25);
 }
 
 // 现场生成的钥匙，不进仓库。

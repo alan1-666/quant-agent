@@ -294,14 +294,8 @@ void AccountRuntime::on_target(const TargetWeight& t) {
         miss(*pending_);
         pending_.reset();
     }
-    if (now_ - done.bar_close_ns > config_.bar_ns) {
-        // 太晚了，不按它下单：策略可能还有更新的话没说完。记下来，等它追上
-        ++counters_.late_targets;
-        miss(done);
-        return;
-    }
     repay(done);
-    pending_ = std::move(done);
+    pending_ = std::move(done); // 太晚了的，apply_target 不会执行
 }
 
 // 收齐的目标在这里才交给 Oms。恢复没做完，或者有品种还没有行情（Oms 没法换算数量），就先放着，
@@ -310,6 +304,7 @@ void AccountRuntime::apply_target() {
     if (!pending_ || phase_ == Phase::Reconciling)
         return;
     if (now_ - pending_->bar_close_ns > config_.bar_ns) {
+        // 不按它下单：断线刚恢复时，策略可能还有更新的话没说完。记下来，等它追上
         ++counters_.late_targets;
         miss(*pending_);
         pending_.reset();

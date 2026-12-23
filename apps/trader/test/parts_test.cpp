@@ -8,6 +8,7 @@
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <sys/un.h>
+#include <thread>
 #include <utility>
 
 #include "paper_gateway.hpp"
@@ -124,6 +125,27 @@ TEST(TraderDeathTest, FullQueueEndsTheProcess) {
     EXPECT_GT(q.dropped(), 0u);
 }
 
+// 断线补跑时策略线程一口气给出几万个目标。对方慢，就等它，一条不少；对方已经停了，就放弃。
+TEST(TraderQueue, ABurstWaitsForTheConsumer) {
+    Queue<int, 8> q("strategy→core");
+    std::atomic<bool> stop{false}, filled{false};
+    std::thread producer([&] {
+        for (int i = 0; i < 1'000; ++i)
+            EXPECT_TRUE(q.push_waiting(i, stop));
+        filled = true;
+        while (q.push_waiting(-1, stop)) {
+        }
+    });
+    World::wait_until([&] { return q.depth() == 5; }, "生产方停下来等");
+    for (int i = 0, got = 0; i < 1'000; ++i) {
+        World::wait_until([&] { return q.try_pop(got); }, "下一条");
+        ASSERT_EQ(got, i);
+    }
+    World::wait_until([&] { return filled && q.depth() == 5; }, "又停下来等");
+    stop = true;
+    producer.join();
+}
+
 // ---- 存盘 ----
 
 TEST(TraderState, RoundTrip) {
@@ -205,6 +227,8 @@ TEST(TraderReplay, NoticesEveryKindOfMismatch) {
     put(out, lines.substr(0, last + 5));
     EXPECT_FALSE(replay().first_diff);
     EXPECT_EQ(replay().missing_lines, 1u);
+    put(out, lines.substr(0, last) + "end\n"); // 说自己写完了，却少一行
+    EXPECT_TRUE(replay().first_diff);
     put(rec, whole);
     put(out, good);
 
@@ -400,12 +424,12 @@ TEST_F(Paper, FundingUsesThePositionAtSettlement) {
     send(GatewayCmd::Kind::New, order(2, Side::Sell, OrderKind::Ioc, 4'950'000, 100, true));
     const Money before = saved()["cash"];
     now = at + 2 * kMinuteNs;
-    funding(at, true, 5'000'000);
+    funding(at + 40'000'000, true, 5'000'000); // 实际结算晚了 40 毫秒
     // 0.1 个 × 50000 × 0.01% = 0.5
     EXPECT_EQ(saved()["cash"].get<Money>(), before - 50'000'000);
-    funding(at, true, 5'000'000); // 重发的不能再扣
-    open();                       // 重启后又收到一遍，也不能再扣
-    funding(at, true, 5'000'000);
+    funding(at + 40'000'000, true, 5'000'000); // 重发的不能再扣
+    open();                                    // 重启后又收到一遍，也不能再扣
+    funding(at + 40'000'000, true, 5'000'000);
     EXPECT_EQ(saved()["cash"].get<Money>(), before - 50'000'000);
     EXPECT_EQ(saved()["funding"], 50'000'000);
 }
@@ -420,12 +444,12 @@ TEST_F(Paper, ASettlementDuringARestartIsNotForgotten) {
     open();
     // 起来以后又加了仓，结算消息才来：按结算那一刻的持仓算
     quote(5'000'000, 5'000'010);
-    funding(at + 8 * kHourNs, false, 5'000'000);
     send(GatewayCmd::Kind::New, order(2, Side::Buy, OrderKind::Ioc, 5'050'000, 100));
     const Money before = saved()["cash"];
     open(); // 记下来的持仓也要扛得住再重启一次
     funding(at, true, 5'000'000);
     EXPECT_EQ(saved()["cash"].get<Money>(), before - 50'000'000);
+    funding(at + 8 * kHourNs, false, 5'000'000); // 之后再没有成交，靠它自己存盘
     now += kHourNs;
     quote(5'000'000, 5'000'010);
     EXPECT_TRUE(told.take().empty());

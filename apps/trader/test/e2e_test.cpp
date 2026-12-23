@@ -562,7 +562,18 @@ TEST(EndToEnd, AnExitSignalDuringAnOutageIsStillCarriedOut) {
 // 断线三天半：补的线比要留的历史长，给出的目标比队列能放的多。一根都不能丢，也不能把进程撑垮。
 TEST(EndToEnd, ALongOutageIsCaughtUpMinuteByMinute) {
     World w;
-    w.strategy(3, 101, constant_strategy(0.5));
+    json ref = json::parse(read_all((w.root / "refdata.json").string()));
+    std::vector<std::uint32_t> ids{1, 2};
+    while (ids.size() < 10) {
+        json more = ref["instruments"][0];
+        ids.push_back(static_cast<std::uint32_t>(ids.size() + 1));
+        more["id"] = ids.back();
+        more["symbol"] = "X" + std::to_string(ids.back());
+        ref["instruments"].push_back(more);
+    }
+    put(w.root / "refdata.json", ref.dump());
+    const auto wasm = basket_strategy(10, 0.05);
+    w.strategy(3, 101, wasm, ids);
     w.start();
     ASSERT_TRUE(w.advance_until([&] { return w.holds(101); }));
     w.fake->set_down(true);
@@ -578,7 +589,7 @@ TEST(EndToEnd, ALongOutageIsCaughtUpMinuteByMinute) {
     EXPECT_GT(calls.size(), 84u * 60);
     for (std::size_t k = 1; k < calls.size(); ++k)
         ASSERT_EQ(calls[k].head.now_ns, calls[k - 1].head.now_ns + kMinuteNs);
-    expect_same_targets(w, constant_strategy(0.5));
+    expect_same_targets(w, wasm);
     w.check_replays();
 }
 
