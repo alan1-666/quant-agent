@@ -1,9 +1,11 @@
+// EVOLVE-BLOCK-START 想法。改了规则，这里要一起改
 //! 种子策略：时间序列动量，按波动率调仓位。
 //!
 //! 想法：过去一周涨了就做多，跌了就做空（趋势会延续一段时间）；
 //! 行情越颠簸仓位越小，让每天承担的波动大致恒定。
 //!
 //! 这是手写的起点，用来跑通整条链路，不指望它赚钱。
+// EVOLVE-BLOCK-END
 #![forbid(unsafe_code)]
 
 use quant_sdk::{math, Context, InstrumentId, Spec, Strategy, Targets};
@@ -12,23 +14,29 @@ use quant_sdk::{math, Context, InstrumentId, Spec, Strategy, Targets};
 pub type Entry = Momentum;
 
 const BTCUSDT: InstrumentId = 1;
+
+// EVOLVE-BLOCK-START 参数、状态和辅助函数
 const LOOKBACK: usize = 168; // 一周的小时线
 const BARS_PER_DAY: f64 = 24.0; // 固定：一天 24 根小时线
 const TARGET_DAILY_VOL: f64 = 0.02; // 希望每天的波动在 2% 左右
 
 #[derive(Default)]
 pub struct Momentum;
+// EVOLVE-BLOCK-END
 
 impl Strategy for Momentum {
     fn spec(&self) -> Spec {
         Spec {
             instruments: vec![BTCUSDT],
+            // EVOLVE-BLOCK-START 周期和预热
             bar_minutes: 60,
             warmup_bars: LOOKBACK as u32,
+            // EVOLVE-BLOCK-END
         }
     }
 
     fn on_bar(&mut self, ctx: &Context, out: &mut Targets) {
+        // EVOLVE-BLOCK-START 规则
         let closes: Vec<f64> = ctx.bars(BTCUSDT).closes().collect(); // 最新的在前
         let latest = closes[0];
         let oldest = closes[LOOKBACK - 1];
@@ -50,6 +58,7 @@ impl Strategy for Momentum {
         };
         let size = (TARGET_DAILY_VOL / daily_vol).min(1.0);
         out.set(BTCUSDT, direction * size);
+        // EVOLVE-BLOCK-END
     }
 }
 
