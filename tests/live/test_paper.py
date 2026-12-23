@@ -6,7 +6,7 @@ from datetime import UTC, date, datetime
 import pytest
 
 from research.gates import paper as gate
-from research.gates.__main__ import start_paper
+from research.gates.__main__ import check_paper, start_paper
 from research.mcp_server.server import DAY_NS, Config
 from research.registry import build, store
 from tests.approval.test_stages import sign
@@ -24,11 +24,11 @@ def cfg(tmp_path):
     return Config(database_url="", lockbox_start=date(2026, 6, 1), data_dir=tmp_path, refdata=refdata)  # fmt: skip
 
 
-def minutes(conn, day, count=1440, *, mode="paper", account=101):
-    """day 是相对今天的天数，-1 是昨天。"""
+def minutes(conn, day, count=1440, *, first=0, mode="paper", account=101):
+    """day 是相对今天的天数，-1 是昨天。从那天的第 first 分钟起写 count 分钟。"""
     conn.execute(
-        "insert into live_equity select %s, (%s::bigint * 1440 + i) * 60000000000, %s, 1, 0, 0, 0 from generate_series(0, %s) i",
-        (account, TODAY + day, mode, count - 1),
+        "insert into live_equity select %s, (%s::bigint * 1440 + i) * 60000000000, %s, 1, 0, 0, 0 from generate_series(%s::int, %s::int) i",
+        (account, TODAY + day, mode, first, first + count - 1),
     )
 
 
@@ -94,6 +94,38 @@ def test_a_deviation_stops_it(cfg, conn, running, change, why):
         minutes(conn, d)
     out, _ = run(cfg, conn, running, gate.Deviation(**GOOD.__dict__ | change))
     assert not out["passed"] and why in gate.describe(running, out)
+
+
+def test_the_period_starts_and_ends_where_equity_is_known(cfg, conn, running):
+    """00:30 才启动的那天也有 95% 的分钟，但它的零点没有权益，比对会报错。起点要往后挪一天，否则永远卡在这里。"""
+    minutes(conn, -15, 1410, first=30)
+    for d in range(-14, 0):
+        minutes(conn, d, first=1 if d == -14 else 0, count=1439 if d == -14 else 1440)
+    out, asked = run(cfg, conn, running)
+    assert out["passed"] and asked == [(-14, 0)]  # -14 天的零点整没有，但前一分钟有
+
+
+def test_a_gap_at_midnight_pulls_the_end_in(cfg, conn, running):
+    for d in range(-15, 0):
+        minutes(conn, d, 1400 if d == -1 else 1440)  # 昨天 23:20 断了，今天还没恢复
+    out, asked = run(cfg, conn, running)
+    assert asked == [(-15, -1)] and out["detail"]["days"] == 14
+
+
+def test_one_candidate_that_cannot_be_checked_does_not_stop_the_rest(cfg, conn, paper, monkeypatch, capsys):  # fmt: skip
+    a, b = paper("a", 101), paper("b", 102)
+    conn.execute("update stage_change set created = '2029-12-01' where to_stage = 'PAPER'")
+    for d in range(-14, 0):
+        minutes(conn, d)
+
+    def broken(*args):
+        raise RuntimeError("没法比")
+
+    monkeypatch.setattr(gate, "aligned", broken)
+    monkeypatch.setattr("research.gates.__main__.time.time_ns", lambda: NOW)
+    with pytest.raises(SystemExit, match=f"候选 {a}：没查成，RuntimeError：没法比"):
+        check_paper(cfg, conn, [])
+    assert f"候选 {b}：模拟盘连续跑满 0 天" in capsys.readouterr().out
 
 
 def test_only_for_strategies_in_paper(cfg, conn, running):

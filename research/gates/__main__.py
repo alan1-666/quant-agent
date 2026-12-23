@@ -55,6 +55,19 @@ def start_paper(cfg: Config, conn, argv: list[str]) -> None:
     print(f"候选 {a.candidate} 进模拟盘，策略号 {strategy}")
 
 
+def check_paper(cfg: Config, conn, ids: list[int]) -> None:
+    """门 5。一个跑不出结果不影响别的，最后以非零退出。"""
+    errors = []
+    for i in ids or [d["candidate_id"] for d in store.deployments(conn) if d["stage"] == "PAPER"]:
+        try:
+            result = paper.run_paper_gate(cfg, conn, i, paper.aligned, time.time_ns())
+            print(paper.describe(i, result))
+        except Exception as e:
+            errors.append(f"候选 {i}：没查成，{type(e).__name__}：{e}")
+    if errors:
+        sys.exit("\n".join(errors))
+
+
 def main() -> None:
     cfg = Config.from_env()
     args = sys.argv[1:]
@@ -63,13 +76,7 @@ def main() -> None:
             store.init_schema(conn)
             if args[0] == "start-paper":
                 return start_paper(cfg, conn, args[1:])
-            ids = [int(a) for a in args[1:]] or [
-                d["candidate_id"] for d in store.deployments(conn) if d["stage"] == "PAPER"
-            ]
-            for i in ids:
-                result = paper.run_paper_gate(cfg, conn, i, paper.aligned, time.time_ns())
-                print(paper.describe(i, result))
-            return
+            return check_paper(cfg, conn, [int(a) for a in args[1:]])
     last_gate = 2 if "--no-lockbox" in args else 4
     with store.connect(cfg.database_url) as conn:
         store.init_schema(conn)

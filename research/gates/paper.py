@@ -19,6 +19,7 @@ from research.registry import store
 
 MIN_DAYS = 14
 MIN_COVER = 0.95  # 一天里至少这么多分钟有权益记录，才算跑满
+EDGE_NS = 5 * 60 * 10**9  # 比对的起点和终点前这么久以内要有权益记录，和 research.align 要求的一样
 
 
 @dataclass(frozen=True)
@@ -67,38 +68,35 @@ def aligned(cfg: Config, conn, d: dict, wasm: bytes, start_ns: int, end_ns: int)
 
 
 def full_days(conn, strategy_id: int, account_id: int, since_ns: int, now_ns: int) -> tuple[int, int]:  # fmt: skip
-    """最近一段连续跑满的日子，返回（开始，结束）纳秒，没有就是 (0, 0)。
+    """最近一段连续跑满的日子，返回（开始，结束）纳秒，都在零点；没有就是 (0, 0)。
 
     中间断过一天就从头数：断了以后两边的持仓不一样，再比就没有意义。
+    两头的零点要能取到权益，才算得出这段时间的收益。取不到的（比如第一天是 00:30 才启动的）往里缩到能取到的零点。
     """
-    days = [
-        r["day"]
-        for r in conn.execute(
-            "select ts_ns / %s as day from live_equity where strategy_id = %s and account_id = %s and mode = 'paper' and ts_ns >= %s and ts_ns < %s "
-            "group by 1 having count(distinct ts_ns / 60000000000) >= %s order by 1 desc",
-            (
-                DAY_NS,
-                strategy_id,
-                account_id,
-                since_ns,
-                now_ns // DAY_NS * DAY_NS,
-                MIN_COVER * 1440,
-            ),
-        )
-    ]
-    n = next((i for i, d in enumerate(days) if d != days[0] - i), len(days))
-    return ((days[0] - n + 1) * DAY_NS, (days[0] + 1) * DAY_NS) if n else (0, 0)
+    mine = "from live_equity where strategy_id = %(id)s and account_id = %(account)s and mode = 'paper' and ts_ns >= %(since)s and ts_ns <= %(today)s"
+    args = {"id": strategy_id, "account": account_id, "since": since_ns, "today": now_ns // DAY_NS * DAY_NS,
+            "day": DAY_NS, "need": MIN_COVER * 1440, "edge": EDGE_NS}  # fmt: skip
+    full = {r["day"] for r in conn.execute(
+        f"select ts_ns / %(day)s as day {mine} group by 1 having count(distinct ts_ns / 60000000000) >= %(need)s", args)}  # fmt: skip
+    if not full:
+        return 0, 0
+    first = last = max(full)
+    while first - 1 in full:
+        first -= 1
+    # 每条记录归到它后面最近的零点，正好在零点的归自己
+    edges = [r["day"] for r in conn.execute(
+        f"select distinct (ts_ns + %(day)s - 1) / %(day)s as day {mine} "
+        "and (ts_ns + %(day)s - 1) / %(day)s * %(day)s - ts_ns <= %(edge)s", args)]  # fmt: skip
+    edges = [d for d in edges if first <= d <= last + 1]
+    return (min(edges) * DAY_NS, max(edges) * DAY_NS) if edges else (0, 0)
 
 
 def run_paper_gate(cfg: Config, conn, candidate_id: int, compare: Compare, now_ns: int) -> dict:
     d = next((d for d in store.deployments(conn) if d["candidate_id"] == candidate_id), None)
     if d is None or d["stage"] != "PAPER":
         raise ValueError(f"候选 {candidate_id} 不在模拟盘")
-    entered = conn.execute(
-        "select (extract(epoch from max(created)) * 1000000)::bigint * 1000 as ns from stage_change where candidate_id = %s and to_stage = 'PAPER'",
-        (candidate_id,),
-    ).fetchone()["ns"]
-    start, end = full_days(conn, d["strategy_id"], d["paper_account_id"], entered, now_ns)
+    since = store.entered_paper(conn, candidate_id)
+    start, end = full_days(conn, d["strategy_id"], d["paper_account_id"], since, now_ns)
     days = (end - start) // DAY_NS
     detail = {"days": days, "start_ns": start, "end_ns": end}
     if days < MIN_DAYS:
