@@ -1,0 +1,19 @@
+# 进化循环的配置。用法见 docs/notes/evolve.md。
+# 模型接口的地址和 Key 不写在这里，从环境变量 QUANT_LLM_BASE_URL、QUANT_LLM_API_KEY 读。
+
+run = "momentum-1"                    # 这次搜索的名字。同名再启动就是接着跑
+seed = "strategies/seed/src/lib.rs"   # 从哪份策略开始，相对仓库根目录
+iterations = 2000                     # 一共改多少次
+workers = 4                           # 同时改几个。每个要一个核和一份编译目录
+islands = 3                           # 分几个互相隔离的种群，每 50 代交换一次
+eval_timeout_s = 960                  # 一个候选从编译到打分最多多久。只兜底，编译和回测各有自己的时限
+
+# 用哪些模型。单价必须填，没填或者是 0 都不启动，因为每日预算按它算。写价目表上没有折扣的价。
+# 换模型时先核对 config/research.json 里的 lockbox_start 仍在它的训练截止日之后。
+# [[models]]
+# name = "模型在接口里的名字"
+# weight = 1.0
+# temperature = 0.8
+# max_tokens = 8000
+# input_usd_per_mtok = 0.0            # 改成每百万输入 token 多少美元
+# output_usd_per_mtok = 0.0           # 改成每百万输出 token 多少美元
