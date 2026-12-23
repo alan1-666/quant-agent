@@ -250,8 +250,10 @@ def test_rest_leaves_room_for_others_on_the_same_address(monkeypatch):
     assert len(naps) == 3 and 0 < naps[2] <= 60  # 歇到下一分钟
 
 
-def test_columns_are_what_the_backtest_expects(tmp_path):
+def test_columns_are_what_the_backtest_expects(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(mb, "TICK_LIMIT", 1e-5)  # 最低价 2.1，一个 tick 是 0.0001
     mb.run(Binance().client(), tmp_path, {"OMGUSDT": ["2021-02"]}, prune=False)
     bars = read_dataset(tmp_path / "col/binance_um/OMGUSDT/bars")
     assert list(bars) == ["open_time_ns", "open", "high", "low", "close", "volume"]
     assert (np.diff(bars["open_time_ns"]) == 60_000_000_000).all()
+    assert "一个 tick 占 0.0%" in capsys.readouterr().out

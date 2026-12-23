@@ -13,6 +13,7 @@ import json
 import shutil
 import sys
 from concurrent.futures import ThreadPoolExecutor
+from decimal import Decimal
 from pathlib import Path
 
 import httpx
@@ -31,6 +32,8 @@ WORKERS = 4  # 数据站是 CDN，但也别一下子开几十个连接
 # 依据是 2026-12-23 的一次盘口快照：20 个币各吃 1000 美元（我们一单几百到一千七），相对中间价最多亏
 # 0.9 / 4.0 / 8.1 / 14 个基点，往上取整。取最冷清的月份是宁可多算。表格见 docs/notes/multicoin.md。
 SLIPPAGE = [(1e9, "0.0002"), (3e7, "0.0005"), (5e6, "0.001"), (0.0, "0.002")]
+
+TICK_LIMIT = 0.045  # 风控的价格带是 5%，吃单的保护价自己占 0.5%，剩下的留给一个 tick
 
 
 def segments(member_months: list[str]) -> list[Span]:
@@ -158,7 +161,7 @@ def convert(root: Path, symbol: str, spans: list[Span], price_exp: int, delisted
     out = root / "col/binance_um" / symbol
     for name, parts in (("bars", bars), ("funding", funding)):
         write_dataset(out / name, {c: np.concatenate([p[c] for p in parts]) for c in parts[0]})
-    return {"bars": sum(len(b["close"]) for b in bars), "funding": sum(len(f["rate"]) for f in funding), "marks_from_index": filled}  # fmt: skip
+    return {"bars": sum(len(b["close"]) for b in bars), "funding": sum(len(f["rate"]) for f in funding), "marks_from_index": filled, "lowest": min(int(b["low"].min()) for b in bars)}  # fmt: skip
 
 
 def quietest_month(root: Path, symbol: str, member_months: list[str], lockbox: str, cut: int | None) -> float:  # fmt: skip
@@ -221,6 +224,9 @@ def run(client: httpx.Client, root: Path, members: dict[str, list[str]], prune: 
         if prune:
             for kind in KINDS:
                 shutil.rmtree(root / "raw/binance_um" / kind / symbol, ignore_errors=True)
+        tick = int(Decimal(entry["tick"]).scaleb(entry["price_exp"]))
+        if (share := tick / done["lowest"]) > TICK_LIMIT:
+            print(f"  提醒：{symbol} 价格最低的时候一个 tick 占 {share:.1%}，那时下的单会被风控按「偏离标记价太远」拦下，连着 10 次策略就停了")  # fmt: skip
         print(f"[{i}/{len(members)}] {symbol} {done}，滑点 {entry['slippage']}", flush=True)
     if bad:
         bn.save_refdata(root, bn.kept_refdata(root, lambda s: s not in bad), "binance_um")

@@ -317,3 +317,15 @@ def test_removing_the_market_leaves_the_rest():
     market, own = rng.normal(0.001, 0.03, 4000), rng.normal(0.001, 0.01, 4000)
     beta, rest = batch.without_market(0.4 * market + own, market)
     assert beta == pytest.approx(0.4, abs=0.02) and rest == pytest.approx(ev.sharpe(own), abs=0.05)
+
+
+@needs_engine
+def test_the_skill_example_for_many_coins_runs(data, tmp_path):
+    text = (grade.REPO / "agent/skills/strategy-research/SKILL.md").read_text()
+    source = text.split("```rs\n")[1].split("```")[0]
+    assert params.loose_numbers(source) == [] and batch.pool_ids(source) == IDS[:14]
+    built = grade.compiled(source)
+    assert built.wasm, built.detail
+    cfg = Config("", LOCKBOX, data_dir=data, refdata=data.parent / "refdata.json")
+    run = ev.backtest(cfg, built.wasm, *ev.train_range(cfg))
+    assert run.result["trading"]["maker_fills"] > 50 and ev.stuck(run.result) == ""
