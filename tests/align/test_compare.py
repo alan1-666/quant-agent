@@ -53,7 +53,9 @@ def test_identical_bars_match_even_when_mixed_with_other_messages():
     eth["close"] += 7
     yesterday = record(lake)[:3]
     yesterday["open_time_ns"] -= c.DAY_NS
-    mixed = np.concatenate([yesterday, eth, record(lake)])
+    tomorrow = record(lake)[:1]  # 第二天零点那根，录制文件里一定会有
+    tomorrow["open_time_ns"] = END
+    mixed = np.concatenate([yesterday, eth, record(lake), tomorrow])
     report = c.compare_bars(mixed, lake, 1, START, END)
     assert report.ok and report.diffs == [] and report.summary["recorded"] == 1440
     # polars 表也收
@@ -173,6 +175,32 @@ def test_the_same_bar_seen_by_two_boots_is_compared_twice():
     assert (d["kind"], d["boot"], d["last_before_restart"]) == ("not_in_core", 1, True)
 
 
+def test_a_boot_that_died_before_sending_is_told_apart_from_the_next_one():
+    # 第一次启动处理完第 2 分钟、没发出去就死了；第二次启动又处理同一根，发出去了
+    calls, targets = replay_of((1, 1, 0, A), (2, 1, 0, A), (2, 2, 0, B), (3, 2, 0, A))
+    (d,) = c.compare_targets(calls, targets, core_of((1, A), (2, B), (3, A)), 3).diffs
+    assert (d["kind"], d["bar_close_ns"], d["boot"], d["last_before_restart"]) == ("not_in_core", START + 2 * MIN, 1, True)  # fmt: skip
+    # 两次的输出一样，分不出少的是哪次：算前面那次，它后面才有重启
+    calls, targets = replay_of((2, 1, 0, A), (2, 2, 0, A))
+    (d,) = c.compare_targets(calls, targets, core_of((2, A)), 3).diffs
+    assert (d["kind"], d["boot"], d["last_before_restart"]) == ("not_in_core", 1, True)
+    # 反过来，第一次发出去了，死的是第二次
+    calls, targets = replay_of((2, 1, 0, A), (2, 2, 0, B), (3, 3, 0, A))
+    (d,) = c.compare_targets(calls, targets, core_of((2, A), (3, A)), 3).diffs
+    assert (d["kind"], d["boot"], d["last_before_restart"]) == ("not_in_core", 2, True)
+    # 三次启动只发出两次，其中一次的权重还错了一位：缺的和错的各报一条
+    calls, targets = replay_of((2, 1, 0, A), (2, 2, 0, B), (2, 3, 0, A))
+    core = core_of((2, B), (2, A))
+    core["weight"][3] = np.nextafter(-0.25, 0)
+    missing, wrong = c.compare_targets(calls, targets, core, 3).diffs
+    assert (missing["kind"], missing["boot"]) == ("not_in_core", 1)
+    assert (wrong["kind"], wrong["index"]) == ("weight", 1)
+    # core 反而多一条
+    calls, targets = replay_of((2, 1, 0, B))
+    (d,) = c.compare_targets(calls, targets, core_of((2, A), (2, B)), 3).diffs
+    assert (d["kind"], d["why"], d["core"][0]["weight"]) == ("not_in_replay", "同一刻的输出比重放的多", 0.5)  # fmt: skip
+
+
 def test_nothing_to_compare_is_not_agreement():
     calls, targets = replay_of((1, 1, 1, []))
     with pytest.raises(c.AlignError, match="一次调用都没有"):
@@ -252,7 +280,8 @@ def test_each_threshold_trips_on_its_own(tighter, metric):
 
 def test_being_better_than_the_backtest_is_also_a_deviation():
     report = fills_report(live=BACK, back=LIVE, equity=(10_040, 10_100))
-    assert report.summary["price_bp"] < 0
+    assert report.summary["worse_bp"] == pytest.approx(-10 / 50100 * 1e4)
+    assert report.summary["price_bp"] == pytest.approx(10 / 50100 * 1e4)
     assert [b["metric"] for b in report.breaches] == ["return_bp"]
 
 
@@ -269,12 +298,62 @@ def test_partial_fills_are_paired_piece_by_piece():
     ]
 
 
+def test_price_gaps_in_opposite_directions_do_not_cancel():
+    # 买贵了 100 个基点，卖也卖贵了 100 个基点：净差是 0，但每一笔都对不上
+    back = [(10, 1, 5_000_000, 20, 0), (60, -1, 5_000_000, 20, 0)]
+    live = [(m, side, 5_050_000, qty, fee) for m, side, _, qty, fee in back]
+    report = fills_report(live, back, equity=(10_000, 10_000))
+    assert not report.ok and [b["metric"] for b in report.breaches] == ["price_bp"]
+    assert report.summary["price_bp"] == pytest.approx(100) and report.summary["worse_bp"] == 0
+    assert [round(d["worse_bp"]) for d in report.diffs] == [100, -100]
+
+
+def test_the_window_excludes_its_start_and_includes_its_end():
+    fills = [(0, 1, 5_000_000, 10, USD), (1440, -1, 5_000_000, 10, 3 * USD)]
+    s = fills_report(fills, fills).summary
+    assert (s["live_fills"], s["backtest_fills"]) == (1, 1)
+    assert (s["live_fee"], s["backtest_fee"]) == (3 * USD, 3 * USD)
+    # 同一批成交的下一天：零点那笔已经算在前一天里了，只留下持仓
+    after = book(fills, (10_000, 10_000))
+    after.equity["ts_ns"] += c.DAY_NS
+    s = c.compare_fills(after, after, INFO, USD, END, END + c.DAY_NS, RULES).summary
+    assert (s["live_fills"], s["live_fee"]) == (0, 0)
+
+
+def test_instruments_add_up():
+    # 手算：两边各 12 小时没跟上。品种 1 差 0.010 × 50000 = 500 美元，品种 2 差 0.10 × 3000 = 300 美元。
+    # 持仓差 = (500 + 300) × 720 ÷ (10000 × 1440) = 4%；落单全部是模拟盘的，手续费 1 + 2 美元 = 3 个基点。
+    live = book([(720, 1, 5_000_000, 10, USD), (720, 1, 30_000, 100, 2 * USD)], (10_000, 10_000))
+    live.fills["instrument_id"][1] = 2
+    info = INFO | {2: {"id": 2, "price_exp": 1, "qty_exp": 3}}
+    report = c.compare_fills(live, book([], (10_000, 10_000)), info, 10_000 * USD, START, END, RULES)  # fmt: skip
+    s = report.summary
+    assert s["position_gap"] == pytest.approx(0.04, rel=1e-12)
+    assert s["fee_bp"] == pytest.approx(3, rel=1e-12)
+    assert (s["live_fills"], s["backtest_fills"], s["unmatched"]) == (2, 0, 1.0)
+    assert [(d["instrument_id"], d["price"]) for d in report.diffs] == [(1, 5_000_000), (2, 30_000)]
+
+
+def test_a_position_gap_that_changes_size_is_one_run():
+    # 模拟盘 10:00 起多 0.020，11:00 又多 0.010，13:00 全部平掉：一段，报最大的那一刻
+    live = [(600, 1, 5_000_000, 20, 0), (660, 1, 5_000_000, 10, 0), (780, -1, 5_000_000, 30, 0)]
+    runs = [d for d in fills_report(live, []).diffs if d["kind"] == "position"]
+    assert runs == [{"kind": "position", "instrument_id": 1, "ts_ns": START + 600 * MIN, "to_ns": START + 780 * MIN,
+                     "gap": 1500 * USD, "live": 30, "backtest": 0}]  # fmt: skip
+
+
 def test_a_day_without_trades_still_compares_equity():
     report = fills_report([], [], equity=(10_000, 10_000))
     assert report.ok and report.summary["live_fills"] == 0 and report.summary["unmatched"] == 0.0
 
 
 def test_missing_equity_or_config_stops_the_comparison(tmp_path):
+    old = book(LIVE, (10_000, 10_000))
+    old.equity["ts_ns"][0] -= 5 * MIN  # 零点前 5 分钟的还能用，再旧一点就不行
+    c.compare_fills(old, book(BACK, (1, 1)), INFO, USD, START, END, RULES)
+    old.equity["ts_ns"][0] -= 1
+    with pytest.raises(c.AlignError, match="模拟盘在 .*没有权益记录"):
+        c.compare_fills(old, book(BACK, (1, 1)), INFO, USD, START, END, RULES)
     late = book(LIVE, (10_000, 10_000))
     late.equity["ts_ns"][0] += 10 * MIN  # 零点前没有记录
     with pytest.raises(c.AlignError, match="模拟盘在 .*没有权益记录"):

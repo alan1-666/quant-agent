@@ -11,6 +11,8 @@ compare_fills    成交偏差：模拟盘对同期回测，偏差在阈值内。
 import json
 from collections import defaultdict
 from dataclasses import asdict, dataclass, field
+from functools import cache
+from itertools import zip_longest
 from pathlib import Path
 
 import numpy as np
@@ -109,7 +111,7 @@ def compare_targets(
     范围按 K 线收盘时刻算，不含 start_ns、含 end_ns：一天的最后一根线在第二天零点收盘。
 
     策略「沿用上次」时不发消息，所以重放输出为空的那一刻，core 里也必须什么都没有。
-    同一时刻可能有两次输出（重启前后各一次），按出现的顺序一一对应。
+    同一时刻可能有几次输出（重启前后各一次），配对见 _align。
     """
     outputs: dict[int, list[dict]] = defaultdict(list)  # 收盘时刻 → 这一刻的非空输出
     silent: dict[int, str] = {}  # 有调用但没有输出的时刻，和原因
@@ -140,14 +142,15 @@ def compare_targets(
     sent = _core_outputs(core, strategy_id, start_ns, end_ns)
     for t in sorted(outputs.keys() | sent.keys()):
         mine, theirs = outputs.get(t, []), sent.get(t, [])
-        for a, b in zip(mine, theirs, strict=False):
-            diffs += _compare_output(t, a["legs"], b)
-        for a in mine[len(theirs) :]:
-            diffs.append({"kind": "not_in_core", "bar_close_ns": t, "boot": a["boot"], "last_before_restart": a["last_before_restart"],
-                          "replay": _show(a["legs"])})  # fmt: skip
-        for b in theirs[len(mine) :]:
-            why = "同一刻的输出比重放的多" if mine else silent.get(t, "输入日志里没有这一刻")
-            diffs.append({"kind": "not_in_replay", "bar_close_ns": t, "why": why, "core": _show(b["legs"])})  # fmt: skip
+        for a, b in _align(mine, theirs):
+            if b is None:
+                diffs.append({"kind": "not_in_core", "bar_close_ns": t, "boot": a["boot"], "last_before_restart": a["last_before_restart"],
+                              "replay": _show(a["legs"])})  # fmt: skip
+            elif a is None:
+                why = "同一刻的输出比重放的多" if mine else silent.get(t, "输入日志里没有这一刻")
+                diffs.append({"kind": "not_in_replay", "bar_close_ns": t, "why": why, "core": _show(b["legs"])})  # fmt: skip
+            else:
+                diffs += _compare_output(t, a["legs"], b)
     summary = {"strategy_id": strategy_id, "calls": n_calls, "replay_outputs": sum(map(len, outputs.values())),
                "core_outputs": sum(map(len, sent.values())), "kinds": _count(diffs)}  # fmt: skip
     return Report("targets", not diffs, summary, diffs)
@@ -170,6 +173,35 @@ def _core_outputs(core, strategy_id: int, start_ns: int, end_ns: int) -> dict[in
                 out[t].append(current)
         current["legs"].append((instrument, bits))
     return out
+
+
+def _align(mine: list[dict], theirs: list[dict]) -> list[tuple[dict | None, dict | None]]:
+    """同一时刻两边的几次输出怎么配对，多出来的一边配 None。
+
+    一次启动记下输入、还没发出目标就死了，下一次启动又处理同一根线，core 里就少一条，而且少的
+    往往是前面那条。按出现顺序硬配会拿这次启动去比那次启动。所以保持先后顺序，选差得最少的配法；
+    一样少就算最早的那条没发出来，因为同一刻只有最后一次启动后面没有重启。
+    """
+
+    @cache
+    def best(i: int, j: int) -> tuple[int, tuple]:
+        if i == len(mine) and j == len(theirs):
+            return 0, ()
+        more = (len(mine) - i) - (len(theirs) - j)
+        ways = []
+        if more > 0:
+            cost, rest = best(i + 1, j)
+            ways.append((cost, ((mine[i], None), *rest)))
+        if more < 0:
+            cost, rest = best(i, j + 1)
+            ways.append((cost, ((None, theirs[j]), *rest)))
+        if i < len(mine) and j < len(theirs):
+            cost, rest = best(i + 1, j + 1)
+            wrong = sum(p != q for p, q in zip_longest(mine[i]["legs"], theirs[j]["legs"]))
+            ways.append((cost + wrong, ((mine[i], theirs[j]), *rest)))
+        return min(ways, key=lambda w: w[0])
+
+    return list(best(0, 0)[1])
 
 
 def _show(legs: list[tuple[int, int]]) -> list[dict]:
@@ -208,6 +240,8 @@ class Book:
 
     fills  列 ts_ns、instrument_id、side（1 买、-1 卖）、price、qty（raw）、fee（10^-8）
     equity 列 ts_ns、equity（10^-8）
+
+    一笔成交要么已经算进同一时刻的那条权益，要么时间比它晚：按天切的时候，成交和权益才会切在同一处。
     """
 
     fills: dict[str, np.ndarray]
@@ -226,7 +260,8 @@ class _Fill:
 def compare_fills(
     live: Book, backtest: Book, instruments: dict[int, dict], capital: int, start_ns: int, end_ns: int, rules: dict
 ) -> Report:  # fmt: skip
-    """窗口不含 start_ns、含 end_ns，和回测的记法一致：23:59 那根线上的成交记在零点整。
+    """窗口不含 start_ns、含 end_ns：回测把 23:59 那根线上的挂单成交记在收盘的零点整，它属于前一天。
+    零点的信号触发的主动成交属于后一天，回测原来也记在零点整，load.backtest_book 会把它往后挪开。
 
     instruments：品种编号 → refdata 里的那一条。capital：资金（10^-8），两边必须配成一样的。
     """
@@ -257,7 +292,8 @@ def compare_fills(
             pairs, alone_x, alone_y = _match([f for f in in_x if f.side == side], [f for f in in_y if f.side == side], match_ns)  # fmt: skip
             for p, q, qty in pairs:
                 worse = side * (p.price - q.price)  # 正数：模拟盘买贵了或卖便宜了
-                totals["price_gap"] += unit * worse * qty
+                totals["price_gap"] += unit * abs(worse) * qty  # 一笔贵、一笔便宜不能互相抵消
+                totals["worse"] += unit * worse * qty
                 totals["matched"] += unit * q.price * qty
                 gap_bp = worse / q.price * 1e4
                 if abs(gap_bp) > rules["max_price_bp"]:
@@ -286,6 +322,7 @@ def compare_fills(
     summary = {
         "live_fills": totals["live_fills"], "backtest_fills": totals["backtest_fills"],
         **{m: v for m, (v, _) in metrics.items()},
+        "worse_bp": totals["worse"] / totals["matched"] * 1e4 if totals["matched"] else 0.0,  # 带方向，正数是模拟盘更差
         "live_fee": totals["live_fee"], "backtest_fee": totals["backtest_fee"],
         "live_return": gains[0] / capital, "backtest_return": gains[1] / capital, "kinds": _count(diffs),
     }  # fmt: skip

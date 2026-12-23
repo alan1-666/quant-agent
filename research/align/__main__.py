@@ -7,8 +7,10 @@
 文件按时间先后给。退出码：0 一致，1 不一致，2 没法比（缺数据、缺配置、文件损坏）。
 
 bars     一天的最后一根线在第二天零点才收盘，所以录制文件要多给第二天零点那个小时的。
+         币安当月还没有官方月度文件，先跑 python -m research.align.fetch 按天取。
 targets  先跑 backtest --replay <策略输入日志> --strategy x.wasm --out runs/replay。
 fills    回测要从模拟盘开始之前、够预热的那天跑起，资金和杠杆配成和模拟盘一样，一直跑到这一天结束。
+         当月的行情同样先用 research.align.fetch 取。
 """
 
 import argparse
@@ -58,7 +60,7 @@ def run(argv: list[str] | None) -> compare.Report:
             raise compare.AlignError(f"refdata 里没有品种 {a.instrument}")
         lake = load.lake_bars(a.root, known[a.instrument], a.day)
         recorded = load.messages(a.files, "Kline")
-        if recorded is None:
+        if recorded is None or len(recorded) == 0:
             raise compare.AlignError("录制文件里一根 K 线都没有")
         return compare.compare_bars(recorded, lake, a.instrument, *window)
     rules = compare.load_rules(a.config)

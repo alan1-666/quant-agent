@@ -6,8 +6,9 @@ import subprocess
 import sys
 import types
 import uuid
-from datetime import date
+from datetime import UTC, date, datetime
 
+import httpx
 import numpy as np
 import polars as pl
 import psycopg
@@ -15,7 +16,7 @@ import pytest
 
 import research.data
 from research.align import __main__ as cli
-from research.align import load
+from research.align import compare, fetch, load
 from research.data.colfile import read_dataset, write_dataset
 from research.mcp_server.server import REPO
 from tests.align.test_compare import END, LIVE, MIN, RULES, START, book, record
@@ -79,10 +80,77 @@ def test_bars_from_a_monthly_lake_file(root, files, capsys):
     assert (out[0]["utc"], out[0]["field"]) == ("2026-01-01 01:01:00", "high")
 
     # 没法比的几种，退出码和「不一致」分开
-    files["empty"] = {}
+    files["empty"], files["none"] = {}, {"Kline": good[:0]}
     assert run(capsys, *argv, "empty")[0] == 2
+    assert run(capsys, *argv, "none")[0] == 2
     assert run(capsys, "bars", "--day", "2026-02-01", "--root", root, "--instrument", 1, "h1")[0] == 2  # fmt: skip
     assert run(capsys, "bars", "--day", DAY, "--root", root, "--instrument", 9, "h1")[0] == 2
+
+
+class Exchange:
+    """假的币安接口：1 分钟线和资金费，按 startTime、endTime、limit 给。"""
+
+    def __init__(self, missing=()):
+        self.calls, self.missing = [], missing
+
+    def __call__(self, request):
+        q = request.url.params
+        self.calls.append(request.url.path)
+        start, end, limit = (int(q[k]) for k in ("startTime", "endTime", "limit"))
+        assert q["symbol"] == "BTCUSDT"
+        if request.url.path == "/fapi/v1/fundingRate":
+            times = [t for t in range(START // 10**6, start + 90 * 86_400_000, 8 * 3_600_000) if start <= t + 3 <= end]  # fmt: skip
+            return httpx.Response(200, json=[{"fundingTime": t + 3, "fundingRate": "0.00010000", "markPrice": "50000.12345678"} for t in times][:limit])  # fmt: skip
+        assert (request.url.path, q["interval"]) == ("/fapi/v1/klines", "1m")
+        first = -(-start // 60_000) * 60_000  # 翻页时 startTime 不在整分钟上
+        times = [t for t in range(first, end + 1, 60_000) if t not in self.missing][:limit]
+        return httpx.Response(200, json=[[t, "50000.10", "50001.00", "49999.99", "50000.10", "12.345", t + 59_999, "1", 1, "1", "1", "0"] for t in times])  # fmt: skip
+
+    def client(self):
+        return httpx.Client(transport=httpx.MockTransport(self))
+
+
+def test_the_current_month_is_fetched_by_day(root, files, capsys):
+    argv = ("bars", "--day", "2026-01-02", "--root", root, "--instrument", 1, "h")
+    assert run(capsys, *argv)[0] == 2  # 月度文件还没出，也没按天取过
+
+    api = Exchange()
+    with api.client() as client:
+        assert fetch.fetch(client, root, BTC, DAY, date(2026, 1, 2)) == {"bars": 2880, "funding": 7}
+        assert api.calls.count("/fapi/v1/klines") == 4  # 一天两页
+        fetch.fetch(client, root, BTC, DAY, date(2026, 1, 2))
+        assert api.calls.count("/fapi/v1/klines") == 4  # 取过的不再取
+    lake = load.lake_bars(root, BTC, date(2026, 1, 2))
+    assert [int(lake[k][0]) for k in ("open_time_ns", "open", "volume")] == [END, 5_000_010, 12_345]
+    files["h"] = {"Kline": record(lake)}
+    assert run(capsys, *argv)[0] == 0
+
+    # 回测用的那份：两天连着，资金费从头一个零点到最后一个零点
+    bars, funding = (read_dataset(root / "align/col/binance_um/BTCUSDT" / k) for k in ("bars", "funding"))  # fmt: skip
+    assert (bars["open_time_ns"][0], bars["open_time_ns"][-1]) == (START, END + 1439 * MIN)
+    assert funding["funding_time_ns"].tolist() == [START + i * 480 * MIN for i in range(7)]
+    assert (funding["rate"][0], funding["price"][0]) == (10_000, 5_000_012)
+
+    # 官方月度文件出来以后用官方的
+    folder = root / "lake/binance_um/klines_1m/BTCUSDT"
+    folder.mkdir(parents=True)
+    lake_text(START, 2880).with_columns(open=pl.lit("1")).write_parquet(folder / "2026-01.parquet")
+    assert load.lake_bars(root, BTC, DAY)["open"][0] == 100
+
+
+def test_a_day_that_is_not_complete_is_not_kept(root):
+    with Exchange(missing=[START // 10**6 + 60_000 * 700]).client() as client:
+        with pytest.raises(load.AlignError, match="给了 1439 根"):
+            fetch.fetch(client, root, BTC, DAY, DAY)
+        with pytest.raises(load.AlignError, match="要已经过完"):
+            fetch.fetch(client, root, BTC, DAY, datetime.now(UTC).date())
+    assert not (root / "lake").exists() and not (root / "align").exists()
+    # 被限频时停下，不重试
+    replies = []
+    limited = httpx.MockTransport(lambda r: replies.append(r) or httpx.Response(429))
+    with httpx.Client(transport=limited) as client, pytest.raises(Exception, match="429"):
+        fetch.fetch(client, root, BTC, DAY, DAY)
+    assert len(replies) == 1
 
 
 def test_hyperliquid_lake_files_are_daily(root):
@@ -100,6 +168,25 @@ def test_a_strategy_that_stayed_silent_all_day(tmp_path, files, capsys):
     (tmp_path / "replay.json").write_text('{"strategy_id": 3}')
     files["core"] = {}
     assert run(capsys, "targets", "--replay", tmp_path, "core")[0] == 0
+
+
+def test_backtest_fills_at_midnight_fall_on_the_right_day(tmp_path):
+    """回测的挂单成交记在收盘时刻，主动成交记在开盘时刻，两种都可能正好是零点。"""
+    rows = [(START, 1), (START, 0), (END, 1), (END, 0)]  # 前一天、当天、当天、后一天
+    fills = {k: np.full(4, v, "<i8") for k, v in {"instrument_id": 1, "side": 1, "price": 5_000_000, "qty": 10}.items()}  # fmt: skip
+    fills["ts_ns"], fills["is_maker"] = (np.array(x, "<i8") for x in zip(*rows, strict=True))
+    fills["fee"] = np.array([1, 10, 100, 1000], "<i8")
+    write_dataset(tmp_path / "fills", fills)
+    write_dataset(tmp_path / "equity", {"time_ns": np.array([START, END]), "equity": np.array([1, 1])})  # fmt: skip
+    (tmp_path / "result.json").write_text('{"equity": {"initial": "10000"}}')
+    back, capital = load.backtest_book(tmp_path)
+    # 模拟盘是同样四笔，各晚 300 毫秒；挂单那两笔在收盘前就成交了
+    shift = np.where(fills["is_maker"] == 1, -300_000_000, 300_000_000)
+    live = load.Book(fills | {"ts_ns": fills["ts_ns"] + shift}, back.equity)
+    report = compare.compare_fills(live, back, {1: BTC}, capital, START, END, RULES)
+    s = report.summary
+    assert report.ok and report.diffs == []
+    assert (s["live_fills"], s["backtest_fills"], s["live_fee"], s["backtest_fee"]) == (2, 2, 110, 110)  # fmt: skip
 
 
 # ---- 库 ----
@@ -209,7 +296,7 @@ def test_a_backtest_against_itself_and_against_doubled_fees(world, tmp_path, db,
 
     # 只有手续费不同：手续费差正好是这一天付的那么多，收益差是同一个数
     code, out = run(capsys, *argv, "--backtest", tmp_path / "b")
-    fills = read_dataset(tmp_path / "a" / "fills")
+    fills = same.fills
     paid = int(fills["fee"][(fills["ts_ns"] > START) & (fills["ts_ns"] <= END)].sum())
     s = out[-1]["summary"]
     assert (s["price_bp"], s["position_gap"]) == (0, 0)

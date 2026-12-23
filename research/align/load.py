@@ -35,12 +35,25 @@ def instruments(refdata: Path) -> dict[int, dict]:
     return {i["id"]: i for i in json.loads(refdata.read_text())["instruments"]}
 
 
+def rest_path(root: Path, symbol: str, day: date) -> Path:
+    return root / "lake/binance_um/klines_1m_rest" / symbol / f"{day:%Y-%m-%d}.parquet"
+
+
 def lake_bars(root: Path, info: dict, day: date) -> dict[str, np.ndarray]:
-    """数据湖里一个品种一天的 1 分钟线，转成和 Kline 消息一样的整数。币安按月分文件，其余按天。"""
-    name = f"{day:%Y-%m}" if info["venue"] == "binance_um" else f"{day:%Y-%m-%d}"
-    path = root / "lake" / info["venue"] / "klines_1m" / info["symbol"] / f"{name}.parquet"
-    if not path.exists():
-        raise AlignError(f"数据湖里还没有 {path.relative_to(root)}")
+    """数据湖里一个品种一天的 1 分钟线，转成和 Kline 消息一样的整数。
+
+    币安官方按月打包，月底之后才有；当月的用 fetch.py 按天取的那份。其余场所本来就按天分文件。
+    """
+    folder = root / "lake" / info["venue"] / "klines_1m" / info["symbol"]
+    if info["venue"] == "binance_um":
+        paths = [folder / f"{day:%Y-%m}.parquet", rest_path(root, info["symbol"], day)]
+        hint = "，当月的先用 research.align.fetch 取"
+    else:
+        paths, hint = [folder / f"{day:%Y-%m-%d}.parquet"], ""
+    path = next((p for p in paths if p.exists()), None)
+    if path is None:
+        missing = "，也没有 ".join(str(p.relative_to(root)) for p in paths)
+        raise AlignError(f"数据湖里还没有 {missing}{hint}")
     start, end = day_range(day)
     df = pl.read_parquet(path).filter(
         pl.col("open_time_ms").is_between(start // 1_000_000, end // 1_000_000, closed="left")
@@ -58,10 +71,15 @@ def replayed(out: Path) -> tuple[dict, dict, int]:
 
 
 def backtest_book(out: Path) -> tuple[Book, int]:
-    """回测输出目录 → 成交和权益、初始资金（10^-8）。"""
+    """回测输出目录 → 成交和权益、初始资金（10^-8）。
+
+    回测的主动成交记在 K 线开盘的那一刻，也就是上一根收盘、记权益的那一刻，但那条权益里还没有它。
+    往后挪 1 纳秒，它才和它的手续费、和模拟盘晚几百毫秒的同一笔落在同一天。挂单成交记在收盘时刻，不用动。
+    """
     initial = Decimal(json.loads((out / "result.json").read_text())["equity"]["initial"])
-    equity = read_dataset(out / "equity")
-    book = Book(read_dataset(out / "fills"), {"ts_ns": equity["time_ns"], "equity": equity["equity"]})  # fmt: skip
+    equity, fills = read_dataset(out / "equity"), dict(read_dataset(out / "fills"))
+    fills["ts_ns"] = fills["ts_ns"] + (fills["is_maker"] == 0)
+    book = Book(fills, {"ts_ns": equity["time_ns"], "equity": equity["equity"]})  # fmt: skip
     return book, int(initial.scaleb(8))
 
 
