@@ -177,8 +177,10 @@ def data_end(cfg: Config) -> date:
     ).item()
 
 
-def run_gates(cfg: Config, conn, candidate_id: int, lockbox_end: date | None = None) -> list[dict]:
-    """从门 1 跑到第一道没过的为止。同样的引擎、数据和规则下已经有结果的，直接用。"""
+def run_gates(
+    cfg: Config, conn, candidate_id: int, lockbox_end: date | None = None, last_gate: int = 4
+) -> list[dict]:
+    """从门 1 跑到第一道没过的为止。last_gate 是 2 就不碰锁箱。同样的引擎、数据和规则下已经有结果的，直接用。"""
     r, env = rules(), fingerprint(cfg)
     cand = store.get(conn, candidate_id)
     if cand is None or cand["status"] != "built":
@@ -188,7 +190,7 @@ def run_gates(cfg: Config, conn, candidate_id: int, lockbox_end: date | None = N
     wasm, source = store.wasm(conn, candidate_id), cand["source"]
     run: Run | None = None
     out = []
-    for gate in (1, 2, 3, 4):
+    for gate in range(1, last_gate + 1):
         # 门 3 的版本总数、门 4 的已入选名单会变，所以这两道每次重算；锁箱本身不会重开
         if gate in done and gate < 3:
             out.append(done[gate])
@@ -227,7 +229,9 @@ def run_gates(cfg: Config, conn, candidate_id: int, lockbox_end: date | None = N
     return out
 
 
-def run_all(cfg: Config, conn, lockbox_end: date | None = None) -> dict[int, list[dict]]:
+def run_all(
+    cfg: Config, conn, lockbox_end: date | None = None, last_gate: int = 4
+) -> dict[int, list[dict]]:
     """所有编译通过的候选跑一遍。分数高的先过门 4，这样两个相似的策略里留下的是好的那个。"""
     ids = [
         r["id"] for r in conn.execute("select id from candidate where status = 'built' order by id")
@@ -243,4 +247,4 @@ def run_all(cfg: Config, conn, lockbox_end: date | None = None) -> dict[int, lis
             scores[i] = g.score
         except StrategyFailed:
             scores[i] = 0.0
-    return {i: run_gates(cfg, conn, i, lockbox_end) for i in sorted(ids, key=lambda i: -scores[i])}  # fmt: skip
+    return {i: run_gates(cfg, conn, i, lockbox_end, last_gate) for i in sorted(ids, key=lambda i: -scores[i])}  # fmt: skip

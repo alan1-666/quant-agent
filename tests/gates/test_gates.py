@@ -190,6 +190,16 @@ def test_the_lockbox_opens_once_per_source(world):
 
 
 @needs_db
+def test_stopping_before_the_lockbox_leaves_it_shut(world):
+    cfg, conn = world
+    i = submit(world)
+    out = gates.run_gates(cfg, conn, i, last_gate=2)
+    assert [g["passed"] for g in out] == [True, True] and store.get(conn, i)["stage"] == "ROBUST"
+    assert conn.execute("select count(*) as n from lockbox_opening").fetchone()["n"] == 0
+    assert "锁箱没开" in describe(i, out)
+
+
+@needs_db
 def test_many_tries_raise_the_bar_and_keep_the_lockbox_shut(world):
     cfg, conn = world
     # 夏普两点几，不算突出；种子挑的是能过前两道门的

@@ -1,4 +1,7 @@
-"""python -m research.gates [候选编号 …]    不写编号就把所有候选跑一遍。输出给人看，含锁箱结果。"""
+"""python -m research.gates [--no-lockbox] [候选编号 …]    不写编号就把所有候选跑一遍。输出给人看，含锁箱结果。
+
+--no-lockbox：只跑到第二道门。写策略的模型见过锁箱那段行情时用。
+"""
 
 import sys
 
@@ -16,19 +19,23 @@ def describe(candidate_id: int, results: list[dict]) -> str:
     if first.get("score") is not None:
         head += f"分数 {first['score']:.2f}，夏普 {first['sharpe']:.2f}，"
     if last["passed"]:
-        return head + "四道门都过了"
+        return head + (
+            "四道门都过了" if last["gate"] == 4 else f"过了前 {last['gate']} 道门，锁箱没开"
+        )
     why = "\n".join(f"    - {w}" for w in last["detail"]["failures"])
     return head + f"停在门 {last['gate']}（{NAMES[last['gate']]}）\n{why}"
 
 
 def main() -> None:
     cfg = Config.from_env()
+    args = sys.argv[1:]
+    last_gate = 2 if "--no-lockbox" in args else 4
     with store.connect(cfg.database_url) as conn:
         store.init_schema(conn)
-        if ids := [int(a) for a in sys.argv[1:]]:
-            results = {i: run_gates(cfg, conn, i) for i in ids}
+        if ids := [int(a) for a in args if a != "--no-lockbox"]:
+            results = {i: run_gates(cfg, conn, i, last_gate=last_gate) for i in ids}
         else:
-            results = run_all(cfg, conn)
+            results = run_all(cfg, conn, last_gate=last_gate)
         for i, r in results.items():
             print(describe(i, r))
 

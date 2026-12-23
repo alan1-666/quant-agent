@@ -5,6 +5,7 @@
 ```
 python -m research.gates           # 所有候选跑一遍
 python -m research.gates 12 15     # 只跑这两个
+python -m research.gates --no-lockbox   # 只跑到门 2，写策略的模型见过锁箱行情时用
 ```
 
 ## 它解决什么问题
