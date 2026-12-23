@@ -144,7 +144,7 @@ public:
                 {"equity", seen_ ? json(money(view_.equity)) : json(nullptr)},
                 {"day_start", mark_.day_start > 0 ? json(money(mark_.day_start)) : json(nullptr)},
                 {"day", mark_.day},
-                {"day_loss_ratio", seen_ ? json(money(loss_ratio())) : json(nullptr)},
+                {"day_loss_ratio", money(loss_ratio())},
                 {"tripped", mark_.tripped},
                 {"reason", mark_.reason},
                 {"tripped_ns", mark_.tripped_ns},
