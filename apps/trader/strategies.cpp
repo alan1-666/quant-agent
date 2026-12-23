@@ -378,8 +378,9 @@ void Strategies::on_market(const Stamped& m, std::int64_t now) {
         Series& s = series_[f->instrument_id];
         if (f->next_ns > 0 && f->next_ns != s.next_ns) {
             // 一到点，预测值就换成再下一次的，而这一次的结果还没来，要记着等。
-            // 没到点就变了，是交易所改了时间
-            if (s.next_ns > 0 && f->recv_ts >= s.next_ns - kSecondNs)
+            // 没到点就变了，是交易所改了时间。到没到点要看交易所的钟，本机的可能慢几秒；
+            // 有的场所不给时间，只能看本机的
+            if (s.next_ns > 0 && std::max(f->exch_ts, f->recv_ts) >= s.next_ns - kSecondNs)
                 s.due_ns = s.next_ns;
             s.next_ns = f->next_ns;
         }

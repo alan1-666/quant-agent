@@ -44,17 +44,15 @@ struct LiveWorld : World {
 
     template <class Pred>
     void until(Pred pred, const char* what, std::chrono::seconds limit = std::chrono::seconds(60)) {
-        using clock = std::chrono::steady_clock;
-        const auto deadline = clock::now() + limit;
-        for (auto next = clock::now(); !pred();) {
-            if (clock::now() > deadline)
+        const auto deadline = std::chrono::steady_clock::now() + limit;
+        while (!pred()) {
+            if (std::chrono::steady_clock::now() > deadline)
                 throw std::runtime_error(std::string("一直没等到：") + what + "\n" +
                                          (trader ? state().dump(1) : ""));
-            if (clock::now() >= next) {
-                feed();
-                next = clock::now() + std::chrono::milliseconds(50);
-            }
-            io.run_for(std::chrono::milliseconds(5));
+            feed();
+            // 条件里多半要访问运维接口，每次一条新连接。看得太勤，几条测试一起跑会把
+            // 本机的临时端口用光
+            io.run_for(std::chrono::milliseconds(50));
         }
     }
     void pump(std::chrono::milliseconds how_long) {

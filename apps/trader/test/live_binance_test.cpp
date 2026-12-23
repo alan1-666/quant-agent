@@ -102,10 +102,14 @@ TEST_F(LiveBinance, SeedStrategyTradesAndReconciles) {
     const std::int64_t hour = (venue_now() / kHourNs + 1) * kHourNs;
     last_bar = hour - 2 * kMinuteNs;
     next_funding = hour;
-    ex->funding.push_back({{"symbol", "BTCUSDT"},
-                           {"fundingTime", hour / 1'000'000 + 3},
-                           {"fundingRate", "0.00025000"},
-                           {"markPrice", "1000.00"}});
+    w->feed = [this, hour, usual = w->feed] {
+        if (ex->funding.empty() && venue_now() >= hour + kSecondNs) // 结算完过一会儿才查得到
+            ex->funding.push_back({{"symbol", "BTCUSDT"},
+                                   {"fundingTime", hour / 1'000'000 + 3},
+                                   {"fundingRate", "0.00025000"},
+                                   {"markPrice", "1000.00"}});
+        usual();
+    };
     // 上一次运行留下的：0.5 个 BTC，和一张还挂着的单
     ex->users[0].book->emplace("BTCUSDT", 500);
     ex->orders.push_back({.account = 0,
