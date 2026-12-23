@@ -1,7 +1,7 @@
 #!/bin/bash
 # 把 docs/perf 里 X1–X4 的基准全跑一遍，出一份 Markdown 表格。在 Linux 上跑出来的才作数。
 #
-#   bench/run.sh [输出目录]          默认 build/bench-results，约 8 分钟
+#   bench/run.sh [输出目录]          默认 build/bench-results，约 6 分钟
 #
 # 可以设：
 #   CXX=clang++            用哪个编译器，默认 clang++。换编译器要先删掉 build/release
@@ -109,6 +109,7 @@ def num(v: float) -> str:
     return f"{v:,.0f}" if abs(v) >= 100 else f"{v:.3g}"
 
 
+problems: list[str] = []  # 没量成的也写进表里，别的照样出；最后退出码是 1
 SKIP = {"family_index", "per_family_instance_index", "repetitions", "repetition_index", "threads",
         "iterations"}
 UNIT = {"ns": 1, "us": 1e3, "ms": 1e6, "s": 1e9}
@@ -118,7 +119,8 @@ for name in ("spsc", "idle", "book", "json"):
         if b.get("run_type") == "aggregate":
             continue
         if b.get("error_occurred"):
-            raise SystemExit(f"{b['name']} 出错：{b['error_message']}")
+            problems.append(f"`{b['run_name']}`：{b['error_message']}")
+            continue
         row = rows.setdefault(b["run_name"], {})
         row.setdefault("每轮纳秒", []).append(b["real_time"] * UNIT[b["time_unit"]])
         for k, v in b.items():
@@ -142,11 +144,19 @@ lines += ["## mdbench", "",
           "|---|---|---|---|---|---|---|---|---|---|"]
 for f in sorted(out.glob("mdbench-*.json")):
     r = json.loads(f.read_text())
+    label = f.stem.removeprefix("mdbench-")
+    if r["failures"]:
+        problems.append(f"{label}：失败 {r['failures']} 帧，{r['first_error']}。它的速度不能和别的比")
     lines.append(
-        f"| {f.stem.removeprefix('mdbench-')} | {r['frames']} | {num(r['frames_per_second'])}"
+        f"| {label} | {r['frames']} | {num(r['frames_per_second'])}"
         f"（{num(r['frames_per_second_slowest'])}–{num(r['frames_per_second_fastest'])}） | "
         + " | ".join(num(r[k]) for k in ("mean_ns", "p50_ns", "p99_ns", "p999_ns", "max_ns"))
         + f" | {r['failures']} | `{r['digest'][:12]}` |")
+problems = list(dict.fromkeys(problems))  # 每次重复都报一遍，留一条
+if problems:
+    lines += ["", "## 没量成的", "", *(f"- {p}" for p in problems)]
 (out / "results.md").write_text("\n".join(lines) + "\n")
 print(out / "results.md")
+if problems:
+    raise SystemExit("有没量成的：\n" + "\n".join(problems))
 PY

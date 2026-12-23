@@ -155,7 +155,7 @@ template <class Book> void RealUpdate(benchmark::State& state) {
         for (std::size_t i = r.warm; i < r.frames.size(); ++i)
             apply(books, r.frames[i]);
         if (books.usable_count() != books.size())
-            state.SkipWithError("最后有品种没同步上");
+            state.SkipWithError("最后有品种没同步上：" + books.reject_reason());
     }
     state.SetItemsProcessed(state.iterations() * r.levels);
 }

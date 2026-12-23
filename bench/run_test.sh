@@ -40,7 +40,8 @@ for b in spsc idle book json; do
     fake "$t/repo/build/release/bench/${b}_bench" <<'SH'
 echo "$(basename "$0") 绑在=${PINNED:-没有} $*" >>"$CALLS"
 for a in "$@"; do case $a in --benchmark_out=*) out=${a#*=} ;; esac; done
-echo '{"benchmarks":[
+[ -z "${BREAK_BENCH:-}" ] || broken='{"name":"y","run_name":"y","run_type":"iteration","error_occurred":true,"error_message":"装不下"},'
+echo '{"benchmarks":['"${broken:-}"'
  {"name":"x","run_name":"x","run_type":"iteration","real_time":1,"cpu_time":1,"time_unit":"ns","v":5},
  {"name":"x","run_name":"x","run_type":"iteration","real_time":3,"cpu_time":1,"time_unit":"ns","v":7},
  {"name":"x","run_name":"x","run_type":"iteration","real_time":2,"cpu_time":1,"time_unit":"ns","v":6}]}' >"$out"
@@ -48,7 +49,7 @@ SH
 done
 fake "$t/repo/build/release/apps/mdbench/mdbench" <<'SH'
 echo "mdbench 绑在=${PINNED:-没有} $*" >>"$CALLS"
-echo '{"frames":1,"failures":0,"frames_per_second":1,"frames_per_second_slowest":1,"frames_per_second_fastest":1,
+echo '{"frames":1,"failures":'"${BREAK_BENCH:-0}"',"first_error":"太宽","frames_per_second":1,"frames_per_second_slowest":1,"frames_per_second_fastest":1,
  "mean_ns":1,"p50_ns":1,"p99_ns":1,"p999_ns":1,"max_ns":1,"digest":"d","notes":["6 个品种，最后同步着的 6 个"]}'
 SH
 
@@ -74,4 +75,11 @@ has "$t/out/results.md" "| \`x\` | 2（1–3） | 6（5–7） |" # 中位数（
 # 不要求绑核就都不绑
 run env -u QUANT_BENCH_CPUS || { cat "$t/log" >&2; fail "不绑核时跑不完"; }
 ! grep -q "绑在=3" "$CALLS" || fail "没要求也绑了核"
+
+# 有没量成的：别的照样出表，没量成的写明原因，退出码不是 0
+run env BREAK_BENCH=1 && fail "有没量成的，退出码还是 0"
+has "$t/out/results.md" "| \`x\` | 2（1–3） |"
+has "$t/out/results.md" "- \`y\`：装不下"
+has "$t/out/results.md" "- depth-map：失败 1 帧，太宽"
+has "$t/log" "有没量成的"
 echo 通过
