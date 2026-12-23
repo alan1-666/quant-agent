@@ -3,6 +3,7 @@
 用法：python -m research.mcp_server（stdio）。配置见 Config.from_env。
 """
 
+import hashlib
 import json
 import os
 import struct
@@ -69,6 +70,21 @@ class Config:
         return cfg
 
 
+def env_fingerprint(cfg: Config) -> str:
+    """回测程序、品种信息和行情数据的指纹。任何一样变了，以前的结果就不再算数。
+
+    ponytail: 行情只看文件大小和修改时间，而且任何一个品种变了，所有结果都作废。
+    多跑一次只要一秒；等数据天天在变、重跑成了负担，再按候选用到的品种分开算。
+    """
+    h = hashlib.sha256()
+    for f in (cfg.backtest_bin, cfg.refdata):
+        h.update(hashlib.sha256(f.read_bytes()).digest() if f.exists() else b"-")
+    for f in sorted(p for p in cfg.data_dir.rglob("*") if p.is_file()):
+        st = f.stat()
+        h.update(f"{f.relative_to(cfg.data_dir)} {st.st_size} {st.st_mtime_ns}\n".encode())
+    return h.hexdigest()
+
+
 class Dataset(BaseModel):
     venue: str
     kind: Literal["perp", "spot"]  # spot 的目标仓位只能在 0 到 1 之间，不能做空
@@ -99,6 +115,7 @@ class BacktestBrief(BaseModel):
     total_return: float | None
     sharpe: float | None
     max_drawdown: float | None
+    outdated: bool  # 引擎或数据在这之后变过，要用就重新跑一次
 
 
 class CandidateDetail(Candidate):
@@ -182,12 +199,18 @@ def _warnings(params: dict, result: dict) -> list[str]:
     return out
 
 
-def _job(row: dict) -> Job:
+def _job(row: dict, env: str) -> Job:
     done = row["status"] == "done"
+    warnings = _warnings(row["params"], row["result"]) if done else []
+    if done and row["env_sha256"] != env:
+        warnings.insert(
+            0,
+            "回测程序或行情数据在这之后变过，这份结果已经过时。用同样的参数再调一次 start_backtest 会重新跑",
+        )
     return Job(
         job_id=row["id"], candidate_id=row["candidate_id"], status=row["status"], params=row["params"],
         result=row["result"], error=row["error"],
-        warnings=_warnings(row["params"], row["result"]) if done else [],
+        warnings=warnings,
         artifacts=[f"job:{row['id']}:fills", f"job:{row['id']}:equity"] if done else [],
     )  # fmt: skip
 
@@ -307,12 +330,13 @@ def create_server(cfg: Config) -> MCPServer:
             row = store.get(conn, candidate_id)
             if row is None:
                 raise ToolError(f"没有候选 {candidate_id}")
-            briefs = []
+            briefs, env = [], env_fingerprint(cfg)
             for b in store.list_backtests(conn, candidate_id):
                 m = (b["result"] or {}).get("metrics", {})
                 briefs.append(BacktestBrief(
                     job_id=b["id"], status=b["status"], params=b["params"], total_return=m.get("total_return"),
                     sharpe=m.get("sharpe"), max_drawdown=m.get("max_drawdown"),
+                    outdated=b["env_sha256"] != env,
                 ))  # fmt: skip
             return CandidateDetail(**_candidate(row), source_artifact=f"candidate:{candidate_id}:source", backtests=briefs)  # fmt: skip
 
@@ -328,7 +352,8 @@ def create_server(cfg: Config) -> MCPServer:
         """对一个候选跑回测，初始资金 1 万美元、1 倍杠杆。日期是 UTC，date_from 含、date_to 不含，范围见 list_datasets。
         fee_mult、slip_mult 是手续费和滑点的倍数（1 到 10，用来做压力测试）。
         algo：passive 先挂单、到时间再吃单；immediate 直接吃单。spot 没有挂单，两种都是直接兑换。
-        通常几秒内跑完并直接返回结果；status 还是 queued 的话用 get_job 再查。同样的参数再调用，返回原来那次。"""
+        通常几秒内跑完并直接返回结果；status 还是 queued 的话用 get_job 再查。同样的参数再调用，返回原来那次；
+        回测程序或行情数据变过的话会重新跑。"""
         start, end = parse_day("date_from", date_from), parse_day("date_to", date_to)
         if start >= end:
             raise ToolError("date_from 要早于 date_to")
@@ -341,12 +366,13 @@ def create_server(cfg: Config) -> MCPServer:
                 raise ToolError(f"{name} 要在 1 到 10 之间")
         params = {"from": start.isoformat(), "to": end.isoformat(), "fee_mult": round(float(fee_mult), 4),
                   "slip_mult": round(float(slip_mult), 4), "algo": algo}  # fmt: skip
+        env = env_fingerprint(cfg)
         with db() as conn:
             try:
-                row = store.enqueue_backtest(conn, candidate_id, params)
+                row = store.enqueue_backtest(conn, candidate_id, params, env)
             except ValueError as e:
                 raise ToolError(str(e)) from None
-        return _job(ensure_running(row))
+        return _job(ensure_running(row), env)
 
     @mcp.tool(annotations=read_only)
     def get_job(job_id: int) -> Job:
@@ -356,7 +382,7 @@ def create_server(cfg: Config) -> MCPServer:
             row = store.get_backtest(conn, job_id)
         if row is None:
             raise ToolError(f"没有任务 {job_id}")
-        return _job(ensure_running(row))
+        return _job(ensure_running(row), env_fingerprint(cfg))
 
     def artifact_lines(conn, artifact: str) -> list[str]:
         kind, _, rest = artifact.partition(":")

@@ -30,7 +30,7 @@ struct World {
 
     World() {
         fs::remove_all(root);
-        std::vector<std::int64_t> t, o, h, l, c, ft, fr;
+        std::vector<std::int64_t> t, o, h, l, c, ft, fr, fp;
         std::vector<double> v;
         std::mt19937_64 rng(20261218);
         std::int64_t price = 5'000'000; // 50000.00
@@ -49,6 +49,7 @@ struct World {
             if (i % 480 == 0) {
                 ft.push_back(kStart + i * kMin);
                 fr.push_back(i % 960 == 0 ? 10'000 : -5'000);
+                fp.push_back(open);
             }
         }
         close = c;
@@ -63,6 +64,7 @@ struct World {
         DatasetWriter funding(root / "col/binance_um/BTCUSDT/funding");
         funding.add("funding_time_ns", std::span<const std::int64_t>(ft));
         funding.add("rate", std::span<const std::int64_t>(fr));
+        funding.add("price", std::span<const std::int64_t>(fp));
         funding.finish();
         std::ofstream(root / "refdata.json")
             << R"({"instruments":[{"id":1,"venue":"binance_um","kind":"perp","symbol":"BTCUSDT","price_exp":2,"qty_exp":3,
@@ -222,7 +224,7 @@ std::vector<std::uint8_t> flip_flop() {
 }
 
 struct PairWorld : World {
-    std::vector<std::int64_t> t2, c2;
+    std::vector<std::int64_t> t2, c2, fp; // fp：每次资金费的结算价格，故意和成交价不一样
 
     PairWorld() {
         std::vector<std::int64_t> o, h, l, ft, fr;
@@ -232,6 +234,7 @@ struct PairWorld : World {
         for (int i = kListed; i <= kDelisted; i += 480) { // 结束那一刻也有一次
             ft.push_back(kStart + i * kMin);
             fr.push_back(i % 960 == 0 ? 10'000 : -5'000);
+            fp.push_back(31'000'000 + i);
         }
         for (int i = kListed; i < kDelisted; ++i) {
             if (i >= kHole && i < kHole + kHoleLen) {
@@ -258,6 +261,7 @@ struct PairWorld : World {
         DatasetWriter funding(root / "col/hyperliquid/ETH/funding");
         funding.add("funding_time_ns", std::span<const std::int64_t>(ft));
         funding.add("rate", std::span<const std::int64_t>(fr));
+        funding.add("price", std::span<const std::int64_t>(fp));
         funding.finish();
         auto text = slurp(root / "refdata.json");
         text.replace(text.rfind("]}"), 0,
@@ -306,8 +310,8 @@ TEST(Engine, RunsOnlyTheSharedPeriodAndTreatsAHoleAsATradingHalt) {
     EXPECT_NE(slurp(w.root / "out/result.json").find("\"missing_minutes\""), std::string::npos);
 }
 
-// 两个品种共用一个现金账户，仍然能从成交明细一分不差地重算出来。资金费也独立重算：
-// 缺数据那两小时里的一次，按缺口前最后的收盘价结。
+// 两个品种共用一个现金账户，仍然能从成交明细一分不差地重算出来。资金费也独立重算，
+// 用的是结算价格，不是成交价；缺数据那两小时里的一次照样结。
 TEST(Engine, TwoInstrumentAccountsCanBeRebuiltFromTheFills) {
     PairWorld w;
     auto r = run(w.params());
@@ -335,7 +339,9 @@ TEST(Engine, TwoInstrumentAccountsCanBeRebuiltFromTheFills) {
             }
         for (int i = kListed + 480; i <= kDelisted; i += 480) {
             std::int64_t at = kStart + i * kMin;
-            Money value = notional(close_before(at), pe, position_before(at), qe);
+            std::int64_t price = id == 1 ? close_before(at) // 造数据时就是这么写的
+                                         : w.fp[static_cast<std::size_t>((i - kListed) / 480)];
+            Money value = notional(price, pe, position_before(at), qe);
             funding += mul_div_round(value, i % 960 == 0 ? 10'000 : -5'000, kMoneyOne);
         }
         cash += notional(close_before(r.last_ns), pe, position_before(INT64_MAX), qe);

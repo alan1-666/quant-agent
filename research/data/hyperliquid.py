@@ -251,11 +251,15 @@ def proxy_bars(frames: list[pl.DataFrame], sz_decimals: int, label: str) -> tupl
     return bars, tick
 
 
-def funding_columns(df: pl.DataFrame, first_ns: int, last_ns: int, label: str) -> dict:
+def funding_columns(
+    df: pl.DataFrame, index: pl.DataFrame, price_exp: int, first_ns: int, last_ns: int, label: str
+) -> dict:
     """资金费记录 → 列。只取 K 线覆盖的范围。
 
     结算时间一般在整点后几毫秒，个别会晚到十几分钟（2025-07-19 有一次）：都往前对齐到整分钟，不改到整点。
     费率最多 10 位小数，这里存 8 位，四舍五入；实测 BTC、ETH 三年累计差不到百万分之二。
+    官方用现货预言机价格结算（不是标记价格）。历史预言机价格拿不到，用币安现货指数那个整点的价格代替，
+    2026-12-23 实测两者平均差 0.5 到 1.7 个基点。
     """
     minute = df["time_ms"].to_numpy() // MINUTE_MS * MINUTE_MS
     if (np.diff(minute) <= 0).any():
@@ -270,7 +274,13 @@ def funding_columns(df: pl.DataFrame, first_ns: int, last_ns: int, label: str) -
     if last_ns - time_ns[keep][-1] > 2 * 3_600_000_000_000:
         raise DataError(f"{label}：末尾缺资金费，先跑 backfill")
     rate = (to_fixed(df["rate"], 10) + 50) // 100
-    return {"funding_time_ns": time_ns[keep], "rate": rate[keep]}
+    hour = minute[keep] // binance.HOUR_MS * binance.HOUR_MS
+    index = index.filter(pl.col("open_time_ms").is_in(hour.tolist()))
+    if index["open_time_ms"].to_list() != np.unique(hour).tolist():
+        raise DataError(f"{label}：有的整点没有指数价格，先跑 binance settle")
+    price = binance.round_price(index["open"], price_exp)
+    at = np.searchsorted(index["open_time_ms"].to_numpy(), hour)
+    return {"funding_time_ns": time_ns[keep], "rate": rate[keep], "price": price[at]}
 
 
 def convert(root: Path, coins: dict[str, int], first: str, last: str) -> dict[str, dict]:
@@ -289,7 +299,8 @@ def convert(root: Path, coins: dict[str, int], first: str, last: str) -> dict[st
         t = bars["open_time_ns"]
         funding = funding_columns(
             pl.read_parquet(lake / "funding" / f"{coin}.parquet"),
-            int(t[0]), int(t[-1]) + MINUTE_MS * 1_000_000, f"{coin} 资金费",
+            pl.read_parquet(root / "lake/binance_um/index_1h" / f"{source}.parquet"),
+            6 - sizes[coin], int(t[0]), int(t[-1]) + MINUTE_MS * 1_000_000, f"{coin} 资金费",
         )  # fmt: skip
         out = root / "col" / "hyperliquid" / coin
         write_dataset(out / "bars", bars)

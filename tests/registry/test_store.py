@@ -79,11 +79,29 @@ def test_list_is_newest_first(conn):
     assert [r["id"] for r in store.list_candidates(conn, limit=2)] == ids[:0:-1]
 
 
-def test_backtest_is_deduplicated_by_candidate_and_params(conn):
+def test_a_changed_toolchain_builds_the_same_source_again(conn, monkeypatch):
+    fake = FakeBuild(build.Result(wasm=WASM))
+    a = store.submit(conn, "fn a() {}", build=fake)
+    monkeypatch.setattr(build, "fingerprint", lambda: "改过策略工具包")
+    b = store.submit(conn, "fn a() {}", build=fake)
+    assert a["id"] != b["id"] and fake.calls == 2
+
+
+def test_backtest_is_deduplicated_by_candidate_params_and_env(conn):
     cand = store.submit(conn, "fn a() {}", build=FakeBuild(build.Result(wasm=WASM)))["id"]
-    a = store.enqueue_backtest(conn, cand, {"from": "2024-01", "to": "2025-12", "capital": 10000})
-    b = store.enqueue_backtest(conn, cand, {"capital": 10000, "to": "2025-12", "from": "2024-01"})
-    c = store.enqueue_backtest(conn, cand, {"from": "2024-01", "to": "2025-06", "capital": 10000})
+    a = store.enqueue_backtest(
+        conn, cand, {"from": "2024-01", "to": "2025-12", "capital": 10000}, "env"
+    )
+    b = store.enqueue_backtest(
+        conn, cand, {"capital": 10000, "to": "2025-12", "from": "2024-01"}, "env"
+    )
+    c = store.enqueue_backtest(
+        conn, cand, {"from": "2024-01", "to": "2025-06", "capital": 10000}, "env"
+    )
+    d = store.enqueue_backtest(
+        conn, cand, {"from": "2024-01", "to": "2025-12", "capital": 10000}, "新的引擎"
+    )
+    assert d["id"] not in (a["id"], c["id"])
     assert a["id"] == b["id"] != c["id"] and a["status"] == "queued"
     store.finish_backtest(conn, a["id"], result={"sharpe": 0.35})
     store.finish_backtest(conn, c["id"], error="exit 3")
@@ -96,13 +114,13 @@ def test_backtest_needs_a_built_candidate(conn):
     rejected = store.submit(conn, "mod x;", build=FakeBuild(None))["id"]
     for cid in (rejected, 10**9):
         with pytest.raises(ValueError):
-            store.enqueue_backtest(conn, cid, {})
+            store.enqueue_backtest(conn, cid, {}, "env")
 
 
 def test_schema_refuses_a_built_candidate_without_a_module(conn):
     with pytest.raises(psycopg.errors.CheckViolation):
         conn.execute(
-            "insert into candidate (source_sha256, source, status, stage, build_ms) values ('x', '', 'built', 'CANDIDATE', 0)"
+            "insert into candidate (source_sha256, toolchain_sha256, source, status, stage, build_ms) values ('x', 'y', '', 'built', 'CANDIDATE', 0)"
         )
 
 

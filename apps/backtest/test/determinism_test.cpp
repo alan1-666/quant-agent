@@ -50,10 +50,12 @@ struct Dir {
         w.add("volume", std::span<const double>(v));
         w.finish();
     }
-    void funding(const std::vector<std::int64_t>& t, const std::vector<std::int64_t>& rate) {
+    void funding(const std::vector<std::int64_t>& t, const std::vector<std::int64_t>& rate,
+                 const std::vector<std::int64_t>& price) {
         DatasetWriter w(root / "col/binance_um/BTCUSDT/funding");
         w.add("funding_time_ns", std::span<const std::int64_t>(t));
         w.add("rate", std::span<const std::int64_t>(rate));
+        w.add("price", std::span<const std::int64_t>(price));
         w.finish();
     }
     Params params(const fs::path& strategy) const {
@@ -110,7 +112,7 @@ TEST(HandComputed, FourMinuteBacktestMatchesPenAndPaper) {
         {kStart, kStart + kMin, kStart + 2 * kMin, kStart + 3 * kMin},
         {5'000'000, 5'000'000, 5'000'000, 5'100'000}, {5'000'000, 5'000'000, 5'100'000, 5'100'000},
         {5'000'000, 5'000'000, 5'000'000, 5'100'000}, {5'000'000, 5'000'000, 5'100'000, 5'100'000});
-    d.funding({kStart + 2 * kMin}, {10'000});
+    d.funding({kStart + 2 * kMin}, {10'000}, {5'000'000});
     // 声明：约定版本 1、1 分钟线、回看 1 根、一个品种（编号 1）。输出永远是「品种 1 → 0.5」。
     auto wasm = wasmtime::wat2wasm(R"((module (memory (export "memory") 1)
         (data (i32.const 0) "\01\00\00\00\01\00\00\00\01\00\00\00\01\00\00\00\01\00\00\00")
@@ -162,7 +164,7 @@ TEST(HandComputed, FourMinuteBacktestMatchesPenAndPaper) {
 TEST(CrossPlatform, SeedStrategyBacktestMatchesTheCommittedBaseline) {
     Dir d("quant_xplat_");
     {
-        std::vector<std::int64_t> t, o, h, l, c, ft, fr;
+        std::vector<std::int64_t> t, o, h, l, c, ft, fr, fp;
         std::mt19937_64 rng(20261218); // 标准规定了这个生成器的输出序列，各平台一致
         std::int64_t price = 5'000'000;
         for (int i = 0; i < 20 * 24 * 60; ++i) {
@@ -178,10 +180,11 @@ TEST(CrossPlatform, SeedStrategyBacktestMatchesTheCommittedBaseline) {
             if (i % 480 == 0) {
                 ft.push_back(kStart + i * kMin);
                 fr.push_back(i % 960 == 0 ? 10'000 : -5'000);
+                fp.push_back(open);
             }
         }
         d.bars(t, o, h, l, c);
-        d.funding(ft, fr);
+        d.funding(ft, fr, fp);
     }
     auto p = d.params(QUANT_SEED_WASM);
     auto r = run(p);

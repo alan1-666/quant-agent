@@ -26,7 +26,8 @@ struct Feed {
     Instrument info;
     Dataset bars;
     std::optional<Dataset> funding; // 只有永续有
-    std::span<const std::int64_t> t, o, h, l, c, ft, fr;
+    std::span<const std::int64_t> t, o, h, l, c, ft, fr,
+        fp;                               // f 开头的是资金费：结算时间、费率、价格
     std::span<const double> v, liquidity; // 流动性和 gas 价只有池子有
     std::span<const std::int64_t> gas;
     std::size_t next = 0, end = 0; // 下一根还没用的行；用到哪一行为止
@@ -42,6 +43,7 @@ struct Feed {
             funding.emplace(dir / "funding");
             ft = funding->i64("funding_time_ns");
             fr = funding->i64("rate");
+            fp = funding->i64("price");
         } else {
             liquidity = bars.f64("liquidity");
             gas = bars.i64("gas_price_wei");
@@ -197,8 +199,7 @@ Result run(const Params& p) {
         for (auto& f : feeds)
             for (; f.next_funding < f.ft.size() && f.ft[f.next_funding] <= now; ++f.next_funding) {
                 f.last_rate = f.fr[f.next_funding];
-                // ponytail: 标记价格用最近一根的收盘价近似。要精确就接币安的标记价格 K 线。
-                sim.on_funding(f.info.id, f.last_rate, f.close);
+                sim.on_funding(f.info.id, f.last_rate, f.fp[f.next_funding]);
             }
 
         // 3. 行情和权益交给订单管理

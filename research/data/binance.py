@@ -1,12 +1,14 @@
 """币安 U 本位永续的历史数据：下载 → 数据湖（Parquet）→ 回测用的列文件，以及 refdata.json。
 
     python -m research.data.binance download --symbol BTCUSDT --from 2024-01 --to 2024-12
+    python -m research.data.binance settle   --symbol BTCUSDT --from 2024-01 --to 2024-12
     python -m research.data.binance convert  --symbol BTCUSDT --from 2024-01 --to 2024-12
     python -m research.data.binance refdata  --exchange-info exchangeInfo.json
 
 目录（都在 data/ 下，不进仓库）：
     data/raw/binance_um/<klines_1m|funding>/<SYMBOL>/<文件名>.zip   官方原始文件，校验过 sha256
     data/lake/binance_um/<klines_1m|funding>/<SYMBOL>/<月份>.parquet
+    data/lake/binance_um/<funding_mark|index_1h>/<SYMBOL>.parquet    资金费结算用的价格，来自 REST
     data/col/binance_um/<SYMBOL>/<bars|funding>/                     列文件
     data/refdata.json
 
@@ -18,6 +20,8 @@ import hashlib
 import io
 import json
 import zipfile
+from collections.abc import Callable
+from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
 
@@ -28,7 +32,9 @@ import polars as pl
 from research.data.colfile import write_dataset
 
 BASE = "https://data.binance.vision/data/futures/um/monthly"
+REST = "https://fapi.binance.com/fapi/v1"
 MINUTE_MS = 60_000
+HOUR_MS = 3_600_000
 RATE_EXP = 8  # 资金费率和费率类的数都放大 10^8，和 C++ 的 Money 一致
 
 KLINE_COLUMNS = [
@@ -74,6 +80,60 @@ def download(client: httpx.Client, root: Path, kind: str, symbol: str, month: st
     tmp.write_bytes(content)
     tmp.rename(path)  # 写完再改名：中途断掉不会留下半个文件
     return path
+
+
+# ---- 资金费结算用的价格 ----
+
+
+def _month_ms(month: str) -> int:
+    return int(datetime.strptime(month, "%Y-%m").replace(tzinfo=UTC).timestamp() * 1000)
+
+
+def _pages(client: httpx.Client, url: str, params: dict, time_of: Callable, start: int, end: int) -> list:  # fmt: skip
+    """从 start 到 end（含）按时间往后翻页。"""
+    out = []
+    while start <= end:
+        rows = client.get(url, params={**params, "startTime": start, "endTime": end, "limit": 1000}).raise_for_status().json()  # fmt: skip
+        out += rows
+        if len(rows) < 1000:
+            break
+        start = time_of(rows[-1]) + 1
+    return out
+
+
+def fetch_settle_prices(client: httpx.Client, root: Path, symbol: str, first: str, last: str) -> dict:  # fmt: skip
+    """两种结算价格，都不在月度文件里。
+
+    funding_mark：每次结算实际用的标记价格，币安自己的资金费用它。
+    index_1h：现货指数价格每小时的开盘价，用来代替 Hyperliquid 的预言机价格。
+    标记价格的 K 线文件不能用：缺 24 个小时，而且约两成的结算和这里差几个基点。
+    """
+    start, end = _month_ms(first), _month_ms(months(last, "9999-12")[1])  # 含结束那一刻的结算
+    marks = _pages(
+        client, f"{REST}/fundingRate", {"symbol": symbol}, lambda r: r["fundingTime"], start, end + 1000
+    )  # fmt: skip
+    index = _pages(
+        client, f"{REST}/indexPriceKlines", {"pair": symbol, "interval": "1h"}, lambda r: r[0], start, end
+    )  # fmt: skip
+    folder = root / "lake" / "binance_um"
+    tables = {
+        "funding_mark": pl.DataFrame({
+            "calc_time_ms": [r["fundingTime"] for r in marks],
+            "rate": [r["fundingRate"] for r in marks],
+            "mark": [r["markPrice"] for r in marks],
+        }),
+        "index_1h": pl.DataFrame({"open_time_ms": [r[0] for r in index], "open": [r[1] for r in index]}),
+    }  # fmt: skip
+    for kind, df in tables.items():
+        (folder / kind).mkdir(parents=True, exist_ok=True)
+        df.write_parquet(folder / kind / f"{symbol}.parquet")
+    return {kind: len(df) for kind, df in tables.items()}
+
+
+def round_price(text: pl.Series, price_exp: int) -> np.ndarray:
+    """结算价格有 8 位小数，四舍五入到品种的价格精度。对资金费的影响不到千万分之几。"""
+    unit = 10 ** (8 - price_exp)
+    return (to_fixed(text, 8) + unit // 2) // unit
 
 
 # ---- 解析 ----
@@ -206,10 +266,22 @@ def build_bars(frames: list[pl.DataFrame], price_exp: int, label: str) -> dict[s
     return columns
 
 
-def build_funding(frames: list[pl.DataFrame], label: str) -> dict[str, np.ndarray]:
+def build_funding(
+    frames: list[pl.DataFrame], marks: pl.DataFrame, price_exp: int, label: str
+) -> dict[str, np.ndarray]:
+    """费率来自官方月度文件，结算用的标记价格来自 REST。两边按结算时间对上，费率必须逐次相同。"""
     df = pl.concat(frames)
     time_ms = snap_funding_time(df["calc_time_ms"].to_numpy(), label)
-    return {"funding_time_ns": time_ms * 1_000_000, "rate": to_fixed(df["rate"], RATE_EXP)}
+    rate = to_fixed(df["rate"], RATE_EXP)
+    mark_time = snap_funding_time(marks["calc_time_ms"].to_numpy(), f"{label}（标记价格）")
+    at = np.searchsorted(mark_time, time_ms)
+    if (at == len(mark_time)).any() or (mark_time[at] != time_ms).any():
+        raise DataError(f"{label}：有的结算没有标记价格，先跑 settle")
+    marks = marks[at]
+    if (to_fixed(marks["rate"], RATE_EXP) != rate).any():
+        raise DataError(f"{label}：月度文件和接口给的费率不一样")
+    price = round_price(marks["mark"], price_exp)
+    return {"funding_time_ns": time_ms * 1_000_000, "rate": rate, "price": price}
 
 
 def convert(root: Path, symbol: str, first: str, last: str, price_exp: int) -> dict[str, int]:
@@ -222,7 +294,10 @@ def convert(root: Path, symbol: str, first: str, last: str, price_exp: int) -> d
         f"{symbol} K 线",
     )
     funding = build_funding(
-        [pl.read_parquet(lake_path(root, "funding", symbol, m)) for m in span], f"{symbol} 资金费"
+        [pl.read_parquet(lake_path(root, "funding", symbol, m)) for m in span],
+        pl.read_parquet(root / "lake/binance_um/funding_mark" / f"{symbol}.parquet"),
+        price_exp,
+        f"{symbol} 资金费",
     )
     write_dataset(out / "bars", bars)
     write_dataset(out / "funding", funding)
@@ -280,7 +355,7 @@ def main(argv: list[str] | None = None) -> None:
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     p.add_argument("--root", type=Path, default=Path("data"))
     sub = p.add_subparsers(dest="cmd", required=True)
-    for name in ("download", "convert"):
+    for name in ("download", "settle", "convert"):
         s = sub.add_parser(name)
         s.add_argument("--symbol", required=True)
         s.add_argument("--from", dest="first", required=True, help="起始月份，如 2024-01")
@@ -308,6 +383,9 @@ def main(argv: list[str] | None = None) -> None:
                         download(client, a.root, kind, a.symbol, month),
                     )
                 print(month, "完成")
+    elif a.cmd == "settle":
+        with httpx.Client(timeout=60) as client:
+            print(a.symbol, fetch_settle_prices(client, a.root, a.symbol, a.first, a.last))
     elif a.cmd == "convert":
         refdata = json.loads((a.refdata or a.root / "refdata.json").read_text())
         (info,) = [i for i in refdata["instruments"] if i["symbol"] == a.symbol]

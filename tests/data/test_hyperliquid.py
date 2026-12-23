@@ -168,6 +168,10 @@ def funding(rows):
     )
 
 
+def index(hours):
+    return pl.DataFrame({"open_time_ms": [T0 + h * H for h in hours], "open": [f"4500{h}.05" for h in hours]})  # fmt: skip
+
+
 def test_funding_keeps_late_settlements_late_and_rounds_the_rate():
     ns = 1_000_000
     df = funding([
@@ -176,16 +180,23 @@ def test_funding_keeps_late_settlements_late_and_rounds_the_rate():
         (T0 + H + 887_645, "-0.0006133368"),  # 晚了 14 分 47 秒 → 01:14，不能提前到整点
         (T0 + 3 * H, "0.0000125"),  # 漏了一次，允许
     ])  # fmt: skip
-    out = hl.funding_columns(df, T0 * ns, (T0 + 3 * H) * ns, "x")
+    out = hl.funding_columns(df, index(range(5)), 1, T0 * ns, (T0 + 3 * H) * ns, "x")
     assert out["funding_time_ns"].tolist() == [T0 * ns, (T0 + H + 14 * M) * ns, (T0 + 3 * H) * ns]
     assert out["rate"].tolist() == [1980, -61334, 1250]
+    assert out["price"].tolist() == [
+        450001,
+        450011,
+        450031,
+    ]  # 所在整点的指数价格；晚到的也用那个整点
+    with pytest.raises(bn.DataError, match="指数价格"):
+        hl.funding_columns(df, index([0, 3]), 1, T0 * ns, (T0 + 3 * H) * ns, "x")
 
 
 @pytest.mark.parametrize("hours", [[0, 1, 4], [3, 4], [0, 1]])  # 中间断、开头缺、末尾缺
 def test_missing_funding_is_an_error(hours):
     df = funding([(T0 + h * H, "0.0000125") for h in hours])
     with pytest.raises(bn.DataError):
-        hl.funding_columns(df, T0 * 10**6, (T0 + 4 * H) * 10**6, "x")
+        hl.funding_columns(df, index(range(5)), 1, T0 * 10**6, (T0 + 4 * H) * 10**6, "x")
 
 
 def test_convert_uses_binance_prices_and_says_so(tmp_path):
@@ -203,6 +214,9 @@ def test_convert_uses_binance_prices_and_says_so(tmp_path):
     funding([(T0 + h * H + 7, "0.0000125") for h in range(3)]).write_parquet(
         lake / "funding/BTC.parquet"
     )
+    path = tmp_path / "lake/binance_um/index_1h/BTCUSDT.parquet"
+    path.parent.mkdir(parents=True)
+    index(range(4)).write_parquet(path)
     assert hl.convert(tmp_path, {"BTC": 4}, "2026-12", "2026-12") == {
         "BTC": {"bars": n, "funding": 3}
     }

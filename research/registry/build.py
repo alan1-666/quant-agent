@@ -6,6 +6,7 @@
 """
 
 import fcntl
+import hashlib
 import os
 import shutil
 import subprocess
@@ -46,6 +47,20 @@ class Result:
     wasm: bytes | None = None
     reject_kind: str | None = None  # compile | wasm_check
     detail: str | None = None
+
+
+def fingerprint() -> str:
+    """编译环境的指纹。这里面任何一个文件变了，同样的源码可能编出不同的模块，或者从拒绝变成通过。"""
+    files = [
+        *sorted((REPO / "sdk").rglob("*.rs")),
+        REPO / "sdk/Cargo.toml", REPO / "strategies/template/src/lib.rs", REPO / "Cargo.lock",
+        REPO / "rust-toolchain.toml", REPO / "scripts/check_wasm.py",
+        Path(__file__), Path(__file__).with_name("srccheck.py"),
+    ]  # fmt: skip
+    h = hashlib.sha256()
+    for f in files:
+        h.update(f"{f.relative_to(REPO)}\0{hashlib.sha256(f.read_bytes()).hexdigest()}\n".encode())
+    return h.hexdigest()
 
 
 def _write_workspace(work: Path, source: str) -> None:

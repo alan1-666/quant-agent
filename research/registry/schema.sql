@@ -1,8 +1,10 @@
--- 策略登记库。候选按源码的 sha256 去重，回测按「候选 + 参数」去重：同样的内容提交两次只有一条。
+-- 策略登记库。同样的内容提交两次只有一条：候选按「源码 + 编译环境」去重，回测按「候选 + 参数 + 引擎和数据」去重。
+-- 后面那一半变了就是新的一条，不会把旧结果当成新的返回。
 
 create table if not exists candidate (
     id bigint generated always as identity primary key,
-    source_sha256 text not null unique,
+    source_sha256 text not null,
+    toolchain_sha256 text not null, -- 策略工具包、外壳、依赖版本和源码检查规则
     source text not null,
     status text not null check (status in ('built', 'rejected')),
     reject_kind text check (reject_kind in ('source_check', 'compile', 'wasm_check')),
@@ -15,7 +17,8 @@ create table if not exists candidate (
     build_ms integer not null,
     created timestamptz not null default now(),
     check ((status = 'built') = (wasm is not null and wasm_sha256 is not null and stage is not null)),
-    check ((status = 'rejected') = (reject_kind is not null))
+    check ((status = 'rejected') = (reject_kind is not null)),
+    unique (source_sha256, toolchain_sha256)
 );
 
 create table if not exists backtest (
@@ -23,12 +26,13 @@ create table if not exists backtest (
     candidate_id bigint not null references candidate,
     params jsonb not null,
     params_sha256 text not null,
+    env_sha256 text not null, -- 回测程序、品种信息和行情数据
     status text not null default 'queued' check (status in ('queued', 'running', 'done', 'failed')),
     result jsonb, -- result.json 的内容
     error text,
     created timestamptz not null default now(),
     finished timestamptz,
-    unique (candidate_id, params_sha256),
+    unique (candidate_id, params_sha256, env_sha256),
     check ((status = 'done') = (result is not null)),
     check ((status = 'failed') = (error is not null))
 );

@@ -22,11 +22,12 @@ data/col/binance_um/<品种>/bars/     列文件：C++ 回测 mmap 直接读
 data/col/binance_um/<品种>/funding/
 ```
 
-三个命令：
+四个命令（`settle` 下载资金费结算用的价格，L1.10 加的，见 `backtest.md`）：
 
 ```
 python -m research.data.binance refdata  --exchange-info data/exchangeInfo.json
 python -m research.data.binance download --symbol BTCUSDT --from 2026-09 --to 2026-11
+python -m research.data.binance settle   --symbol BTCUSDT --from 2026-09 --to 2026-11
 python -m research.data.binance convert  --symbol BTCUSDT --from 2026-09 --to 2026-11
 ```
 
@@ -94,7 +95,6 @@ Python 写、C++ 读。为了保证两边格式永远一致，仓库里提交了
 ## 还没做的
 
 - **当月的数据。** 月度文件要等月份结束才有。当月要用日度文件或 REST 补，等实盘前再做。
-- **资金费结算用的标记价格。** 月度文件里没有（REST 里有）。回测先用结算时刻那一分钟的价格近似，误差是「费率 × 两个价格之差」，对一次资金费来说在亿分之一的量级。币安另有标记价格的 K 线文件，需要时再接。
 - **更长的历史和更多品种。** 脚本支持，跑一下命令就行；0.8 回测需要时下载。
 - **币安的价格规则是「(价格 − 最低价) 是最小变动的整数倍」。** 现在按「价格是最小变动的整数倍」处理，两者对 BTC 和 ETH 一致，接新品种时要核对。
 

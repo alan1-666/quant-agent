@@ -3,6 +3,7 @@ import io
 import json
 import zipfile
 
+import httpx
 import numpy as np
 import polars as pl
 import pytest
@@ -177,6 +178,12 @@ def test_months_spans_year_boundaries():
 # ---- 整条流程：原始文件 → 数据湖 → 列文件 ----
 
 
+def write_marks(root, rows):
+    path = root / "lake/binance_um/funding_mark/BTCUSDT.parquet"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    pl.DataFrame(rows, schema=["calc_time_ms", "rate", "mark"], orient="row").write_parquet(path)
+
+
 def test_pipeline_from_zip_to_column_files(tmp_path):
     raw = tmp_path / "k.zip"
     raw.write_bytes(
@@ -185,6 +192,11 @@ def test_pipeline_from_zip_to_column_files(tmp_path):
     bn.to_lake(tmp_path, "klines_1m", "BTCUSDT", "2020-01", raw)
     raw.write_bytes(zipped("1577836800003,8,0.00010000\n1577865600000,8,-0.00002500\n"))
     bn.to_lake(tmp_path, "funding", "BTCUSDT", "2020-01", raw)
+    write_marks(tmp_path, [
+        (1577836800000, "0.0001", "7189.43500000"),  # 多几毫秒少几毫秒都是同一次；半分钱进位
+        (1577865600004, "-0.00002500", "7190.12499999"),
+        (1577894400000, "0.5", "1"),  # 范围外多出来的不影响
+    ])  # fmt: skip
 
     assert bn.convert(tmp_path, "BTCUSDT", "2020-01", "2020-01", price_exp=2) == {
         "bars": 2,
@@ -199,6 +211,7 @@ def test_pipeline_from_zip_to_column_files(tmp_path):
     funding = read_dataset(tmp_path / "col/binance_um/BTCUSDT/funding")
     assert funding["funding_time_ns"].tolist() == [T0 * 1_000_000, 1577865600000 * 1_000_000]
     assert funding["rate"].tolist() == [10000, -2500]
+    assert funding["price"].tolist() == [718944, 719012]
 
     # 数据湖和列文件逐行对得上：列文件里的整数 ÷ 10^exp，就是湖里那一列的浮点值，一位不差
     lake = pl.read_parquet(bn.lake_path(tmp_path, "klines_1m", "BTCUSDT", "2020-01"))
@@ -215,6 +228,45 @@ def test_convert_fails_when_a_month_has_a_hole(tmp_path):
     bn.to_lake(tmp_path, "funding", "BTCUSDT", "2020-01", raw)
     with pytest.raises(bn.DataError, match="缺了 1 分钟"):
         bn.convert(tmp_path, "BTCUSDT", "2020-01", "2020-01", price_exp=2)
+
+
+@pytest.mark.parametrize(
+    ("marks", "why"),
+    [
+        ([(T0, "0.0001", "7189")], "没有标记价格"),
+        ([(T0, "0.0001", "7189"), (T0 + 8 * bn.HOUR_MS, "0.0003", "7190")], "费率不一样"),
+    ],
+)
+def test_funding_must_match_the_settlement_prices(marks, why):
+    funding = pl.DataFrame({
+        "calc_time_ms": [T0 + 3, T0 + 8 * bn.HOUR_MS], "interval_hours": [8, 8], "rate": ["0.0001", "0.0002"],
+    })  # fmt: skip
+    df = pl.DataFrame(marks, schema=["calc_time_ms", "rate", "mark"], orient="row")
+    with pytest.raises(bn.DataError, match=why):
+        bn.build_funding([funding], df, 2, "x")
+
+
+def test_settle_prices_page_to_the_end_of_the_range(tmp_path):
+    hours = 31 * 24
+    end = T0 + hours * bn.HOUR_MS  # 2020-02-01 00:00，这一刻的结算也要
+    calls = []
+
+    def serve(request):
+        q = request.url.params
+        calls.append(request.url.path)
+        step = 8 * bn.HOUR_MS if "fundingRate" in request.url.path else bn.HOUR_MS // 2
+        ts = [t for t in range(T0, end + 9 * bn.HOUR_MS, step) if int(q["startTime"]) <= t <= int(q["endTime"])]  # fmt: skip
+        ts = ts[: int(q["limit"])]
+        if "fundingRate" in request.url.path:
+            return httpx.Response(200, json=[{"fundingTime": t, "fundingRate": "0.1", "markPrice": "5"} for t in ts])  # fmt: skip
+        return httpx.Response(200, json=[[t, "7", "8", "6", "7"] for t in ts])
+
+    with httpx.Client(transport=httpx.MockTransport(serve)) as client:
+        rows = bn.fetch_settle_prices(client, tmp_path, "BTCUSDT", "2020-01", "2020-01")
+    assert rows == {"funding_mark": 31 * 3 + 1, "index_1h": 2 * hours + 1}
+    assert len(calls) == 3  # 指数价格翻了一页
+    index = pl.read_parquet(tmp_path / "lake/binance_um/index_1h/BTCUSDT.parquet")
+    assert index["open_time_ms"].is_unique().all() and index["open_time_ms"][-1] == end
 
 
 # ---- refdata ----

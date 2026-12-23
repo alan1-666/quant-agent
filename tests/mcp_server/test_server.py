@@ -12,7 +12,7 @@ import pytest
 from mcp import Client
 
 from research.data import colfile
-from research.mcp_server.server import PAGE_MAX_BYTES, Config, create_server
+from research.mcp_server.server import PAGE_MAX_BYTES, Config, create_server, env_fingerprint
 from research.registry import build, store
 
 pytestmark = pytest.mark.skipif(
@@ -211,7 +211,7 @@ def test_same_backtest_twice_runs_once(s):
 def test_job_left_queued_by_a_dead_server_is_picked_up_by_the_next_one(s):
     cid = s.ok("submit_candidate", source="fn a() {}")["id"]
     with store.connect(s.cfg.database_url) as c:  # 上一个服务进程登记完任务就没了
-        job_id = store.enqueue_backtest(c, cid, {"from": "2025-01-01", "to": "2026-01-01", "fee_mult": 1.0, "slip_mult": 1.0, "algo": "passive"})["id"]  # fmt: skip
+        job_id = store.enqueue_backtest(c, cid, {"from": "2025-01-01", "to": "2026-01-01", "fee_mult": 1.0, "slip_mult": 1.0, "algo": "passive"}, env_fingerprint(s.cfg))["id"]  # fmt: skip
     fresh = Session(s.cfg)
     assert fresh.ok("get_job", job_id=job_id)["status"] == "done"
     assert fresh.ok("start_backtest", candidate_id=cid, **RANGE)["job_id"] == job_id
@@ -315,6 +315,7 @@ def test_get_candidate_lists_its_backtests(s):
             "total_return": 0.1,
             "sharpe": 1.5,
             "max_drawdown": -0.2,
+            "outdated": False,
         }
     ]
     s.error("get_candidate", candidate_id=999)
@@ -345,6 +346,26 @@ def test_datasets_stop_at_the_lockbox(s):
             "taker_fee": "0.0005",
             "price_from": None,
         }
+    ]
+
+
+def test_results_are_not_reused_after_the_data_changes(cfg):
+    s = Session(cfg)
+    cid = s.ok("submit_candidate", source=SEED)["id"]
+    old = s.ok("start_backtest", candidate_id=cid, **RANGE)
+    assert s.ok("start_backtest", candidate_id=cid, **RANGE)["job_id"] == old["job_id"]
+    assert old["warnings"] == []
+
+    bars = cfg.data_dir / "binance_um/NEW/bars"
+    bars.mkdir(parents=True)
+    (bars / "close.bin").write_bytes(b"12345678")
+    new = s.ok("start_backtest", candidate_id=cid, **RANGE)
+    assert new["job_id"] != old["job_id"] and new["warnings"] == []
+    assert "已经过时" in s.ok("get_job", job_id=old["job_id"])["warnings"][0]
+    briefs = s.ok("get_candidate", candidate_id=cid)["backtests"]
+    assert [(b["job_id"], b["outdated"]) for b in briefs] == [
+        (old["job_id"], True),
+        (new["job_id"], False),
     ]
 
 
