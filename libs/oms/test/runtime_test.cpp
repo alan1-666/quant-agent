@@ -1237,6 +1237,131 @@ TEST(Desk, RejectsConfigsThatCannotBeSafe) {
     EXPECT_THROW(Desk({account(1, 11), account(2, 11)}), std::invalid_argument);
 }
 
+// ---- 停用、下线、运行中加账户 ----
+
+TEST(Offline, DisableFlattensDropsTheOldTargetAndEnableWaitsForANewOne) {
+    Rig r;
+    r.boot({{1, 40}});
+    r.target(0.5); // 目标 100，已有 40
+    auto open = r.new_order();
+    r.report(open, OrderStatus::New);
+    r.admin(AdminCmd::Kind::DisableStrategy, Scope::Strategy, 7);
+    EXPECT_EQ(r.count(CmdKind::Cancel), 1u); // 加仓的挂单先撤
+    r.report(open, OrderStatus::Canceled);
+    auto flat = r.new_order();
+    EXPECT_EQ(flat.side, Side::Sell);
+    EXPECT_EQ(flat.kind, OrderKind::Ioc);
+    EXPECT_EQ(flat.qty, 40);
+    r.report(flat, OrderStatus::Filled, 40);
+    EXPECT_EQ(r.position(), 0);
+    EXPECT_TRUE(r.rt().disabled());
+    EXPECT_FALSE(r.rt().retired()); // 停用不是下线，账户还在
+
+    r.now += kMin;
+    r.market();
+    r.target(0.5); // 停用期间的目标不收
+    r.tick(100 * kMs);
+    EXPECT_EQ(r.count(CmdKind::New), 0u);
+    r.admin(AdminCmd::Kind::EnableStrategy, Scope::Strategy, 7);
+    r.tick(100 * kMs);
+    EXPECT_EQ(r.count(CmdKind::New), 0u); // 旧目标不会复活
+    r.target(0.2, r.now + 1);
+    EXPECT_EQ(r.new_order().qty, 40);
+}
+
+TEST(Offline, DisabledSurvivesARestartAndBeatsAHalt) {
+    auto a = account(7, 3);
+    a.disabled = true;
+    Rig r(a);
+    r.boot({{1, 40}});
+    r.admin(AdminCmd::Kind::Halt, Scope::Strategy, 7);
+    r.tick(100 * kMs);
+    EXPECT_EQ(r.state(), CircuitState::Flatten);
+}
+
+TEST(Offline, EnableNeedsAStrategyScope) {
+    Rig r;
+    r.boot();
+    r.admin(AdminCmd::Kind::DisableStrategy, Scope::Account, 3);
+    EXPECT_EQ(r.desk.bad_admin_cmds(), 1u);
+    EXPECT_FALSE(r.rt().disabled());
+}
+
+TEST(Offline, UnloadedLeavesOnlyAfterThePositionIsGone) {
+    Rig r;
+    r.boot({{1, 40}});
+    r.target(0.2);
+    r.take();
+    r.desk.on(
+        StrategyStatus{.ts = r.now, .strategy_id = 7, .state = StrategyStatus::State::Unloaded},
+        r.out);
+    auto flat = r.new_order();
+    EXPECT_EQ(flat.qty, 40);
+    EXPECT_EQ(r.desk.accounts().size(), 1u);
+    EXPECT_TRUE(r.desk.take_unloaded().empty());
+    r.report(flat, OrderStatus::Filled, 40);
+    EXPECT_TRUE(r.desk.accounts().empty());
+    EXPECT_EQ(r.desk.take_unloaded(), std::vector<std::uint32_t>{7});
+    EXPECT_EQ(r.desk.circuits().effective(Venue::BinanceUm, 3, 7), CircuitState::Active);
+
+    // 同一个号可以再来，从头走一遍恢复
+    r.desk.add(account(7, 3), r.now, r.out);
+    EXPECT_EQ(r.count(CmdKind::CancelAll), 1u);
+    EXPECT_EQ(r.rt().phase(), Phase::Reconciling);
+}
+
+TEST(Offline, UnloadedBeforeTheSnapshotStillWaitsForIt) {
+    Rig r;
+    r.desk.start(r.now, r.out);
+    r.market();
+    r.desk.on(
+        StrategyStatus{.ts = r.now, .strategy_id = 7, .state = StrategyStatus::State::Unloaded},
+        r.out);
+    EXPECT_EQ(r.desk.accounts().size(), 1u); // 还不知道有没有持仓，不能走
+    r.tick(2 * kSec);
+    r.snapshot({{1, 40}});
+    auto flat = r.new_order();
+    r.report(flat, OrderStatus::Filled, 40);
+    EXPECT_TRUE(r.desk.accounts().empty());
+}
+
+// 场所正断着的时候加进来：不能以为撤单已经送到了。行情也要补给它，不然要等下一条才能下单。
+TEST(Offline, AnAccountAddedLaterKnowsWhatHappenedBefore) {
+    Desk d({});
+    std::vector<GatewayCmd> out;
+    auto venue = [&](MdStatus::State s, std::int64_t at) {
+        d.on(MdStatus{.recv_ts = at, .venue = Venue::BinanceUm, .state = s}, out);
+    };
+    d.on(Bbo{.recv_ts = kT0, .instrument_id = 1, .bid = 499'999, .ask = 500'001}, out);
+    d.on(Funding{.recv_ts = kT0, .instrument_id = 1, .mark = 500'000}, out);
+    venue(MdStatus::State::Unavailable, kT0);
+    d.add(account(7, 3), kT0, out);
+    d.on(Tick{kT0 + 5 * kSec}, out);
+    EXPECT_TRUE(out.empty());
+    venue(MdStatus::State::Ok, kT0 + 6 * kSec);
+    ASSERT_EQ(out.size(), 1u);
+    EXPECT_EQ(out[0].kind, CmdKind::CancelAll);
+    d.on(Tick{kT0 + 8 * kSec}, out);
+    ASSERT_EQ(out.back().kind, CmdKind::Snapshot);
+    d.on(AccountState{.recv_ts = kT0 + 8 * kSec,
+                      .snapshot_id = static_cast<std::int64_t>(out.back().order.cl_id),
+                      .account_id = 3,
+                      .equity = 10'000 * kUsd},
+         out);
+    out.clear();
+    d.on(TargetWeight{.bar_close_ns = kT0 + 8 * kSec,
+                      .strategy_id = 7,
+                      .instrument_id = 1,
+                      .n = 1,
+                      .weight = 0.2},
+         out);
+    ASSERT_EQ(out.size(), 1u);
+    EXPECT_EQ(out[0].order.qty, 40);
+    EXPECT_THROW(d.add(account(7, 4), kT0, out), std::invalid_argument);
+    EXPECT_THROW(d.add(account(8, 3), kT0, out), std::invalid_argument);
+    EXPECT_TRUE(d.has(Scope::All, 0));
+}
+
 // ---- 随机事件序列 ----
 
 namespace {

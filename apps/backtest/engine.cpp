@@ -13,7 +13,7 @@
 #include "quant/core/refdata.hpp"
 #include "quant/sim/sim.hpp"
 #include "quant/wasm/input_log.hpp"
-#include "quant/wasm/strategy_module.hpp"
+#include "strategy_host.hpp"
 
 namespace quant::backtest {
 
@@ -66,30 +66,22 @@ Result run(const Params& p) {
     if (!in)
         throw std::runtime_error("打不开策略模块 " + p.strategy.string());
     std::vector<std::uint8_t> bytes{std::istreambuf_iterator<char>(in), {}};
-    wasm::StrategyModule strategy(bytes);
+    // 策略声明的每个品种都要有品种信息和数据
+    auto refdata = load_refdata(p.refdata.string());
+    StrategyHost strategy(bytes, refdata);
     std::optional<wasm::InputLogWriter> input_log;
     if (!p.input_log.empty())
         strategy.set_input_log(&input_log.emplace(p.input_log, 0, bytes));
 
-    // 策略声明的每个品种都要有品种信息和数据
-    auto refdata = load_refdata(p.refdata.string());
+    const std::vector<Instrument>& instruments = strategy.instruments();
     std::vector<Feed> feeds;
-    std::vector<Instrument> instruments;
-    for (std::uint32_t id : strategy.spec().instruments) {
-        auto it = std::find_if(refdata.begin(), refdata.end(),
-                               [&](const Instrument& i) { return i.id == id; });
-        if (it == refdata.end())
-            throw wasm::StrategyError("refdata 里没有策略要的品种 " + std::to_string(id));
-        feeds.emplace_back(*it, p.data / it->venue / it->symbol);
-        instruments.push_back(*it);
-    }
-    bool pool = !instruments.empty() && instruments.front().kind == Kind::Spot;
+    for (const auto& i : instruments)
+        feeds.emplace_back(i, p.data / i.venue / i.symbol);
+    const bool pool = strategy.spot();
     if (pool && p.leverage_bp > 10'000)
         throw std::invalid_argument("现货没有杠杆，--leverage 不能大于 1");
 
     bool rolling = strategy.spec().rolling;
-    if (pool && rolling)
-        throw wasm::StrategyError("成员会变的策略只能用永续");
 
     // 成员固定：只跑所有品种都已上市、都还有数据的那一段。
     // 成员会变：从第一个品种上线跑到最后一个下线。中间缺的分钟都在主循环里处理。
@@ -143,9 +135,7 @@ Result run(const Params& p) {
     r.initial = p.capital;
     std::vector<oms::Command> cmds;
     std::vector<ExecReport> reports;
-    std::vector<wasm::layout::BarInput> inputs;
     std::map<std::uint32_t, double> standing; // 每个品种当前生效的目标
-    inputs.reserve(feeds.size());
 
     auto record_fill = [&](const ExecReport& e) {
         const Instrument& info = std::find_if(feeds.begin(), feeds.end(), [&](const Feed& f) {
@@ -260,24 +250,21 @@ Result run(const Params& p) {
         oms.on_equity(sim.equity());
 
         // 4. 策略看到这根已收盘的线，给出目标
-        inputs.clear();
-        for (const auto& f : feeds) {
+        strategy.begin(open_time);
+        for (std::size_t k = 0; k < feeds.size(); ++k) {
+            const Feed& f = feeds[k];
             if (!f.present)
                 continue;
             std::size_t i = f.next - 1;
-            int pe = f.info.price_exp;
-            inputs.push_back({f.info.id, 0, f.t[i], to_double(f.o[i], pe), to_double(f.h[i], pe),
-                              to_double(f.l[i], pe), to_double(f.c[i], pe), f.v[i],
-                              to_double(f.last_rate, kMoneyExp), oms.position_weight(f.info.id)});
+            strategy.add(k, {f.o[i], f.h[i], f.l[i], f.c[i], f.v[i], f.last_rate,
+                             oms.position_weight(f.info.id)});
         }
-        for (const auto& target : strategy.on_bar(now, inputs)) {
-            if (pool && target.weight < 0)
-                throw wasm::StrategyError("品种 " + std::to_string(target.instrument_id) +
-                                          " 是现货，目标仓位不能是负数");
-            if (!std::find_if(feeds.begin(), feeds.end(), [&](const Feed& f) {
-                     return f.info.id == target.instrument_id;
-                 })->online)
-                continue; // 刚下线，或者还没上线：目标不生效
+        auto online = [&](std::uint32_t id) { // 刚下线，或者还没上线：目标不生效
+            return std::find_if(feeds.begin(), feeds.end(),
+                                [&](const Feed& f) { return f.info.id == id; })
+                ->online;
+        };
+        for (const auto& target : strategy.run(now, false, online)) {
             record_target(now, target.instrument_id, target.weight);
             oms.on_target(target.instrument_id, target.weight, now, cmds);
         }

@@ -16,9 +16,11 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <optional>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "quant/core/msg.hpp"
@@ -35,6 +37,7 @@ struct AccountConfig {
     std::vector<core::Instrument> instruments;
     risk::RealtimeLimits risk;
     risk::EquityMarks marks; // 上次退出时存下来的；第一次启动就用默认值
+    bool disabled = false;   // 上次退出时是停用的，接着停用
 
     std::int64_t bar_ns = 60'000'000'000;             // 目标晚于收盘这么久就作废
     std::int64_t snapshot_every_ns = 30'000'000'000;  // 定时对账
@@ -77,9 +80,13 @@ public:
     // 估计的权益：上一次快照，加上之后的价格变动和成交的损益。
     Money equity() const { return equity_; }
     const Oms& oms() const { return oms_; }
+    bool disabled() const { return disabled_; }
+    // 正在下线，而且已经平干净：没有活着的单，剩下的持仓都小于最小名义价值，交易所不收。
+    bool retired() const;
     const risk::EquityMarks& marks() const { return marks_; } // 要存盘，重启后填回配置
     const RuntimeCounters& counters() const { return counters_; }
     const AccountConfig& config() const { return config_; }
+    std::int64_t now() const { return now_; } // 最近一条消息的时间
 
 private:
     struct Book {
@@ -114,6 +121,7 @@ private:
     void push_market(const Book& b);
     void on_exec(const core::Exec& m, std::vector<core::GatewayCmd>& out);
     void on_target(const core::TargetWeight& t);
+    void set_offline(bool& flag, bool on); // 停用、下线：平仓，旧目标作废，新目标不收
     void on_snapshot(const Snapshot& s);
     void reconcile();
 
@@ -150,6 +158,8 @@ private:
     Money equity_ = 0, maint_margin_ = 0;
     risk::EquityMarks marks_;
     bool trapped_ = false;
+    bool disabled_ = false;             // 人工停用，可以再启用
+    bool retiring_ = false;             // 下线，平完就从 Desk 里去掉
     std::int64_t foreign_position_ = 0; // 账户里出现了不归我们管的品种
     std::uint32_t foreign_instrument_ = 0;
     int venue_rejects_ = 0;
@@ -168,6 +178,11 @@ public:
     explicit Desk(std::vector<AccountConfig> accounts);
 
     void start(std::int64_t now_ns, std::vector<core::GatewayCmd>& out);
+    // 运行中加一个账户，马上开始重启恢复。之前收到的行情和场所状态会先补给它：
+    // 否则场所断着的时候加进来，它会以为撤单已经发到了。
+    void add(AccountConfig account, std::int64_t now_ns, std::vector<core::GatewayCmd>& out);
+    // 收到 StrategyStatus::Unloaded 的策略先平仓，平完自动去掉。这里取走刚去掉的策略号。
+    std::vector<std::uint32_t> take_unloaded() { return std::exchange(unloaded_, {}); }
     void on(const core::Msg& msg, std::vector<core::GatewayCmd>& out);
 
     risk::Circuits& circuits() { return circuits_; }
@@ -178,10 +193,17 @@ public:
     bool has(risk::Scope scope, std::uint32_t id) const;
 
 private:
+    AccountRuntime& insert(AccountConfig account);
+
     risk::Circuits circuits_;
     std::unordered_map<core::Venue, std::unique_ptr<risk::OrderWindow>> windows_;
     std::vector<std::unique_ptr<AccountRuntime>> accounts_;
     std::uint64_t bad_admin_cmds_ = 0;
+    std::vector<std::uint32_t> unloaded_;
+    // 每个品种最近一条行情，每个场所和品种最近一条状态。给 add 用
+    std::map<std::uint32_t, core::Bbo> last_bbo_;
+    std::map<std::uint32_t, core::Funding> last_mark_;
+    std::map<std::pair<core::Venue, std::uint32_t>, core::MdStatus> last_status_;
 };
 
 } // namespace quant::oms

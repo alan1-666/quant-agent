@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <stdexcept>
+#include <string>
 
 namespace quant::sim {
 
@@ -50,6 +51,8 @@ const Sim::Book* Sim::book(std::uint32_t id) const {
 
 Bbo Sim::bbo(std::uint32_t id) const {
     const Book* b = book(id);
+    if (b && b->quote.ask > 0)
+        return b->quote;
     if (!b || b->last_close == 0)
         return {};
     std::int64_t half = b->info.half_spread_ticks * b->info.tick;
@@ -93,13 +96,13 @@ void Sim::submit(const OrderRequest& o, std::int64_t now_ns, std::vector<ExecRep
                 : o.qty > b->position)
             return reject(RejectReason::InsufficientFunds);
         // 池子的状态没人交易就不变，所以现在算出的冲击就是成交时的冲击
-        auto q = quote(*b, o);
+        auto q = pool_quote(*b, o);
         if (!q || q->too_far) {
             ++impact_rejects_;
             return reject(RejectReason::ImpactTooLarge);
         }
     }
-    if (o.kind == OrderKind::PostOnly && b->last_close != 0) {
+    if (o.kind == OrderKind::PostOnly && (b->last_close != 0 || b->quote.ask > 0)) {
         Bbo q = bbo(o.instrument_id);
         if (o.side == Side::Buy ? o.price >= q.ask : o.price <= q.bid)
             return reject(RejectReason::WouldCross);
@@ -140,7 +143,7 @@ void Sim::fill(Book& b, const OrderRequest& o, std::int64_t price, bool maker, s
     out.push_back(r);
 }
 
-std::optional<Sim::PoolSwap> Sim::quote(const Book& b, const OrderRequest& o) const {
+std::optional<Sim::PoolSwap> Sim::pool_quote(const Book& b, const OrderRequest& o) const {
     using univ3::Int;
     const Instrument& i = b.info;
     auto ten = [](int e) { return Int(pow10(e)); };
@@ -193,7 +196,7 @@ void Sim::swap(Book& b, const OrderRequest& o, const Bar& bar, std::vector<ExecR
     gas_ += gas;
 
     Money limit = notional(o.price, i.price_exp, o.qty, i.qty_exp);
-    auto q = quote(b, o);
+    auto q = pool_quote(b, o);
     if (!q ||
         (buy ? bar.high > o.price || -q->cash > limit : bar.low < o.price || q->cash < limit)) {
         ++reverts_;
@@ -278,12 +281,83 @@ void Sim::on_bar(std::uint32_t id, const Bar& bar, std::vector<ExecReport>& out)
     b->last_liquidity = bar.liquidity;
 }
 
-Money Sim::on_funding(std::uint32_t id, std::int64_t rate, std::int64_t mark_price) {
+void Sim::on_quote(std::uint32_t id, Bbo q, std::int64_t now, std::vector<ExecReport>& out) {
     Book* b = book(id);
-    if (!b || b->position == 0)
+    if (!b || q.bid <= 0 || q.ask <= 0)
+        return;
+    b->quote = q;
+    bool spot = b->info.kind == Kind::Spot;
+    if (spot)
+        b->last_close = q.bid + (q.ask - q.bid) / 2; // 池内价格
+    for (auto it = orders_.begin(); it != orders_.end();) {
+        const OrderRequest o = it->order;
+        if (o.instrument_id != id) {
+            ++it;
+            continue;
+        }
+        bool buy = o.side == Side::Buy;
+        if (spot) {
+            std::int64_t p = b->last_close;
+            swap(*b, o, {now, p, p, p, p, b->last_liquidity, b->last_gas}, out);
+        } else if (o.kind == OrderKind::Ioc) {
+            std::int64_t price = slipped(*b, buy ? q.ask : q.bid, buy);
+            if (buy ? price <= o.price : price >= o.price)
+                fill(*b, o, price, false, now, out);
+            else
+                out.push_back(report(o, now, OrderStatus::Canceled));
+        } else if (buy ? q.ask < o.price : q.bid > o.price) {
+            fill(*b, o, o.price, true, now, out);
+        } else {
+            ++it;
+            continue;
+        }
+        it = orders_.erase(it);
+    }
+}
+
+void Sim::set_mark(std::uint32_t id, std::int64_t mark) {
+    if (Book* b = book(id))
+        b->last_close = mark;
+}
+
+std::int64_t Sim::mark(std::uint32_t id) const {
+    const Book* b = book(id);
+    return b ? b->last_close : 0;
+}
+
+void Sim::set_pool(std::uint32_t id, double liquidity, std::int64_t gas_price_wei) {
+    if (Book* b = book(id)) {
+        b->last_liquidity = liquidity;
+        b->last_gas = gas_price_wei;
+    }
+}
+
+void Sim::restore(Money cash, Money fees, Money funding, std::span<const Holding> holdings) {
+    for (const auto& h : holdings)
+        if (!book(h.instrument_id))
+            throw std::invalid_argument("存盘里的持仓不在品种表里：" +
+                                        std::to_string(h.instrument_id));
+    cash_ = cash;
+    fees_ = fees;
+    funding_ = funding;
+    for (const auto& h : holdings) {
+        Book* b = book(h.instrument_id);
+        b->position = h.position;
+        b->last_close = h.mark;
+    }
+}
+
+Money Sim::on_funding(std::uint32_t id, std::int64_t rate, std::int64_t mark_price) {
+    return on_funding(id, rate, mark_price, position(id));
+}
+
+Money Sim::on_funding(std::uint32_t id, std::int64_t rate, std::int64_t mark_price,
+                      std::int64_t position) {
+    const Book* b = book(id);
+    if (!b || position == 0)
         return 0;
     // 持仓价值带符号：多头为正。费率为正时多头付钱。
-    Money value = notional(mark_price, b->info.price_exp, b->position, b->info.qty_exp);
+    Money value = notional(mark_price, b->info.price_exp, position, b->info.qty_exp);
     Money paid = mul_div_round(value, rate, kMoneyOne);
     cash_ -= paid;
     funding_ += paid;
