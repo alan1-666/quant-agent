@@ -1,6 +1,18 @@
 {
-  "comment": "品种编号。编号一旦分配就不改、不复用：策略模块和历史记录里存的都是编号。",
-  "binance_um": {"BTCUSDT": 1, "ETHUSDT": 2},
+  "comment": "品种编号。编号一旦分配就不改、不复用：策略模块和历史记录里存的都是编号。币安的从 6 起按第一次入选名单的先后分配，新入选的接着往后排：agent 看不到锁箱期才入选的币，编号也不能留出空当让它猜到。",
+  "binance_um": {
+    "BTCUSDT": 1, "ETHUSDT": 2, "ADAUSDT": 6, "BCHUSDT": 7, "EOSUSDT": 8, "ETCUSDT": 9,
+    "LINKUSDT": 10, "LTCUSDT": 11, "TRXUSDT": 12, "XLMUSDT": 13, "XRPUSDT": 14, "BANDUSDT": 15,
+    "BNBUSDT": 16, "OMGUSDT": 17, "SXPUSDT": 18, "VETUSDT": 19, "XTZUSDT": 20, "CHZUSDT": 21,
+    "DOGEUSDT": 22, "DOTUSDT": 23, "FILUSDT": 24, "UNIUSDT": 25, "AVAXUSDT": 26, "AXSUSDT": 27,
+    "FTMUSDT": 28, "LUNAUSDT": 29, "MATICUSDT": 30, "SOLUSDT": 31, "1000SHIBUSDT": 32, "ATOMUSDT": 33,
+    "GALAUSDT": 34, "NEARUSDT": 35, "SANDUSDT": 36, "APEUSDT": 37, "GMTUSDT": 38, "OPUSDT": 39,
+    "APTUSDT": 40, "DYDXUSDT": 41, "MASKUSDT": 42, "1000PEPEUSDT": 43, "BLZUSDT": 44, "TRBUSDT": 45,
+    "WLDUSDT": 46, "ARBUSDT": 47, "ORDIUSDT": 48, "SUIUSDT": 49, "WIFUSDT": 50, "1000SATSUSDT": 51,
+    "NOTUSDT": 52, "ZROUSDT": 53, "ENAUSDT": 54, "FARTCOINUSDT": 55, "TRUMPUSDT": 56, "MYXUSDT": 57,
+    "PUMPUSDT": 58, "HYPEUSDT": 59, "PIPPINUSDT": 60, "RIVERUSDT": 61, "SIRENUSDT": 62, "TAOUSDT": 63,
+    "ZECUSDT": 64, "AKEUSDT": 65, "BANKUSDT": 66
+  },
   "uniswap_v3_arb": {"WETHUSDC_500": 3},
   "hyperliquid": {"BTC": 4, "ETH": 5}
 }

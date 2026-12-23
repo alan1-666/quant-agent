@@ -1,0 +1,41 @@
+{
+  "comment": "已经从 exchangeInfo 里消失的品种，人工填写，格式和 exchangeInfo 的 symbols 一样，另加 source 写依据。没有依据就不要填：缺的品种会报错并排除。deliveryDate 只在名单期内下架的才需要。",
+  "symbols": [
+    {
+      "symbol": "EOSUSDT", "pricePrecision": 3, "quantityPrecision": 1,
+      "filters": [
+        {"filterType": "PRICE_FILTER", "tickSize": "0.001"},
+        {"filterType": "LOT_SIZE", "stepSize": "0.1"},
+        {"filterType": "MIN_NOTIONAL", "notional": "5"}
+      ],
+      "source": "互联网档案馆 2022-03-18 存的 exchangeInfo：https://web.archive.org/web/20220318130953/https://fapi.binance.com/fapi/v1/exchangeInfo"
+    },
+    {
+      "symbol": "SXPUSDT", "pricePrecision": 4, "quantityPrecision": 1,
+      "filters": [
+        {"filterType": "PRICE_FILTER", "tickSize": "0.0001"},
+        {"filterType": "LOT_SIZE", "stepSize": "0.1"},
+        {"filterType": "MIN_NOTIONAL", "notional": "5"}
+      ],
+      "source": "互联网档案馆 2022-03-18 存的 exchangeInfo：https://web.archive.org/web/20220318130953/https://fapi.binance.com/fapi/v1/exchangeInfo"
+    },
+    {
+      "symbol": "LUNAUSDT", "pricePrecision": 4, "quantityPrecision": 0, "deliveryDate": 1652369400000,
+      "filters": [
+        {"filterType": "PRICE_FILTER", "tickSize": "0.0010"},
+        {"filterType": "LOT_SIZE", "stepSize": "1"},
+        {"filterType": "MIN_NOTIONAL", "notional": "5"}
+      ],
+      "source": "互联网档案馆 2022-03-18 存的 exchangeInfo：https://web.archive.org/web/20220318130953/https://fapi.binance.com/fapi/v1/exchangeInfo；下架时刻 2022-05-12 15:30 UTC 来自 https://cointelegraph.com/news/binance-will-delist-luna-usdt-contracts-as-price-falls-below-0-005 引用的币安推文，和分钟线对得上：15:30 还有成交，15:33 起成交量一直是 0"
+    },
+    {
+      "symbol": "MATICUSDT", "pricePrecision": 5, "quantityPrecision": 0,
+      "filters": [
+        {"filterType": "PRICE_FILTER", "tickSize": "0.00010"},
+        {"filterType": "LOT_SIZE", "stepSize": "1"},
+        {"filterType": "MIN_NOTIONAL", "notional": "5"}
+      ],
+      "source": "互联网档案馆 2022-03-18 存的 exchangeInfo：https://web.archive.org/web/20220318130953/https://fapi.binance.com/fapi/v1/exchangeInfo"
+    }
+  ]
+}
