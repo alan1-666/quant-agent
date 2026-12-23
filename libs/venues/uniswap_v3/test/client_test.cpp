@@ -266,6 +266,9 @@ TEST_F(ClientTest, RejectsBeforeSpendingAnything) {
     chain.head().base_fee = 50'000'000'000;
     check(order(Side::Buy), R::None, "gas 太贵");
     chain.head().base_fee = 20'000'000;
+    chain.gas_used = 2'500'000;
+    check(order(Side::Buy), R::None, "gas 用量太大");
+    chain.gas_used = 150'000;
 
     // 同一个私钥在别处也在发交易
     Tx foreign;
@@ -372,6 +375,7 @@ TEST_F(ClientTest, ExpiresThenNextOrderReplacesIt) {
     chain.min_tip = 1'000;
     config.max_bumps = 2;
     config.resend_after_ms = 20;
+    config.deadline_s = 2;
     const OrderRequest first = order(Side::Buy);
     auto done = spawn(c().execute(first, report()));
     ASSERT_TRUE(run_until([&] { return !chain.mempool.empty() && chain.mempool[0].tip == 3; }));
@@ -379,7 +383,6 @@ TEST_F(ClientTest, ExpiresThenNextOrderReplacesIt) {
     ASSERT_TRUE(run_until([&] { return a.requests > enough; }));
     EXPECT_EQ(chain.mempool.at(0).tip, 3U); // 不再提了
     EXPECT_FALSE(*done);
-    chain.mine(61);
     finish(done);
     const core::ExecReport r = result();
     EXPECT_EQ(r.status, OrderStatus::Canceled);
@@ -395,15 +398,62 @@ TEST_F(ClientTest, ExpiresThenNextOrderReplacesIt) {
     EXPECT_EQ(chain.wallet(me).weth, Int("2100000000000000000"));
 }
 
+// 过期的那笔出价已经贴着上限，或者连着过期几笔：都不能把钱包锁死，后面的单照样能发。
+TEST_F(ClientTest, ExpiredNonceNeverBlocksLaterOrders) {
+    chain.wallet(me).allowance[kUsdc] = chain.wallet(me).allowance[kWeth] = Int(1) << 70;
+    config.deadline_s = 1;
+    config.max_bumps = 0;
+    config.max_gas_fee_wei = 225'000 * 45'000'000ULL; // gas 上限 22.5 万，每单位最多 0.045 gwei
+    chain.min_tip = 1'000;
+    execute(order(Side::Buy)); // 报价 0.04 gwei，过期
+    EXPECT_EQ(result().status, OrderStatus::Canceled);
+    ASSERT_EQ(chain.mempool.size(), 1U);
+    EXPECT_EQ(chain.mempool[0].max_fee, 40'000'000U);
+
+    chain.mempool.clear(); // 节点早把它丢了
+    a.send = FakeNode::Send::Swallow;
+    execute(order(Side::Buy)); // 再加 25% 就超过上限：按上限发。通道坏了，又过期一笔
+    EXPECT_EQ(result().status, OrderStatus::Canceled);
+    EXPECT_GE(sends(), 2);
+
+    a.send = FakeNode::Send::Normal;
+    chain.min_tip = 0;
+    chain.head().base_fee = 10'000'000;
+    // 手里的 ETH 付不起按上限报的价，但付得起正常的：也不能被那笔死掉的交易拖住
+    chain.wallet(me).eth = Int(225'000) * 42'000'000;
+    execute(order(Side::Sell));
+    EXPECT_EQ(result().status, OrderStatus::Filled);
+}
+
+// 提价也受单笔 gas 费的上限约束。
+TEST_F(ClientTest, BumpsStopAtTheFeeCap) {
+    chain.wallet(me).allowance[kUsdc] = 1'000'000'000;
+    chain.min_tip = 1'000;
+    config.resend_after_ms = 20;
+    config.max_bumps = 10;
+    config.max_gas_fee_wei = 225'000 * 51'000'000ULL; // 0.04 能提到 0.05，提不到 0.0625 gwei
+    auto done = spawn(c().execute(order(Side::Buy), report()));
+    ASSERT_TRUE(run_until([&] { return !chain.mempool.empty() && chain.mempool[0].tip == 2; }));
+    const int enough = a.requests + 60;
+    ASSERT_TRUE(run_until([&] { return a.requests > enough; }));
+    ASSERT_EQ(chain.mempool.size(), 1U);
+    EXPECT_EQ(chain.mempool[0].tip, 2U);
+    EXPECT_EQ(chain.mempool[0].max_fee, 50'000'001U);
+    chain.min_tip = 0;
+    finish(done);
+    EXPECT_EQ(result().status, OrderStatus::Filled);
+}
+
 // 过期的那笔抢在前面上了链（必然回滚），新的这笔就作废了。
 TEST_F(ClientTest, ExpiredTransactionLandsInstead) {
     chain.wallet(me).allowance[kUsdc] = 1'000'000'000;
     chain.min_tip = 1'000;
+    config.deadline_s = 1;
+    config.max_bumps = 0;
     const Wallet before = run(c().wallet());
     auto done = spawn(c().execute(order(Side::Buy), report()));
     ASSERT_TRUE(run_until([&] { return !chain.mempool.empty(); }));
     const Tx old = chain.mempool[0];
-    chain.mine(61);
     finish(done);
     EXPECT_EQ(result().status, OrderStatus::Canceled);
 
@@ -467,6 +517,99 @@ TEST_F(ClientTest, LostRequestIsRebroadcastUnchanged) {
     finish(done);
     EXPECT_EQ(result().status, OrderStatus::Filled);
     EXPECT_EQ(chain.wallet(me).nonce, 8U);
+}
+
+// 收下了却回 HTTP 500：同样是不知道。
+TEST_F(ClientTest, ServerErrorOnSendIsUnknown) {
+    chain.wallet(me).allowance[kUsdc] = 1'000'000'000;
+    chain.min_tip = 1'000;
+    config.resend_after_ms = 100'000;
+    a.send = FakeNode::Send::ServerError;
+    const OrderRequest o = order(Side::Buy);
+    auto done = spawn(c().execute(o, report()));
+    ASSERT_TRUE(run_until([&] { return !chain.mempool.empty(); }));
+    const int enough = a.requests + 10;
+    ASSERT_TRUE(run_until([&] { return *done || a.requests > enough; }));
+    EXPECT_TRUE(got.empty());
+    EXPECT_FALSE(c().lookup(o));
+    chain.min_tip = 0;
+    finish(done);
+    EXPECT_EQ(result().status, OrderStatus::Filled);
+}
+
+// 第一个节点可能收下了，第二个说得再明确，也只代表它自己。
+TEST_F(ClientTest, RefusalAfterALostReplyIsUnknown) {
+    chain.wallet(me).allowance[kUsdc] = 1'000'000'000;
+    chain.min_tip = 1'000;
+    config.nodes.push_back(url(*server_b));
+    a.send = FakeNode::Send::LoseReply;
+    b.send_error = "insufficient funds for gas * price + value";
+    auto done = spawn(c().execute(order(Side::Buy), report()));
+    ASSERT_TRUE(run_until([&] { return b.count["eth_sendRawTransaction"] > 0; }));
+    const int enough = a.requests + b.requests + 10;
+    ASSERT_TRUE(run_until([&] { return *done || a.requests + b.requests > enough; }));
+    EXPECT_TRUE(got.empty());
+    chain.min_tip = 0;
+    finish(done);
+    EXPECT_EQ(result().status, OrderStatus::Filled);
+}
+
+// 服务商自己重试了一次，回给我们的是第二次的报错「nonce 太低」：第一次其实已经成交了。
+TEST_F(ClientTest, NonceTooLowMayMeanOurOwnFill) {
+    chain.wallet(me).allowance[kUsdc] = 1'000'000'000;
+    a.send = FakeNode::Send::SentTwice;
+    execute(order(Side::Buy));
+    EXPECT_EQ(result().status, OrderStatus::Filled);
+    EXPECT_EQ(run(c().wallet()).position, 21'000);
+    EXPECT_EQ(chain.wallet(me).nonce, 8U);
+}
+
+// 批量响应里少了回执那几条，是节点没答全，不是「没有回执」。
+TEST_F(ClientTest, OmittedReceiptIsNotNotFound) {
+    chain.wallet(me).allowance[kUsdc] = 1'000'000'000;
+    a.omit_receipts = true;
+    auto done = spawn(c().execute(order(Side::Buy), report()));
+    ASSERT_TRUE(run_until([&] { return chain.wallet(me).nonce == 8; }));
+    const int enough = a.requests + 60;
+    ASSERT_TRUE(run_until([&] { return *done || a.requests > enough; }));
+    EXPECT_FALSE(*done);
+    a.omit_receipts = false;
+    finish(done);
+    EXPECT_EQ(result().status, OrderStatus::Filled);
+}
+
+// 回执里的数大得离谱：节点答错了，换一个再问。不能让进程退出，也不能报出去。
+TEST_F(ClientTest, AbsurdReceiptsAreNodeErrors) {
+    chain.wallet(me).allowance[kUsdc] = 1'000'000'000;
+    const std::string f(64, 'f');
+    const auto spoil = std::vector<std::function<void(json&)>>{
+        [&](json& r) { r["effectiveGasPrice"] = "0x" + f; },
+        [&](json& r) { r["effectiveGasPrice"] = "0x3b9aca00"; }, // 1 gwei，比我们签的上限高
+        [&](json& r) { r["blockNumber"] = "0xffffffffffffff"; },
+        [&](json& r) { // 付出的 USDC 接近 2^127
+            std::string data = r["logs"][0]["data"];
+            r["logs"][0]["data"] =
+                data.replace(2 + 64, 64, std::string(32, '0') + "7" + f.substr(33));
+        }};
+    for (std::size_t i = 0; i < spoil.size(); ++i) {
+        std::map<std::string, json> good;
+        a.before = [&](const std::string& method) {
+            if (method == "eth_getTransactionReceipt")
+                for (auto& [hash, receipt] : chain.receipts)
+                    if (good.emplace(hash, receipt).second)
+                        spoil[i](receipt);
+        };
+        chain.receipts.clear();
+        auto done = spawn(c().execute(order(Side::Buy), report()));
+        ASSERT_TRUE(run_until([&] { return !good.empty(); }));
+        const int enough = a.requests + 5;
+        ASSERT_TRUE(run_until([&] { return *done || a.requests > enough; }));
+        EXPECT_FALSE(*done) << i;
+        a.before = nullptr;
+        chain.receipts = good;
+        finish(done);
+        EXPECT_EQ(result().status, OrderStatus::Filled) << i;
+    }
 }
 
 TEST_F(ClientTest, NodeRefusalIsRejected) {
@@ -540,6 +683,108 @@ TEST_F(ClientTest, IgnoresNodesBehindOurLastFill) {
     EXPECT_EQ(w->position, 21'000);
 }
 
+// 重启之后也记得上一笔成交走到了哪：落后的节点说的旧持仓不能当成第一份快照。
+TEST_F(ClientTest, RestartRemembersOurLastFill) {
+    chain.wallet(me).allowance[kUsdc] = 1'000'000'000;
+    execute(order(Side::Buy));
+    EXPECT_EQ(result().status, OrderStatus::Filled);
+    miner.cancel();
+    make();
+    finish(spawn(c().resume(report())));
+    a.lag = 3;
+    EXPECT_THROW(run(c().wallet()), NodeError);
+    a.lag = 0;
+    EXPECT_EQ(run(c().wallet()).position, 21'000);
+}
+
+// 节点的块时间快了一小时：这个回答不能要，也不能影响后面正常的。
+TEST_F(ClientTest, FutureBlockTimeDoesNotPoisonTheClient) {
+    a.ahead_s = 3'600;
+    EXPECT_THROW(run(c().wallet()), NodeError);
+    a.ahead_s = 0;
+    EXPECT_EQ(run(c().wallet()).position, 20'000);
+    config.nodes.push_back(url(*server_b)); // 有正常的节点就用正常的
+    a.ahead_s = 3'600;
+    make();
+    EXPECT_EQ(run(c().wallet()).position, 20'000);
+    a.ahead_s = 0;
+    EXPECT_EQ(run(c().wallet()).position, 20'000);
+}
+
+// 在途的时候有一个节点的钟快了：不能凭它一家的说法就断定过期了。
+TEST_F(ClientTest, FutureBlockTimeDoesNotExpireAnOrder) {
+    chain.wallet(me).allowance[kUsdc] = 1'000'000'000;
+    chain.min_tip = 1'000;
+    config.resend_after_ms = 100'000;
+    config.nodes.push_back(url(*server_b));
+    auto done = spawn(c().execute(order(Side::Buy), report()));
+    ASSERT_TRUE(run_until([&] { return !chain.mempool.empty(); }));
+    a.ahead_s = 3'600;
+    const int enough = a.requests + b.requests + 60;
+    ASSERT_TRUE(run_until([&] { return *done || a.requests + b.requests > enough; }));
+    EXPECT_FALSE(*done);
+    // 只剩它一家能连上，还是不能下结论
+    b.down = true;
+    const int more = a.requests + 60;
+    ASSERT_TRUE(run_until([&] { return *done || a.requests > more; }));
+    EXPECT_FALSE(*done);
+    chain.min_tip = 0;
+    finish(done);
+    EXPECT_EQ(result().status, OrderStatus::Filled);
+}
+
+// 钟只快一点点，在容许的范围里：本机的钟还没过截止时间，也不算过期。
+TEST_F(ClientTest, ExpiryNeedsBothClocks) {
+    chain.wallet(me).allowance[kUsdc] = 1'000'000'000;
+    chain.min_tip = 1'000;
+    config.resend_after_ms = 100'000;
+    config.deadline_s = 8;
+    auto done = spawn(c().execute(order(Side::Buy), report()));
+    ASSERT_TRUE(run_until([&] { return !chain.mempool.empty(); }));
+    a.ahead_s = 12;
+    const int enough = a.requests + 60;
+    ASSERT_TRUE(run_until([&] { return *done || a.requests > enough; }));
+    EXPECT_FALSE(*done);
+    chain.min_tip = 0;
+    finish(done);
+    EXPECT_EQ(result().status, OrderStatus::Filled);
+}
+
+// 在截止时间前最后一刻上了链，而节点的 nonce 和回执慢一拍：看一次就下结论会丢掉这笔成交。
+TEST_F(ClientTest, ExpiryNeedsRepeatedAnswers) {
+    chain.wallet(me).allowance[kUsdc] = 1'000'000'000;
+    chain.min_tip = 1'000;
+    config.deadline_s = 1;
+    config.resend_after_ms = 100'000;
+    a.hide_receipts = true;
+    a.stale_nonce = 7;
+    auto done = spawn(c().execute(order(Side::Buy), report()));
+    ASSERT_TRUE(run_until([&] { return !chain.mempool.empty(); }));
+    const Int deadline = int_of(ByteView(chain.mempool[0].data).subspan(4, 32));
+    int late = 0;
+    a.before = [&](const std::string& method) {
+        if (method == "eth_getTransactionReceipt" && Int(chain.head().time_s) > deadline &&
+            ++late == 10) {
+            a.hide_receipts = false;
+            a.stale_nonce.reset();
+        }
+    };
+    chain.min_tip = 0;
+    finish(done);
+    EXPECT_EQ(result().status, OrderStatus::Filled);
+    EXPECT_EQ(late, 10);
+}
+
+// 链停了：余额再对也不能信，更不能下单。
+TEST_F(ClientTest, StaleHeadIsRefused) {
+    miner.cancel();
+    chain.head().time_s -= 100;
+    EXPECT_THROW(run(c().wallet()), NodeError);
+    execute(order(Side::Buy));
+    EXPECT_EQ(result().status, OrderStatus::Rejected);
+    EXPECT_EQ(sends(), 0);
+}
+
 // 演练：重启时有在途交易。只查不重发。
 TEST_F(ClientTest, ResumesInFlightTransactionAfterRestart) {
     chain.wallet(me).allowance[kUsdc] = 1'000'000'000;
@@ -574,6 +819,7 @@ TEST_F(ClientTest, ResumesInFlightTransactionAfterRestart) {
 TEST_F(ClientTest, ResumesTransactionThatWasNeverSent) {
     chain.wallet(me).allowance[kUsdc] = 1'000'000'000;
     a.send = FakeNode::Send::Swallow;
+    config.deadline_s = 2;
     auto done = spawn(c().execute(order(Side::Buy), report()));
     ASSERT_TRUE(run_until([&] { return sends() == 1; }));
     client->stop();
@@ -584,7 +830,6 @@ TEST_F(ClientTest, ResumesTransactionThatWasNeverSent) {
     const int enough = a.requests + 20;
     ASSERT_TRUE(run_until([&] { return a.requests > enough; }));
     EXPECT_FALSE(*done);
-    chain.mine(61);
     finish(done);
     EXPECT_EQ(result().status, OrderStatus::Canceled);
     EXPECT_EQ(sends(), 1);
@@ -705,6 +950,37 @@ TEST_F(ClientTest, FlattenSellsEverythingWithinTheBand) {
     EXPECT_THROW(run(c().flatten(0, 79, report())), std::invalid_argument);
 }
 
+// 紧急平仓只看保护价。平时的单笔冲击上限不能拦它：流动性变差的时候，正是最要平掉的时候。
+TEST_F(ClientTest, FlattenIgnoresTheImpactCap) {
+    chain.head().pool.liquidity = 916'498'391'925'937'366;  // 主网实测的
+    config.market.instruments[0].pool.max_impact = 100'000; // refdata 里的 0.001
+    chain.wallet(me).weth = Int("12500000000000000000");
+    config.max_funds = 30'000 * core::kMoneyOne;
+    execute(order(Side::Sell, 125'000));
+    EXPECT_EQ(result().reason, RejectReason::ImpactTooLarge); // 平时的单照样拦
+    EXPECT_TRUE(run(c().flatten(500'000, 77, report())));
+    const core::ExecReport r = result();
+    EXPECT_EQ(r.status, OrderStatus::Filled);
+    EXPECT_EQ(r.fill_qty, 125'000);
+
+    // 保护价以内卖不掉，还是不卖
+    chain.wallet(me).weth = Int("12500000000000000000");
+    chain.head().pool.liquidity /= 20;
+    EXPECT_TRUE(run(c().flatten(500'000, 78, report())));
+    EXPECT_NE(result().status, OrderStatus::Filled);
+    EXPECT_EQ(run(c().wallet()).position, 125'000);
+}
+
+// 仓位比一次能授权的多：分几次卖，调到返回 false 为止。
+TEST_F(ClientTest, FlattenSplitsAboveTheAllowanceCap) {
+    config.max_allowance_base = 1'500'000'000'000'000'000; // 1.5 WETH，手里有 2 个
+    EXPECT_TRUE(run(c().flatten(1'000'000, 77, report())));
+    EXPECT_EQ(result().fill_qty, 15'000);
+    EXPECT_TRUE(run(c().flatten(1'000'000, 78, report())));
+    EXPECT_EQ(result().fill_qty, 5'000);
+    EXPECT_FALSE(run(c().flatten(1'000'000, 79, report())));
+}
+
 // 紧急平仓不等别人的交易：抢同一个 nonce，谁先上链算谁的。
 TEST_F(ClientTest, FlattenCompetesWithTransactionInFlight) {
     chain.wallet(me).allowance[kUsdc] = chain.wallet(me).allowance[kWeth] = Int(1) << 70;
@@ -766,6 +1042,15 @@ TEST_F(ClientTest, SetupChecksTheChain) {
     config.market.instruments[0].pool.base_decimals = 18;
     fails("计价币的小数位");
     config = good;
+    config.market.instruments[0].pool.base_decimals = 17;
+    fails("基础币的小数位");
+    config = good;
+    config.quote = config.router;
+    fails("token1");
+    a.pool_factory = kRouter;
+    config = good;
+    fails("同一个工厂");
+    a.pool_factory = kFactory;
     config.router = config.quote;
     fails("没有合约");
     config = good;
@@ -797,6 +1082,40 @@ TEST_F(ClientTest, SecretsStayOutOfLogsAndFiles) {
         EXPECT_EQ(text.find(kKey.substr(2)), std::string::npos);
         EXPECT_EQ(text.find("secret-path-key"), std::string::npos);
     }
+}
+
+// 节点的报错里带着请求的地址：抛给 risk-guard 的异常里也不能有密钥，它多半会原样写进日志。
+TEST_F(ClientTest, SecretsStayOutOfExceptions) {
+    a.read_error = "unauthorized: /secret-path-key";
+    const auto what = [&](auto op) -> std::string {
+        try {
+            (void)run_sync(io, std::move(op));
+        } catch (const NodeError& e) {
+            return e.what();
+        }
+        return "没有报错";
+    };
+    for (const std::string& text :
+         {what(c().wallet()), what(c().check_setup()), what(c().flatten(500'000, 77, report()))}) {
+        EXPECT_NE(text.find("unauthorized"), std::string::npos) << text;
+        EXPECT_EQ(text.find("secret-path-key"), std::string::npos) << text;
+    }
+}
+
+// 节点说了 429，就在它要求的时间里不再问它。
+TEST_F(ClientTest, BacksOffAfterTooManyRequests) {
+    auto shared = std::make_shared<Shared>(config.nodes, config.calls_per_second);
+    Rpc rpc(io, tls, shared, 50);
+    const auto ask = [&] {
+        return run(rpc.post(R"([{"id":1,"method":"eth_chainId","params":[]}])", 1));
+    };
+    EXPECT_NO_THROW(ask());
+    a.rate_limited = true;
+    EXPECT_THROW(ask(), NodeError);
+    a.rate_limited = false;
+    const int before = a.requests;
+    EXPECT_THROW(ask(), NodeError);
+    EXPECT_EQ(a.requests, before);
 }
 
 TEST_F(ClientTest, RunSyncReturnsAndThrows) {

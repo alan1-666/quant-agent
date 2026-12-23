@@ -81,6 +81,9 @@ struct Header {
     std::int64_t base_fee{};
 };
 Header parse_header(Json v); // null（节点还没有这个块）抛 NodeError
+// 块的时间不可能比现在快这么多，快了就是节点给错了，抛 NodeError。放过它的话，
+// 一次错误的回答就能让 K 线提前收盘、让没过期的交易被当成过期。
+void check_not_ahead(const Header& h, std::int64_t now_ns);
 
 // ---- 池子 ----
 

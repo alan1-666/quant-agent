@@ -37,9 +37,10 @@ std::uint32_t fee_ppm(const Instrument& i) {
 }
 
 // 节点明确拒绝、而且说明这笔交易不可能在它那里排着队。别的报错（超时、内部错误）都算不知道。
+// 「nonce 太低」不在里面：nonce 是刚从链上读的，这时说它太低，最可能是我们自己这笔已经上链了
+// （服务商内部重试了一次，把第二次的报错给了我们）。交给 track 按哈希去查。
 bool refused(const std::string& error) {
-    for (const char* text :
-         {"insufficient funds", "less than block base fee", "intrinsic gas", "nonce too low"})
+    for (const char* text : {"insufficient funds", "less than block base fee", "intrinsic gas"})
         if (error.find(text) != std::string::npos)
             return true;
     return false;
@@ -136,15 +137,19 @@ struct Client::Impl {
         std::int64_t received_ns = 0; // 单调时钟
     };
     std::optional<Working> working;
-    // 链至少走到过这里：成交之后马上去问，碰上慢一拍的机器，会读到成交之前的余额和 nonce。
-    std::uint64_t min_block = 0, min_nonce = 0;
-    std::int64_t newest_s = 0; // 见过的最新的块的时间
+    // 成交之后马上去问，碰上慢一拍的机器，会读到成交之前的余额和 nonce。重启之后从流水里接上。
+    Floor floor;
 
-    // 落后的节点说的「没有」不可信。
-    void check_head(const Header& h) {
-        if (h.number < min_block || h.time_s + config.max_head_lag_s < newest_s)
-            throw NodeError("节点落后了");
-        newest_s = std::max(newest_s, h.time_s);
+    // 落后的节点说的「没有」不可信。时间只和本机的钟比，不和别的节点说过的比：
+    // 那样一个节点说错一次，后面正常的就全被当成落后了。
+    void check_head(const Header& h) const {
+        const std::int64_t now = core::utc_now_ns();
+        check_not_ahead(h, now);
+        if (h.number < floor.block)
+            throw NodeError("节点落后了，还没看见我们最近的一笔交易");
+        // 截止时间是按链头的时间算的，链头太旧，发出去就已经过期了，白花 gas
+        if (now / 1'000'000'000 - h.time_s > config.max_head_lag_s)
+            throw NodeError("链头太旧：节点落后，或者链停了");
     }
 
     static const std::string& key_of(const Config& c, std::uint32_t account_id) {
@@ -164,7 +169,8 @@ struct Client::Impl {
                   evm::to_hex(key.address().bytes) + ".jsonl"),
           rpc(io, tls,
               shared ? std::move(shared) : std::make_shared<Shared>(c.nodes, c.calls_per_second),
-              c.request_timeout_ms) {
+              c.request_timeout_ms),
+          floor(journal.floor()) {
         wipe(config); // 私钥只留在 key 里
         core::validate(instrument);
     }
@@ -198,11 +204,8 @@ struct Client::Impl {
         s.price = price_fixed(s.slot0.sqrt_price, instrument);
         s.wallet = wallet_of(s); // 大得离谱的余额在这里就溢出报错，算节点的错
         check_head(s.head);
-        if (s.nonce < min_nonce)
+        if (s.nonce < floor.nonce)
             throw NodeError("节点还没跟上我们最近的一笔交易");
-        // 截止时间是按链头的时间算的，链头太旧，发出去就已经过期了，白花 gas
-        if (core::utc_now_ns() / 1'000'000'000 - s.head.time_s > config.max_head_lag_s)
-            throw NodeError("链头太旧：节点落后，或者链停了");
         return s;
     }
 
@@ -295,7 +298,7 @@ struct Client::Impl {
         if (!journal.known(cl_id))
             return;
         try {
-            journal.end(cl_id, how);
+            journal.end(cl_id, how, floor);
         } catch (const JournalError& e) { // 之后的单都会被拒，见 execute
             rpc.log(e.what());
         }
@@ -377,11 +380,16 @@ struct Client::Impl {
     std::optional<Refused> quote_fee(const Pending& p, const State& s, Attempt& a) const {
         // 实际按当时的 base fee 收，这里只是上限，翻一倍留余量。受单笔 gas 费的上限约束
         const auto base_fee = static_cast<std::uint64_t>(s.head.base_fee);
-        a.max_fee = std::min(base_fee * 2, config.max_gas_fee_wei / p.gas_limit);
+        const std::uint64_t cap = config.max_gas_fee_wei / p.gas_limit;
+        a.max_fee = std::min(base_fee * 2, cap);
         a.tip = 1;
-        // 过期的那笔还占着这个 nonce：要比它出价高，节点才肯换
+        // 过期的那笔还占着这个 nonce：节点要是还留着它，得比它出价高才肯换。
+        // 但加到上限、加到付得起为止，不能再多：它多半早就被节点丢了，不能为了一笔死掉的交易
+        // 把钱包锁住。真还在、又没压过它，节点会说不收，这张单等到过期就是。
         if (const auto& old = journal.expired(); old && old->nonce == p.nonce) {
-            a.max_fee = std::max(a.max_fee, raised(old->attempts.back().max_fee));
+            const Int most = std::min(Int(std::min(raised(old->attempts.back().max_fee), cap)),
+                                      Int(s.eth / p.gas_limit));
+            a.max_fee = std::max(a.max_fee, static_cast<std::uint64_t>(most));
             a.tip = old->attempts.back().tip + 1;
         }
         if (a.max_fee < base_fee || a.max_fee < a.tip)
@@ -448,6 +456,8 @@ struct Client::Impl {
             Gone,    // nonce 被我们不认识的交易占了
         } kind{};
         Receipt receipt;
+        Money gas{};                // 花掉的 gas 费
+        std::optional<Fill> fill{}; // 兑换成功了，而且回执和订单对得上
     };
 
     // 一次查询的结果。
@@ -456,29 +466,58 @@ struct Client::Impl {
         Header head;
         std::uint64_t nonce{};
     };
-    Look parse_look(const std::string& body, const Pending& p) {
+    Look parse_look(const std::string& body, const std::vector<Call>& calls, const Pending& p) {
         const Replies r(body);
         Look k{.outcome = {}, .head = parse_header(r.at(1)), .nonce = hex_u64(r.at(2))};
-        check_head(k.head);
-        for (const auto& [id, reply] : r.all()) {
-            if (id < 10)
+        for (const Call& c : calls) {
+            if (c.method != "eth_getTransactionReceipt")
                 continue;
-            const Json v = r.at(id);
-            if (v.is_null())
-                continue;
-            Receipt receipt = parse_receipt(v, pool, key.address());
-            const bool ours = std::ranges::any_of(
-                p.attempts, [&](const Attempt& a) { return a.hash == receipt.hash; });
-            const bool old =
-                journal.expired() &&
-                std::ranges::any_of(journal.expired()->attempts,
-                                    [&](const Attempt& a) { return a.hash == receipt.hash; });
-            if (!ours && !old)
-                throw NodeError("节点给了别的交易的回执");
-            k.outcome =
-                Outcome{ours ? Outcome::Kind::Mined : Outcome::Kind::Dropped, std::move(receipt)};
+            const Json v = r.at(c.id); // 少了这一条是节点没答全，不能当成「还没有回执」
+            if (!v.is_null())
+                k.outcome = read_receipt(v, k.head, p);
         }
+        // 有回执是实打实的证据，谁给的都算；「没有」才要看这个节点是不是落后
+        if (!k.outcome)
+            check_head(k.head);
         return k;
+    }
+
+    // 金额在这里就换算好：数值离谱的算节点答错，换一个再问，不让它走到报成交那一步。
+    Outcome read_receipt(Json v, const Header& head, const Pending& p) const {
+        Outcome o{.kind = Outcome::Kind::Mined, .receipt = parse_receipt(v, pool, key.address())};
+        const auto& old = journal.expired();
+        auto same = [&](const Attempt& a) { return a.hash == o.receipt.hash; };
+        const Pending* of = &p;
+        auto a = std::ranges::find_if(p.attempts, same);
+        if (a == p.attempts.end()) {
+            if (!old || (a = std::ranges::find_if(old->attempts, same)) == old->attempts.end())
+                throw NodeError("节点给了别的交易的回执");
+            o.kind = Outcome::Kind::Dropped;
+            of = &*old;
+        }
+        if (o.receipt.block > head.number)
+            throw NodeError("回执里的块比链头还新");
+        if (o.receipt.gas_wei > Int(of->gas_limit) * a->max_fee)
+            throw NodeError("回执里的 gas 费比我们签的上限还高");
+        o.gas = gas_cost(instrument, o.receipt.gas_wei, p.pool_price);
+        if (o.kind == Outcome::Kind::Mined && o.receipt.success && !p.approve)
+            o.fill = fill_of(p.order, o.receipt);
+        return o;
+    }
+
+    // 回执里的兑换和订单对不上，返回空。
+    std::optional<Fill> fill_of(const OrderRequest& order, const Receipt& receipt) const {
+        if (receipt.swaps.size() != 1)
+            return std::nullopt;
+        const SwapEvent& s = receipt.swaps.front();
+        const bool buy = order.side == Side::Buy;
+        // 池子收进为正：买入时基础币是付出，计价币是收进
+        const __int128 out = buy ? s.amount0 : s.amount1, in = buy ? s.amount1 : s.amount0;
+        const auto paid = static_cast<unsigned __int128>(in);
+        const auto got = -static_cast<unsigned __int128>(out);
+        if (out >= 0 || in <= 0 || Int(buy ? got : paid) != base_units(instrument, order.qty))
+            return std::nullopt;
+        return settle(instrument, order.side, order.qty, Int(buy ? paid : got));
     }
 
     // 查到有结果为止。resend：卡住了要不要重发、提价。节点断了就一直等。
@@ -507,7 +546,7 @@ struct Client::Impl {
                 const std::string body =
                     co_await rpc.post(batch(calls), static_cast<int>(calls.size()));
                 try {
-                    look = parse_look(body, p);
+                    look = parse_look(body, calls, p);
                 } catch (...) {
                     rethrow_as_node_error();
                 }
@@ -519,21 +558,25 @@ struct Client::Impl {
                 continue;
             }
             if (look->outcome) {
-                min_block = std::max(min_block, look->outcome->receipt.block);
-                min_nonce = std::max(min_nonce, p.nonce + 1);
+                floor.block = std::max(floor.block, look->outcome->receipt.block);
+                floor.nonce = std::max(floor.nonce, p.nonce + 1);
                 co_return *look->outcome;
             }
             if (look->nonce > p.nonce) {
                 // 也可能只是回执还没建好索引
-                if (++gone >= sure)
-                    co_return Outcome{Outcome::Kind::Gone, {}};
+                if (++gone >= sure) {
+                    floor.nonce = std::max(floor.nonce, p.nonce + 1);
+                    co_return Outcome{.kind = Outcome::Kind::Gone, .receipt = {}};
+                }
                 rpc.next_node();
                 continue;
             }
             gone = 0;
-            if (look->head.time_s > static_cast<std::int64_t>(p.deadline_s)) {
+            // 链上的钟和本机的钟都过了才算。只凭节点说的，它快几秒就会把还能成交的说成过期
+            if (std::min(look->head.time_s, core::utc_now_ns() / 1'000'000'000) >
+                static_cast<std::int64_t>(p.deadline_s)) {
                 if (++late >= sure)
-                    co_return Outcome{Outcome::Kind::Expired, {}};
+                    co_return Outcome{.kind = Outcome::Kind::Expired, .receipt = {}};
                 rpc.next_node();
                 continue;
             }
@@ -627,14 +670,10 @@ struct Client::Impl {
                report);
     }
 
-    Money gas_of(const Pending& p, const Outcome& o) const {
-        return gas_cost(instrument, o.receipt.gas_wei, p.pool_price);
-    }
-
     // 兑换有结果了，或者授权没成，这张单到此为止。
     void conclude(const Pending& p, const Outcome& o, const Report& report) {
         const OrderRequest order = p.order;
-        const Money fee = p.carried + gas_of(p, o);
+        const Money fee = p.carried + o.gas;
         auto canceled = [&](Journal::End how) {
             finish(exec(order, OrderStatus::Canceled, RejectReason::None, fee), how, report);
         };
@@ -651,15 +690,7 @@ struct Client::Impl {
         if (!o.receipt.success || p.approve)
             return canceled(Journal::End::Canceled);
 
-        const bool buy = order.side == Side::Buy;
-        const Int want = base_units(instrument, order.qty);
-        const SwapEvent* s = o.receipt.swaps.size() == 1 ? &o.receipt.swaps.front() : nullptr;
-        // 池子收进为正：买入时基础币是付出，计价币是收进
-        const __int128 out = s ? (buy ? s->amount0 : s->amount1) : 0,
-                       in = s ? (buy ? s->amount1 : s->amount0) : 0;
-        const auto paid = static_cast<unsigned __int128>(in);
-        const auto got = -static_cast<unsigned __int128>(out);
-        if (out >= 0 || in <= 0 || Int(buy ? got : paid) != want) {
+        if (!o.fill) {
             // 合约保证不会这样。真发生了就不能猜一个成交出来：不报，核心会一直查不到，自己降级
             rpc.log("单 " + std::to_string(order.cl_id) + " 的回执和订单对不上，需要人工核对：" +
                     o.receipt.hash.hex());
@@ -667,9 +698,8 @@ struct Client::Impl {
             end(order.cl_id, Journal::End::Unclear);
             return;
         }
-        const Fill f = settle(instrument, order.side, order.qty, Int(buy ? paid : got));
-        core::Exec e = exec(order, OrderStatus::Filled, RejectReason::None, fee + f.pool_fee);
-        e.report.fill_price = f.price;
+        core::Exec e = exec(order, OrderStatus::Filled, RejectReason::None, fee + o.fill->pool_fee);
+        e.report.fill_price = o.fill->price;
         e.report.fill_qty = order.qty;
         finish(e, Journal::End::Filled, report);
     }
@@ -706,6 +736,10 @@ struct Client::Impl {
             return Refused{RejectReason::None, "这个地址有别人发的交易在途"};
         if (need > (buy ? s.quote : s.base))
             return Refused{RejectReason::InsufficientFunds, "余额不够"};
+        // 紧急平仓只靠最少收款兜底，由接下来的模拟按真实的池子判断。冲击上限不能拦它：
+        // 流动性变差、最该平掉的时候，正好是冲击最大的时候
+        if (compete)
+            return std::nullopt;
         const Quote q = quote_order(instrument, o, s.slot0.sqrt_price, s.liquidity);
         if (q.too_far)
             return Refused{RejectReason::ImpactTooLarge, "冲击超过上限"};
@@ -717,7 +751,7 @@ struct Client::Impl {
         return std::nullopt;
     }
 
-    // compete：地址上有别人发的交易在途也照发，抢同一个 nonce。只有紧急平仓才这样。
+    // compete：地址上有别人发的交易在途也照发，抢同一个 nonce；也不管冲击多大。只有紧急平仓才这样。
     asio::awaitable<void> execute(OrderRequest o, const Report& report, bool compete = false) {
         if (working)
             throw std::logic_error("上一张单还没做完");
@@ -753,8 +787,10 @@ struct Client::Impl {
                           .to = router,
                           .data = {},
                           .gas_limit = 0,
-                          .deadline_s =
-                              static_cast<std::uint64_t>(s.head.time_s + config.deadline_s),
+                          // 节点的钟快几秒，不能让截止时间也跟着往后放
+                          .deadline_s = static_cast<std::uint64_t>(
+                              std::min(s.head.time_s, core::utc_now_ns() / 1'000'000'000) +
+                              config.deadline_s),
                           .pool_price = s.price,
                           .carried = carried,
                           .attempts = {}};
@@ -793,8 +829,8 @@ struct Client::Impl {
                     conclude(p, *result, report);
                     co_return;
                 }
-                carried += gas_of(p, *result);
-                journal.approved(o.cl_id, carried);
+                carried += result->gas;
+                journal.approved(o.cl_id, carried, floor);
                 continue;
             } catch (const NodeError& e) { // 只会从「读」里冒出来，这时没有交易在途
                 broken = e.what();
@@ -855,15 +891,21 @@ asio::awaitable<bool> Client::flatten(std::int64_t band, std::uint64_t cl_id, Re
         throw std::invalid_argument("保护价的带宽必须在 (0, 1) 内");
     const Wallet w = co_await wallet();
     const Instrument& i = impl_->instrument;
+    const std::int64_t all = core::trunc_to_step(w.position, i.lot);
+    if (all == 0 || core::notional(w.price, i.price_exp, all, i.qty_exp) < i.min_notional)
+        co_return false;
+    // 一次最多授权这么多，再多的下一次卖
+    const std::uint64_t once =
+        std::min(impl_->config.max_allowance_base /
+                     static_cast<std::uint64_t>(core::pow10(i.pool.base_decimals - i.qty_exp)),
+                 static_cast<std::uint64_t>(all));
     OrderRequest o{.cl_id = cl_id,
                    .instrument_id = i.id,
                    .side = Side::Sell,
                    .kind = core::OrderKind::Ioc,
                    .price = 0,
-                   .qty = core::trunc_to_step(w.position, i.lot),
+                   .qty = core::trunc_to_step(static_cast<std::int64_t>(once), i.lot),
                    .reduce_only = true};
-    if (o.qty == 0 || core::notional(w.price, i.price_exp, o.qty, i.qty_exp) < i.min_notional)
-        co_return false;
     // 整个式子算完再向上取整，绝不低于带宽
     const __int128 exact = static_cast<__int128>(w.price) * (core::kMoneyOne - band);
     o.price = core::ceil_to_step(

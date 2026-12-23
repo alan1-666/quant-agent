@@ -198,6 +198,7 @@ struct FakeChain {
     std::string force_revert;      // 上链执行时强行回滚
     std::uint64_t min_tip = 0;     // 低于它的一直不打包
     std::optional<Address> frozen; // 这个地址的交易一直不打包
+    std::int64_t behind_s = 0;     // 链的时间比本机慢多少，留出往前跳的余地
 
     Block& head() { return blocks.rbegin()->second; }
     Wallet& wallet(const Address& a) { return head().wallets[a]; }
@@ -365,7 +366,7 @@ struct FakeChain {
         ++b.number;
         b.hash.clear();
         b.time_s = advance_s ? b.time_s + *advance_s
-                             : std::max(b.time_s, core::utc_now_ns() / 1'000'000'000);
+                             : std::max(b.time_s, core::utc_now_ns() / 1'000'000'000 - behind_s);
         for (bool more = true; more;) {
             more = false;
             // 同一个 nonce 的几笔里，出价高的先进
@@ -484,20 +485,29 @@ struct FakeChain {
 struct FakeNode {
     enum class Send : std::uint8_t {
         Normal,
-        LoseReply, // 收下了，但连接断了
-        Swallow,   // 没收下，连接也断了
+        LoseReply,   // 收下了，但连接断了
+        Swallow,     // 没收下，连接也断了
+        ServerError, // 收下了，但回的是 HTTP 500
+        SentTwice,   // 服务商自己重试了一次：第一次已经上链，回的是第二次的报错
     };
 
     FakeChain& chain;
-    bool down = false;     // 一律 HTTP 500
-    std::uint64_t lag = 0; // 落后几个块
+    bool down = false;                        // 一律 HTTP 500
+    bool rate_limited = false;                // 一律 HTTP 429
+    std::uint64_t lag = 0;                    // 落后几个块
+    std::int64_t ahead_s = 0;                 // 说的块时间快多少
+    std::string read_error;                   // 除了发交易，什么都报这个错
+    std::optional<std::uint64_t> stale_nonce; // nonce 停在这里
+    Address pool_factory = kFactory;
     Send send = Send::Normal;
-    std::string send_error; // 发交易时报这个错
-    bool hide_receipts = false;
+    std::string send_error;                                // 发交易时报这个错
+    bool hide_receipts = false;                            // 说还没有
+    bool omit_receipts = false;                            // 批量响应里干脆少了这几条
     std::function<void(const std::string& method)> before; // 每个调用执行之前
     std::map<std::string, int> count;                      // 每种调用来了几次
     int requests = 0;
     bool drop = false; // 这次请求不回答，直接断开
+    bool fail = false; // 这次请求照做，但回 HTTP 500
 
     explicit FakeNode(FakeChain& c) : chain(c) {}
 
@@ -519,12 +529,14 @@ struct FakeNode {
             if (params[0] != "latest" &&
                 int_of(params[0].get<std::string>()) > chain.head().number - lag)
                 return nullptr;
-            return chain.header(chain.at(block_of(params[0])));
+            FakeChain::Block b = chain.at(block_of(params[0]));
+            b.time_s += ahead_s;
+            return chain.header(b);
         }
         if (method == "eth_getTransactionCount") {
             const Address who = Address::parse(params[0].get<std::string>());
             FakeChain::Block b = chain.at(latest);
-            std::uint64_t n = b.wallets[who].nonce;
+            std::uint64_t n = stale_nonce.value_or(b.wallets[who].nonce);
             if (params[1] == "pending")
                 for (const Tx& t : chain.mempool)
                     if (t.from == who)
@@ -573,6 +585,11 @@ struct FakeNode {
                 throw std::runtime_error(send_error);
             const std::string hash = chain.submit(evm::from_hex(params[0].get<std::string>()));
             drop = send == Send::LoseReply;
+            fail = send == Send::ServerError;
+            if (send == Send::SentTwice) {
+                chain.mine();
+                chain.submit(evm::from_hex(params[0].get<std::string>()));
+            }
             return hash;
         }
         if (method == "eth_call" || method == "eth_estimateGas") {
@@ -593,7 +610,7 @@ struct FakeNode {
         throw std::runtime_error("the method " + method + " does not exist");
     }
 
-    static std::string view(FakeChain::Block& b, const Address& to, const Bytes& data) {
+    std::string view(FakeChain::Block& b, const Address& to, const Bytes& data) const {
         auto is = [&](std::string_view signature) {
             return std::ranges::equal(ByteView(data).subspan(0, 4), evm::selector(signature));
         };
@@ -619,7 +636,7 @@ struct FakeNode {
                        word_of(0).substr(2) + word_of(1).substr(2);
         }
         if ((to == kPool || to == kRouter) && is("factory()"))
-            return kFactory.word().hex();
+            return (to == kPool ? pool_factory : kFactory).word().hex();
         if (to == kWeth || to == kUsdc) {
             if (is("decimals()"))
                 return word_of(to == kWeth ? 18 : 6);
@@ -640,8 +657,12 @@ struct FakeNode {
             ++count[method];
             if (before)
                 before(method);
+            if (omit_receipts && method == "eth_getTransactionReceipt")
+                continue;
             json reply{{"jsonrpc", "2.0"}, {"id", call["id"]}};
             try {
+                if (!read_error.empty() && method != "eth_sendRawTransaction")
+                    throw std::runtime_error(read_error);
                 reply["result"] = one(method, call["params"]);
             } catch (const std::runtime_error& e) {
                 reply["error"] = {{"code", -32000}, {"message", e.what()}};
@@ -659,10 +680,15 @@ struct FakeNode {
             for (;;) {
                 http::request<http::string_body> req;
                 co_await http::async_read(s, buffer, req, net::asio::use_awaitable);
-                std::string text = down ? "oops" : handle(req.body());
+                std::string text = down || rate_limited ? "oops" : handle(req.body());
                 if (std::exchange(drop, false))
                     co_return;
-                text = std::string("HTTP/1.1 ") + (down ? "500 Error" : "200 OK") +
+                const bool error = std::exchange(fail, false) || down;
+                requests += rate_limited ? 1 : 0;
+                text = std::string("HTTP/1.1 ") +
+                       (rate_limited ? "429 Too Many Requests\r\nRetry-After: 60"
+                        : error      ? "500 Error"
+                                     : "200 OK") +
                        "\r\nContent-Length: " + std::to_string(text.size()) + "\r\n\r\n" + text;
                 co_await net::asio::async_write(s, net::asio::buffer(text),
                                                 net::asio::use_awaitable);

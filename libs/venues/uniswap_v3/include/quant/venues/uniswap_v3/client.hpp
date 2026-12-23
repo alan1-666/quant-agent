@@ -12,7 +12,8 @@
 //   Client client(io, tls, config, account_id);   // journal_dir 要和 trader 用的不是同一个
 //   run_sync(io, client.check_setup());
 //   Wallet w = run_sync(io, client.wallet());
-//   run_sync(io, client.flatten(500'000, my_id, print));   // 最多比现价差 0.5%
+//   while (run_sync(io, client.flatten(500'000, my_id++, print))) // 最多比现价差 0.5%
+//       ...;                                   // 按回报决定接着卖、放宽 band，还是报警
 //
 // 链上没有挂单，所以没有「撤掉全部挂单」。trader 可能有一笔在途：flatten 照样发，用的是同一个
 // nonce，两笔只有一笔能上链，不会重复卖。输了收到 NotFound，重新调一次就是。
@@ -76,7 +77,9 @@ public:
     // 做完一张单。返回时一定已经有了最终结果，并且报过了（唯一的例外：回执和订单对不上，
     // 不报，等人来看）。节点断了就一直等，直到查清楚。
     boost::asio::awaitable<void> execute(core::OrderRequest order, Report report);
-    // 把持仓全部卖掉，最低价是现价 × (1 − band)，band 是 10^-8。没有可卖的返回 false。
+    // 紧急平仓：卖掉持仓，最低价是现价 × (1 − band)，band 是 10^-8。没有可卖的返回 false。
+    // 只认 band，不受品种的单笔冲击上限约束。band 以内卖不掉就不卖（Rejected 或 Canceled），
+    // 要由调用方放宽。一次最多卖 max_allowance_base 那么多，所以要调到返回 false 为止。
     boost::asio::awaitable<bool> flatten(std::int64_t band, std::uint64_t cl_id, Report report);
 
     // 正在做这张单，而且还没签名：答应撤，之后会报 Canceled。否则返回 false。

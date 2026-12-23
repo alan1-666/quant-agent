@@ -1,5 +1,6 @@
 """真实事件的小夹具，和研究侧 bars.py 对它的计算结果。C++ 的结果要和这里逐字段相等。
 
+    export PYTHONPATH=.   # 在仓库根目录跑，要用到 research
     uv run python libs/venues/uniswap_v3/test/gen_bars.py fetch 起始块 结束块   # 联网，重新取夹具
     uv run python libs/venues/uniswap_v3/test/gen_bars.py                      # 离线，按夹具重算期望值
 

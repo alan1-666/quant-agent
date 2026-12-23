@@ -51,6 +51,8 @@ public:
     Rpc(asio::io_context& io, asio::ssl::context& tls, std::shared_ptr<Shared> shared,
         std::int64_t timeout_ms, int reserve = 0);
 
+    // 响应里的密钥一进来就抹掉（节点的报错可能引用请求的地址），所以后面的日志、异常、
+    // 录下来的原始帧里都不会有。
     // 从当前节点开始挨个试，都不行抛 NodeError。只能用来读，或者发重复了也没关系的东西。
     asio::awaitable<std::string> post(std::string body, int calls);
     // 只问当前节点一次，结果原样返回，由调用方分辨有没有发出去。
@@ -60,12 +62,12 @@ public:
     std::size_t node() const { return current_; }
     std::size_t size() const { return clients_.size(); }
     Stats& stats() { return shared_->stats; }
-    // 节点的报错里可能带着请求的地址，先把密钥抹掉再写到标准错误。连着几条一样的只写一次。
-    void log(std::string text);
-    std::string redact(std::string text) const;
-    void stop(); // 没完成的请求都以 operation_aborted 结束
+    void log(std::string text); // 写到标准错误。连着几条一样的只写一次
+    void stop();                // 没完成的请求都以 operation_aborted 结束
 
 private:
+    std::string redact(std::string text) const;
+
     std::shared_ptr<Shared> shared_;
     std::vector<std::unique_ptr<net::HttpClient>> clients_;
     std::chrono::milliseconds timeout_;

@@ -37,6 +37,11 @@ struct Pending {
     std::vector<Attempt> attempts; // 空：授权已经好了，兑换还没发
 };
 
+// 我们的交易上链之后，链至少走到了这里。比它旧的节点还没看见那笔交易，说的余额和 nonce 不能信。
+struct Floor {
+    std::uint64_t block{}, nonce{};
+};
+
 // 写不进去。只有这一种会在运行中发生，别的都在启动时。
 struct JournalError : std::runtime_error {
     using std::runtime_error::runtime_error;
@@ -61,8 +66,8 @@ public:
 
     // 都是写完并落盘才返回，失败抛 JournalError，这时什么都不能发。
     void sent(const Pending& p); // 记最后一次报价
-    void approved(std::uint64_t cl_id, core::Money carried);
-    void end(std::uint64_t cl_id, End how);
+    void approved(std::uint64_t cl_id, core::Money carried, const Floor& floor);
+    void end(std::uint64_t cl_id, End how, const Floor& floor);
 
     bool known(std::uint64_t cl_id) const { return orders_.contains(cl_id); }
     // 空：没见过，或者还没结束。
@@ -72,6 +77,7 @@ public:
     const std::optional<Pending>& open() const { return open_; }
     // 最近一笔过期的。它的 nonce 还空着，理论上还可能上链（然后回滚），下一笔会顶掉它。
     const std::optional<Pending>& expired() const { return expired_; }
+    const Floor& floor() const { return floor_; }
 
 private:
     void append(const std::string& line);
@@ -82,6 +88,7 @@ private:
     bool broken_ = false;
     std::unordered_map<std::uint64_t, std::optional<End>> orders_;
     std::optional<Pending> open_, expired_;
+    Floor floor_;
 };
 
 } // namespace quant::venues::uniswap_v3

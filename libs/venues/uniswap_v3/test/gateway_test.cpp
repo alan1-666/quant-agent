@@ -131,6 +131,15 @@ protected:
         });
     }
 
+    // 让整条链慢 3 分钟：测试里往前跳两分钟，也不会跑到「未来」去。
+    void lag_chain() {
+        for (auto& [number, block] : chain.blocks)
+            block.time_s -= 180;
+        chain.behind_s = 180;
+        from_ns -= 3 * kMinute;
+        config.market.bars_from_ns = from_ns;
+        config.max_head_lag_s = 400;
+    }
     void start() {
         gw = make_gateway(config);
         gw->start(sink);
@@ -177,6 +186,14 @@ protected:
             return last != x.rend() && last->state == s;
         });
     }
+    // 链上已经走完的分钟，K 线都给出来了。
+    [[nodiscard]] bool bars_reach_head() {
+        return run_until([&] {
+            const auto bars = all<core::Kline>();
+            return !bars.empty() &&
+                   bars.back().open_time_ns / kMinute == chain.head().time_s / 60 - 1;
+        });
+    }
     // 等一次快照的回答。
     core::AccountState snapshot(std::uint32_t account, std::uint64_t id) {
         send(GatewayCmd::Kind::Snapshot, account, {.cl_id = id});
@@ -208,9 +225,10 @@ protected:
 TEST_F(GatewayTest, MarketDataSurvivesOutage) {
     config.accounts.clear();
     config.journal_dir.clear();
+    lag_chain();
     start();
     EXPECT_EQ(gw->venue(), core::Venue::UniswapV3Arb);
-    ASSERT_TRUE(run_until([&] { return all<core::Kline>().size() >= 4; }));
+    ASSERT_TRUE(bars_reach_head());
     const auto first = all<MdStatus>();
     ASSERT_GE(first.size(), 2U);
     EXPECT_EQ(first[0].instrument_id, 0U); // 还没连上，先报不可用
@@ -220,15 +238,25 @@ TEST_F(GatewayTest, MarketDataSurvivesOutage) {
 
     node.down = true;
     ASSERT_TRUE(venue_is(MdStatus::State::Unavailable));
-    const std::size_t before = all<core::Kline>().size();
     chain.foreign_swap(false, 30); // 断线期间照样有成交、有新的一分钟
     chain.mine(60);
     chain.foreign_swap(true, 20);
     chain.mine(60);
     node.down = false;
     ASSERT_TRUE(venue_is(MdStatus::State::Ok));
-    ASSERT_TRUE(run_until([&] { return all<core::Kline>().size() >= before + 2; }));
-    expect_contiguous_bars(6);
+    ASSERT_TRUE(bars_reach_head());
+
+    for (auto& [number, block] : chain.blocks) // 处理过的块换了内容：自己从头对
+        block.fork = 1;
+    chain.foreign_swap(true, 15);
+    chain.mine(60);
+    ASSERT_TRUE(bars_reach_head());
+    ASSERT_TRUE(venue_is(MdStatus::State::Ok));
+    std::string metrics;
+    gw->write_metrics(metrics);
+    EXPECT_NE(metrics.find("quant_gateway_feed_resets_total{venue=\"uniswap_v3_arb\"} 1\n"),
+              std::string::npos);
+    expect_contiguous_bars(7);
     const auto bbos = all<core::Bbo>();
     EXPECT_TRUE(std::ranges::all_of(
         bbos, [](const core::Bbo& b) { return b.bid > 0 && b.bid == b.ask && b.bid_qty == 0; }));
@@ -243,21 +271,34 @@ TEST_F(GatewayTest, MarketDataSurvivesOutage) {
                  .confirmations = config.confirmations,
                  .log_chunk = config.log_chunk});
     std::vector<core::Msg> again;
-    for (const auto& [ts, frame] : sink.raw)
-        replay.on_frame(ts, frame, again);
-    std::vector<std::int64_t> closes, want;
+    int refused = 0;
+    for (const auto& [ts, frame] : sink.raw) {
+        try {
+            replay.on_frame(ts, frame, again);
+        } catch (const NodeError&) { // 当时也报过错的那些
+            ++refused;
+        }
+    }
+    EXPECT_GE(refused, 3);
+    EXPECT_EQ(replay.resets(), 1U);
+    const auto numbers = [](const core::Kline& k) {
+        return std::vector{k.recv_ts, k.open_time_ns, k.open,   k.high,
+                           k.low,     k.close,        k.volume, std::int64_t{k.backfill}};
+    };
+    std::vector<std::vector<std::int64_t>> bars, want;
     for (const core::Msg& m : again)
         if (const auto* k = std::get_if<core::Kline>(&m))
-            closes.push_back(k->close);
+            bars.push_back(numbers(*k));
     for (const core::Kline& k : all<core::Kline>())
-        want.push_back(k.close);
-    EXPECT_EQ(closes, want);
+        want.push_back(numbers(k));
+    EXPECT_EQ(bars, want);
 }
 
 // 主节点漏事件，换到备用节点接着走，不报错的 K 线，也不断。
 TEST_F(GatewayTest, FallsBackWhenANodeGivesInconsistentData) {
     config.accounts.clear();
     config.nodes.push_back(url(*spare_server));
+    lag_chain();
     start();
     ASSERT_TRUE(run_until([&] { return all<core::Kline>().size() >= 4; }));
     node.lag = 5'000; // 主节点忽然退回去很多
@@ -339,6 +380,74 @@ TEST_F(GatewayTest, CancelAndCancelAll) {
     chain.min_tip = 0;
     ASSERT_TRUE(reaches(21, OrderStatus::Filled));
     EXPECT_EQ(chain.wallet(one).nonce, 1U); // 链上只有一笔
+}
+
+// CancelAll 来的时候单子正在准备、还没签名：撤掉，什么都不发。
+TEST_F(GatewayTest, CancelAllStopsTheOrderBeingPrepared) {
+    start();
+    snapshot(1, 1);
+    node.before = [&](const std::string& method) {
+        if (method == "eth_estimateGas")
+            send(GatewayCmd::Kind::CancelAll, 1);
+    };
+    send(GatewayCmd::Kind::New, 1, order(25));
+    ASSERT_TRUE(reaches(25, OrderStatus::Canceled));
+    EXPECT_EQ(statuses(25).size(), 1U);
+    EXPECT_EQ(node.count["eth_sendRawTransaction"], 0);
+}
+
+// 排队排过了截止时间的单不再做：行情早就变了。
+TEST_F(GatewayTest, OrdersQueuedTooLongAreRejected) {
+    config.deadline_s = 2;
+    start();
+    snapshot(1, 1);
+    chain.min_tip = 1'000;
+    send(GatewayCmd::Kind::New, 1, order(26));
+    ASSERT_TRUE(reaches(26, OrderStatus::New));
+    node.down = true; // 前一张查不到结果，后一张只能排着
+    send(GatewayCmd::Kind::New, 1, order(27));
+    const auto queued = std::chrono::steady_clock::now();
+    ASSERT_TRUE(run_until([&] { return std::chrono::steady_clock::now() - queued > 2'100ms; }));
+    EXPECT_TRUE(statuses(27).empty());
+    chain.min_tip = 0;
+    node.down = false;
+    ASSERT_TRUE(run_until([&] { return !statuses(27).empty(); }));
+    EXPECT_EQ(statuses(27), std::vector{OrderStatus::Rejected});
+    EXPECT_LE(node.count["eth_sendRawTransaction"], 1);
+}
+
+// 链停了：行情报不可用，新单拒掉。链接着走，自己恢复。
+TEST_F(GatewayTest, HaltedChainIsUnavailable) {
+    config.max_head_lag_s = 2;
+    start();
+    ASSERT_TRUE(venue_is(MdStatus::State::Ok));
+    miner.cancel();
+    ASSERT_TRUE(venue_is(MdStatus::State::Unavailable));
+    send(GatewayCmd::Kind::New, 1, order(28));
+    ASSERT_TRUE(reaches(28, OrderStatus::Rejected));
+    EXPECT_EQ(node.count["eth_sendRawTransaction"], 0);
+    mine_soon();
+    ASSERT_TRUE(venue_is(MdStatus::State::Ok));
+}
+
+// 行情再忙，也不动用留给下单的 40 个名额：桶里 100 个、每秒补 100 个，
+// 它发出 n 个调用至少要过 (n − 60) ÷ 100 秒。
+TEST_F(GatewayTest, MarketDataLeavesQuotaForOrders) {
+    config.calls_per_second = 100;
+    config.log_chunk = 1; // 一次一个块，一直有得忙
+    const auto begin = std::chrono::steady_clock::now();
+    start();
+    const auto calls = [&] {
+        int n = 0;
+        for (const auto& [method, count] : node.count)
+            n += count;
+        return n;
+    };
+    for (int n = 80; n <= 160; n += 40) {
+        ASSERT_TRUE(run_until([&] { return calls() >= n; }));
+        const std::chrono::duration<double> spent = std::chrono::steady_clock::now() - begin;
+        EXPECT_GE(spent.count() * 100 + 60 + 1, calls());
+    }
 }
 
 // 一个账户卡住，不影响另一个。
@@ -454,6 +563,20 @@ TEST_F(GatewayTest, BadConfigThrows) {
     bad([](Config& c) { c.market.bars_from_ns = 0; });
     bad([](Config& c) { c.nodes.clear(); });
     bad([](Config& c) { c.nodes = {"http://example.com/key"}; }); // 密钥不能明文走外网
+    for (const char* node : {"https://example.com/rpc\n", "https://example.com/rpc ",
+                             "https://exa mple.com/x", "https://example.com?apikey=SECRETSECRET",
+                             "https://user@example.com/x", "ftp://example.com/", "https://", ""}) {
+        config = good;
+        config.nodes = {node};
+        try {
+            (void)make_gateway(config);
+            ADD_FAILURE() << "应当报错：" << node;
+        } catch (const std::invalid_argument& e) {
+            EXPECT_EQ(std::string(e.what()).find("SECRET"), std::string::npos) << e.what();
+        }
+    }
+    bad([](Config& c) { c.confirmations = 51; });
+    bad([](Config& c) { c.confirmations = -1; });
     bad([](Config& c) { c.pool = "0x12"; });
     bad([](Config& c) { c.accounts[1].account_id = 1; });
     bad([](Config& c) { c.accounts[1].private_key = c.accounts[0].private_key; });

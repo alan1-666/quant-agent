@@ -165,6 +165,12 @@ Header parse_header(Json v) {
     return h;
 }
 
+void check_not_ahead(const Header& h, std::int64_t now_ns) {
+    constexpr std::int64_t kMaxAheadS = 15; // 本机的钟和定序器的钟差不了这么多
+    if (h.time_s > now_ns / 1'000'000'000 + kMaxAheadS)
+        throw NodeError("块的时间比本机的钟还快：节点给错了，或者本机的钟不准");
+}
+
 // ---- 池子 ----
 
 Slot0 parse_slot0(Json v) {

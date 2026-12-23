@@ -35,6 +35,9 @@ enum Id : std::uint64_t {
 
 constexpr std::size_t kMaxHeaders = 50;    // 一批最多问几个区块头。公开节点一批 100 个会回 429
 constexpr std::uint64_t kStateDepth = 100; // 不存历史状态的节点只留最近一小段，再旧的不核对
+// 确认数要明显小于 kStateDepth：不然和合约状态的核对永远不会做，还会以为一直在追历史、不停地问
+constexpr std::int64_t kMaxConfirmations = 50;
+constexpr int kResetAfter = 3; // 连着这么多次对不上，就从头对
 constexpr std::int64_t kMaxMarginS = 30 * 86'400;
 constexpr std::int64_t kMaxGapS = 30 * 86'400; // 一段的时间跨度。再长一定是节点给错了
 constexpr std::int64_t kLocateSlackS = 600;    // 起点找到差 10 分钟以内就行，多拉的事件不多
@@ -174,14 +177,19 @@ struct Feed::Impl {
     std::optional<Header> lo, hi;
     std::uint64_t step = 0;
 
+    int bad = 0; // 连着几次对不上了
+    std::uint64_t resets = 0;
+
     explicit Impl(FeedConfig c)
         : config(std::move(c)), pool(Address::parse(config.pool)),
           sequence(config.instrument.id, config.bars_from_ns),
           chunk(static_cast<std::uint64_t>(config.log_chunk)) {
         core::validate(config.instrument);
         if (config.instrument.kind != core::Kind::Spot || config.bars_from_ns <= 0 ||
-            config.confirmations < 0 || config.log_chunk <= 0)
-            throw std::invalid_argument("池子行情的配置不合理：品种、起始时间、确认块数或分段大小");
+            config.confirmations < 0 || config.confirmations > kMaxConfirmations ||
+            config.log_chunk <= 0)
+            throw std::invalid_argument(
+                "池子行情的配置不合理：品种、起始时间、确认块数（0 到 50）或分段大小");
     }
 
     void restart() {
@@ -193,6 +201,12 @@ struct Feed::Impl {
         lo.reset();
         hi.reset();
         step = 0;
+    }
+    void start_over() {
+        restart();
+        head.reset(); // 见过的最新的块也可能是错的，留着它，后面正常的都会被当成落后
+        margin_s = 60;
+        ++resets;
     }
 
     // ---- 该问什么 ----
@@ -268,7 +282,7 @@ struct Feed::Impl {
         if (r.find(kLocate) && !at)
             on_located(parse_header(r.at(kLocate)));
         else if (r.find(kTo) && at && !staged)
-            stage(r);
+            stage(r, recv_ts);
         if (staged)
             commit();
         release(recv_ts, out);
@@ -276,6 +290,7 @@ struct Feed::Impl {
 
     void on_head(const Replies& r, std::int64_t recv_ts, std::vector<core::Msg>& out) {
         const Header h = parse_header(r.at(kHead));
+        check_not_ahead(h, recv_ts);
         const Slot0 now = parse_slot0(r.at(kHeadSlot0));
         const std::int64_t price = price_fixed(now.sqrt_price, config.instrument);
         // 一个地址后面常有好几台机器，差几个块是正常的，价格就不往回报了
@@ -315,11 +330,13 @@ struct Feed::Impl {
         }
     }
 
-    void stage(const Replies& r) {
+    void stage(const Replies& r, std::int64_t recv_ts) {
         const Header to = parse_header(r.at(kTo));
+        check_not_ahead(to, recv_ts); // 信了它，还没走完的分钟就会被收盘
         if (parse_header(r.at(kFrom)).hash != at->hash)
             throw NodeError("链回滚了：处理过的块换了内容");
-        if (to.number <= at->number || to.time_s < at->time_s || to.time_s - at->time_s > kMaxGapS)
+        if (to.number <= at->number || to.number > head->number || to.time_s < at->time_s ||
+            to.time_s - at->time_s > kMaxGapS)
             throw NodeError("节点给的块不是要的那个");
         if (const Reply* logs = r.find(kLogs); logs && !logs->ok()) {
             // 各家的说法不一样，都是「太多了」
@@ -444,14 +461,14 @@ Feed::Request Feed::request() const {
 void Feed::on_frame(std::int64_t recv_ts, std::string_view body, std::vector<core::Msg>& out) {
     try {
         impl_->on_frame(recv_ts, body, out);
+        impl_->bad = 0;
     } catch (...) {
+        if (++impl_->bad == kResetAfter) {
+            impl_->start_over();
+            impl_->bad = 0;
+        }
         rethrow_as_node_error();
     }
-}
-
-void Feed::reset() {
-    impl_->restart();
-    impl_->margin_s = 60;
 }
 
 bool Feed::busy() const {
@@ -465,6 +482,9 @@ bool Feed::busy() const {
 
 std::int64_t Feed::head_time_s() const {
     return impl_->head ? impl_->head->time_s : 0;
+}
+std::uint64_t Feed::resets() const {
+    return impl_->resets;
 }
 std::uint64_t Feed::conflicts() const {
     return impl_->sequence.conflicts();

@@ -31,6 +31,9 @@ Node parse_url(std::string_view url, std::int64_t calls_per_second) {
            // 桶要装得下行情最大的一批（不到 60 个）加上给下单留的
            .limiter = net::RateLimiter(std::max<std::int64_t>(calls_per_second, 100),
                                        calls_per_second, kSecond, core::mono_now_ns())};
+    // 空白和换行多半是从密钥文件里带进来的。现在不拦，要到发请求时才炸
+    if (std::ranges::any_of(url, [](char c) { return c <= ' ' || c > '~'; }))
+        throw bad();
     if (url.starts_with("https://")) {
         url.remove_prefix(8);
     } else if (url.starts_with("http://")) {
@@ -52,7 +55,8 @@ Node parse_url(std::string_view url, std::int64_t calls_per_second) {
             throw bad();
         url = url.substr(0, colon);
     }
-    if (url.empty() || url.find('@') != std::string_view::npos)
+    // 没有路径、直接跟着 ?key= 的写法也不收：那样密钥会被当成主机名的一部分
+    if (url.empty() || url.find_first_of("@?#") != std::string_view::npos)
         throw bad();
     n.endpoint.host = url;
     if (!n.endpoint.tls && url != "localhost" && url != "127.0.0.1")
@@ -130,6 +134,8 @@ asio::awaitable<net::HttpResponse> Rpc::post_once(std::string body, int calls) {
         throw boost::system::system_error(asio::error::operation_aborted);
     if (r.outcome == net::Outcome::Ok)
         limiter.on_response(r.status, r.header("Retry-After"), core::mono_now_ns());
+    r.body = redact(std::move(r.body));
+    r.error = redact(std::move(r.error));
     co_return r;
 }
 
@@ -167,7 +173,6 @@ std::string Rpc::redact(std::string text) const {
 }
 
 void Rpc::log(std::string text) {
-    text = redact(std::move(text));
     if (text == last_log_)
         return;
     std::fprintf(stderr, "uniswap_v3: %s\n", text.c_str());

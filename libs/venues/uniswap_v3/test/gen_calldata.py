@@ -1,4 +1,4 @@
-"""用 eth-abi 和 eth-account 编一批兑换交易，给 calls_test.cpp 逐字节对照。
+"""用 eth-abi 和 eth-account 编一批兑换交易，给 eth_test.cpp 逐字节对照。
 
 uv run --no-project --with eth-account==0.14.0 --with eth-abi==6.0.0 \
     python libs/venues/uniswap_v3/test/gen_calldata.py > libs/venues/uniswap_v3/test/calldata.txt

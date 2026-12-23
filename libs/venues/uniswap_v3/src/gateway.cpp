@@ -38,8 +38,7 @@ using core::RejectReason;
 namespace {
 
 constexpr std::int64_t kNs = 1'000'000'000;
-constexpr int kReserve = 40;   // 补历史时给下单留的名额，够查一次状态加上跟一会儿回执
-constexpr int kResetAfter = 3; // 行情连着这么多次对不上，就从头对
+constexpr int kReserve = 40; // 补历史时给下单留的名额，够查一次状态加上跟一会儿回执
 
 const Config& checked(const Config& c) {
     auto need = [](bool ok, const char* what) {
@@ -61,9 +60,7 @@ const Config& checked(const Config& c) {
     need(c.max_allowance_base > 0 && c.max_allowance_quote > 0 && c.max_gas_fee_wei > 0 &&
              c.max_gas_units > 0 && c.max_funds > 0,
          "各项限额都必须大于 0");
-    need(c.confirmations >= 0 && c.confirmations <= 1'000 && c.log_chunk > 0 &&
-             c.log_chunk <= 1'000'000,
-         "确认块数要在 0 到 1000 之间，分段大小在 1 到 100 万之间");
+    need(c.log_chunk > 0 && c.log_chunk <= 1'000'000, "分段大小要在 1 到 100 万之间");
     for (std::int64_t v : {c.poll_ms, c.request_timeout_ms, c.max_head_lag_s, c.deadline_s,
                            c.receipt_poll_ms, c.resend_after_ms})
         need(v > 0 && v <= 1'000'000'000, "各项时间都必须大于 0，也不能大得离谱");
@@ -278,16 +275,13 @@ private:
                 // 每个节点都问过一遍还是不行，才算场所不可用。post 失败时已经挨个试过了
                 if (!reached || bad >= static_cast<int>(rpc_.size()))
                     set_connected(false);
-                if (reached) {
+                if (reached)
                     rpc_.next_node();
-                    if (bad % kResetAfter == 0) {
-                        rpc_.log("行情连着对不上，从头重新对");
-                        feed_.reset();
-                        shared_->stats.resets.fetch_add(1, std::memory_order_relaxed);
-                    }
-                }
             }
             publish(out);
+            if (shared_->stats.resets.exchange(feed_.resets(), std::memory_order_relaxed) !=
+                feed_.resets())
+                rpc_.log("行情连着对不上，从头重新对");
             shared_->stats.conflicts.store(feed_.conflicts(), std::memory_order_relaxed);
             const std::int64_t left = config_.poll_ms - (core::mono_now_ns() - begin) / 1'000'000;
             if ((!ok || !feed_.busy()) && left > 0)

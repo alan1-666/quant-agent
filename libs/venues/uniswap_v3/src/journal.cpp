@@ -126,12 +126,21 @@ void Journal::sent(const Pending& p) {
                .dump());
 }
 
-void Journal::approved(std::uint64_t cl_id, core::Money carried) {
-    append(json{{"type", "approved"}, {"cl_id", cl_id}, {"carried", carried}}.dump());
+void Journal::approved(std::uint64_t cl_id, core::Money carried, const Floor& floor) {
+    append(json{{"type", "approved"},
+                {"cl_id", cl_id},
+                {"carried", carried},
+                {"min_block", floor.block},
+                {"min_nonce", floor.nonce}}
+               .dump());
 }
 
-void Journal::end(std::uint64_t cl_id, End how) {
-    append(json{{"type", "end"}, {"cl_id", cl_id}, {"how", kEnds.at(static_cast<std::size_t>(how))}}
+void Journal::end(std::uint64_t cl_id, End how, const Floor& floor) {
+    append(json{{"type", "end"},
+                {"cl_id", cl_id},
+                {"how", kEnds.at(static_cast<std::size_t>(how))},
+                {"min_block", floor.block},
+                {"min_nonce", floor.nonce}}
                .dump());
 }
 
@@ -173,9 +182,12 @@ void Journal::load(const std::string& line) {
     }
     if (!open_ || open_->order.cl_id != cl_id)
         throw std::runtime_error("结果对不上正在走的那张单");
+    const Floor floor{j.at("min_block").get<std::uint64_t>(),
+                      j.at("min_nonce").get<std::uint64_t>()};
     if (type == "approved") {
         open_->carried = j.at("carried").get<core::Money>();
         open_->attempts.clear();
+        floor_ = floor;
         return;
     }
     if (type != "end")
@@ -189,6 +201,7 @@ void Journal::load(const std::string& line) {
     if (end == End::Expired)
         expired_ = std::move(open_);
     open_.reset();
+    floor_ = floor;
 }
 
 } // namespace quant::venues::uniswap_v3

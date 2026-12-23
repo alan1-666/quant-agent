@@ -53,6 +53,28 @@ protected:
     }
     std::int64_t now_ns() { return chain.head().time_s * 1'000'000'000; }
     void step(Feed& f) { f.on_frame(now_ns(), node.handle(f.request().body), out); }
+    // 过去十分钟，每 10 秒一个块，K 线从五分钟前要起。
+    void ten_minutes() {
+        chain.genesis(kT0 - 600, kSqrtPrice);
+        chain.foreign_swap(true, 5);
+        for (int i = 0; i < 60; ++i)
+            chain.mine(10);
+    }
+    static constexpr std::int64_t kT0 = 1'800'000'000; // 整分钟
+    // 往前走一分钟，再过了确认数。
+    void next_minute(Feed& f) {
+        chain.mine(60);
+        for (int i = 0; i < 5; ++i) {
+            chain.mine(0);
+            catch_up(f);
+        }
+    }
+    static json& reply(json& doc, std::uint64_t id) {
+        for (json& x : doc)
+            if (x["id"] == id)
+                return x["result"];
+        throw std::runtime_error("没有这一条");
+    }
     // 一直问到没有东西可补。
     void catch_up(Feed& f) {
         int n = 0;
@@ -228,8 +250,10 @@ TEST_F(FeedTest, DetectsReorgAndMissedEvents) {
         b.fork = 1;
     chain.mine(1);
     step(f); // 这一次才知道有新块
-    expect_node_error(f, "回滚");
-    f.reset(); // 从头对：给过的不再给，内容一样就没有冲突
+    EXPECT_EQ(f.resets(), 0U);
+    for (int i = 0; i < 3; ++i)
+        expect_node_error(f, "回滚");
+    EXPECT_EQ(f.resets(), 1U); // 连着三次就从头对：给过的不再给，内容一样就没有冲突
     catch_up(f);
     EXPECT_EQ(bars().size(), before);
     EXPECT_EQ(f.conflicts(), 0U);
@@ -251,6 +275,110 @@ TEST_F(FeedTest, DetectsReorgAndMissedEvents) {
     }
     EXPECT_GT(bars().size(), before);
     EXPECT_EQ(f.conflicts(), 0U);
+}
+
+// 漏的是加流动性的事件：价格没变，只有流动性对不上，一样要发现。
+TEST_F(FeedTest, DetectsMissedMint) {
+    ten_minutes();
+    Feed f(config((kT0 - 300) * 1'000'000'000));
+    catch_up(f);
+    const std::int32_t tick = chain.head().pool.tick;
+    chain.mint(tick - 10, tick + 10, 1'000);
+    chain.logs.pop_back();
+    for (int i = 0; i < 4; ++i)
+        chain.mine(1);
+    step(f); // 这一次才知道有新块
+    expect_node_error(f, "漏了事件");
+}
+
+// 日志重复、不在要的范围里：整段不要。
+TEST_F(FeedTest, RefusesDuplicateOrStrayLogs) {
+    ten_minutes();
+    Feed f(config((kT0 - 300) * 1'000'000'000));
+    catch_up(f);
+    chain.foreign_swap(false, 50);
+    for (int i = 0; i < 5; ++i)
+        chain.mine(1);
+    step(f);
+    const std::string good = node.handle(f.request().body);
+    const auto fails = [&](auto change) {
+        json doc = json::parse(good);
+        change(reply(doc, 4));
+        try {
+            f.on_frame(now_ns(), doc.dump(), out);
+            ADD_FAILURE() << "应当报错";
+        } catch (const NodeError& e) {
+            EXPECT_NE(std::string(e.what()).find("重复"), std::string::npos) << e.what();
+        }
+    };
+    fails([](json& logs) { logs.push_back(logs[0]); });
+    fails([](json& logs) { // 处理过的块上的日志又给一遍
+        logs[0]["blockNumber"] = hex_of(10'000'001);
+    });
+    EXPECT_NO_THROW(f.on_frame(now_ns(), good, out));
+}
+
+// 一次离谱的块高，不能让后面正常的回答永远被当成落后。
+TEST_F(FeedTest, OneBadHeadDoesNotBrickTheFeed) {
+    ten_minutes();
+    Feed f(config((kT0 - 300) * 1'000'000'000));
+    catch_up(f);
+    const std::size_t before = bars().size();
+    json doc = json::parse(node.handle(f.request().body));
+    reply(doc, 1)["number"] = hex_of(chain.head().number + 1'000'000);
+    f.on_frame(now_ns(), doc.dump(), out); // 单看这一条，挑不出毛病
+    for (int i = 0; i < 3; ++i)
+        EXPECT_THROW(step(f), NodeError);
+    catch_up(f);
+    next_minute(f);
+    EXPECT_EQ(bars().size(), before + 2); // 接得上：刚才没收的一根，加上新的一分钟
+    EXPECT_EQ(f.conflicts(), 0U);
+}
+
+// 块的时间跑到了未来：信了它，没走完的分钟就会被提前收盘。
+TEST_F(FeedTest, RefusesBlocksFromTheFuture) {
+    ten_minutes();
+    Feed f(config((kT0 - 300) * 1'000'000'000));
+    catch_up(f);
+    const std::size_t before = bars().size();
+    for (int i = 0; i < 5; ++i)
+        chain.mine(1);
+    step(f);
+    const std::string good = node.handle(f.request().body);
+    for (std::uint64_t id : {1, 3}) { // 最新的块，和这次处理到的块
+        json doc = json::parse(good);
+        json& header = reply(doc, id);
+        header["timestamp"] = hex_of(static_cast<std::uint64_t>(chain.head().time_s) + 3'600);
+        EXPECT_THROW(f.on_frame(now_ns(), doc.dump(), out), NodeError) << id;
+    }
+    json doc = json::parse(good); // 处理到的块比最新的还新
+    reply(doc, 3)["number"] = hex_of(chain.head().number + 1'000'000);
+    EXPECT_THROW(f.on_frame(now_ns(), doc.dump(), out), NodeError);
+    catch_up(f);
+    EXPECT_EQ(bars().size(), before + 1);
+    next_minute(f);
+    EXPECT_EQ(bars().size(), before + 2);
+}
+
+// 收盘后 5 秒内给出的是实时的，晚了的是补的。
+TEST_F(FeedTest, MarksOnlyLateBarsAsBackfill) {
+    ten_minutes();
+    Feed f(config((kT0 - 300) * 1'000'000'000));
+    catch_up(f);
+    for (int i = 0; i < 5; ++i) {
+        chain.mine(i == 0 ? 1 : 0);
+        catch_up(f);
+    }
+    chain.mine(70); // 这一分钟的，等它过了 10 秒才给
+    for (int i = 0; i < 5; ++i) {
+        chain.mine(0);
+        catch_up(f);
+    }
+    std::vector<std::uint32_t> flags;
+    for (const core::Msg& m : out)
+        if (const auto* k = std::get_if<core::Kline>(&m))
+            flags.push_back(k->backfill);
+    EXPECT_EQ(flags, (std::vector<std::uint32_t>{1, 1, 1, 1, 0, 1}));
 }
 
 TEST_F(FeedTest, HalvesTheRangeWhenNodeLimitsLogs) {
@@ -296,6 +424,9 @@ TEST_F(FeedTest, RejectsBadAnswers) {
     EXPECT_THROW(f.on_frame(1, doc.dump(), out), NodeError);
     EXPECT_TRUE(out.empty());
     EXPECT_THROW(Feed(config(0)), std::invalid_argument);
+    FeedConfig deep = config(kMinute);
+    deep.confirmations = 51; // 太深了，和合约状态的核对就做不成
+    EXPECT_THROW(Feed{deep}, std::invalid_argument);
 }
 
 // 重新生成 fuzz/corpus/uniswap_parse（格式改了才需要）：

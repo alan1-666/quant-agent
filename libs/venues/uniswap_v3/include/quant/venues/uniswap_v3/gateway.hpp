@@ -40,7 +40,8 @@ struct Config {
     std::string journal_dir{};
 
     // 钱包的限额（libs/risk 的 wallet.hpp）。授权按代币的最小单位。
-    // 卖出一单的数量超过 max_allowance_base 会被拒，所以它要大于可能持有的数量，不然平不掉。
+    // 卖出一单的数量超过 max_allowance_base 会被拒，所以它要大于可能持有的数量。
+    // Client::flatten 会自己按它切成几次。
     std::uint64_t max_allowance_base = 18'000'000'000'000'000'000ULL; // 18 WETH，64 位几乎放满
     std::uint64_t max_allowance_quote = 20'000'000'000;               // 2 万 USDC
     std::uint64_t max_gas_fee_wei = 2'000'000'000'000'000; // 单笔最坏的 gas 费，0.002 ETH
@@ -49,12 +50,12 @@ struct Config {
     // 核心那边的 RealtimeLimits::max_funds 看不到 gas 用的 ETH，所以这里再查一遍。
     core::Money max_funds = 20'000 * core::kMoneyOne;
 
-    std::int64_t confirmations = 4;     // K 线只用落后链头这么多块的事件
+    std::int64_t confirmations = 4;     // K 线只用落后链头这么多块的事件，最多 50
     std::int64_t log_chunk = 20'000;    // 补历史时一次拉多少块，超过节点的限制会自动减半
     std::int64_t calls_per_second = 30; // 对每个节点的限频。补历史时下单和查单优先
     std::int64_t poll_ms = 1'000;
     std::int64_t request_timeout_ms = 10'000;
-    std::int64_t max_head_lag_s = 15; // 链头的时间比本机晚这么多，算节点落后或者链停了
+    std::int64_t max_head_lag_s = 15; // 链头的时间比本机慢这么多，算节点落后或者链停了
     std::int64_t deadline_s = 60;     // 交易的截止时间，按链上的时钟
     std::int64_t receipt_poll_ms = 250;
     std::int64_t resend_after_ms = 10'000; // 这么久没上链就提价重发
