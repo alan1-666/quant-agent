@@ -16,7 +16,6 @@ using venues::binance::test::Req;
 namespace {
 
 struct BinanceWorld : LiveWorld {
-    std::uint16_t port = 0; // 假交易所的。子进程里没有假交易所，只有这个端口
     explicit BinanceWorld(const fs::path& where = {}) : LiveWorld(where) {
         config["venues"][0] = {
             {"name", "binance_um"}, {"gateway", "binance"}, {"options", {{"network", "testnet"}}}};
@@ -25,9 +24,7 @@ struct BinanceWorld : LiveWorld {
              {"venue", "binance_um"},
              {"mode", "live"},
              {"gateway", {{"credentials_file", root / "binance.json"}, {"leverage", 5}}}}};
-        put(root / "binance.json",
-            json{{"api_key", "keyAAAA1111"}, {"secret", "secretAAAA1111"}}.dump());
-        fs::permissions(root / "binance.json", fs::perms::owner_read | fs::perms::owner_write);
+        secret("binance.json", {{"api_key", "keyAAAA1111"}, {"secret", "secretAAAA1111"}});
         factory = [this](const VenueSettings& s, venues::MarketConfig m,
                          const std::vector<LiveAccount>& live, const Clock&) {
             auto c = app::binance_config(s.options, std::move(m), live);
@@ -216,8 +213,7 @@ TEST_F(LiveBinance, KilledWithARestingOrder) {
     build(dir);
     w->keep = false;
     strategy(constant_strategy(0.5));
-    ::setenv("QUANT_TRADER_CHILD_PORT", std::to_string(ex->endpoint().port).c_str(), 1);
-    const pid_t child = start_child("LiveChild.Binance", dir);
+    const pid_t child = start_live_child("Binance", *w);
     w->until([&] { return open_order() != nullptr; }, "子进程挂单");
     ex->fill(*open_order(), 700);
     w->pump(std::chrono::milliseconds(200));
@@ -265,6 +261,5 @@ TEST(LiveChild, Binance) {
     if (!dir)
         GTEST_SKIP() << "只在 KilledWithARestingOrder 里用";
     BinanceWorld w(dir);
-    w.port = static_cast<std::uint16_t>(std::stoi(std::getenv("QUANT_TRADER_CHILD_PORT")));
     run_until_killed(w);
 }

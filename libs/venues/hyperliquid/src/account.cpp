@@ -241,7 +241,7 @@ AccountLink::Order* AccountLink::find(std::uint64_t cl_id) {
     return it == orders_.end() ? nullptr : &it->second;
 }
 
-void AccountLink::on_new(const OrderRequest& r) {
+void AccountLink::on_new(OrderRequest r) {
     const Instrument* in = ctx_.by_id(r.instrument_id);
     auto reject = [&](RejectReason reason, const char* why) {
         log("本地拒单 " + std::to_string(r.cl_id) + "：" + why);
@@ -251,8 +251,14 @@ void AccountLink::on_new(const OrderRequest& r) {
         return reject(RejectReason::UnknownInstrument, "没有这个品种");
     if (find(r.cl_id))
         return reject(RejectReason::DuplicateId, "订单号用过了");
-    if (r.price <= 0 || r.price % in->tick != 0 ||
-        r.price % price_tick(r.price, in->price_exp) != 0)
+    // 格子按这张单自己的价格现算。refdata 里的 tick 是生成那天的，价格跨过 10 的幂就不对了。
+    // IOC 的价格是保护价，不是报价：往里收到格子上，只会更严。拒掉的话，熔断以后仓位平不掉。
+    if (r.kind == OrderKind::Ioc && r.price > 0) {
+        const std::int64_t tick = price_tick(r.price, in->price_exp);
+        r.price = r.side == core::Side::Buy ? core::floor_to_step(r.price, tick)
+                                            : core::ceil_to_step(r.price, tick);
+    }
+    if (r.price <= 0 || r.price % price_tick(r.price, in->price_exp) != 0)
         return reject(RejectReason::BadPrice, "价格不合规则（最多 5 位有效数字，整数除外）");
     if (r.qty <= 0 || r.qty % in->lot != 0)
         return reject(RejectReason::BadQty, "数量不是最小单位的整数倍");

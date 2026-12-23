@@ -67,7 +67,7 @@ private:
     void on_frame(std::string_view frame);
     void resync();
 
-    void on_new(const core::OrderRequest& req);
+    void on_new(core::OrderRequest req);
     void submit(std::uint64_t cl_id);
     void on_placed(std::uint64_t cl_id, const Result<ExchangeReply>& r);
     void on_cancel(const core::OrderRequest& req);

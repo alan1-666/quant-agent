@@ -23,12 +23,18 @@ struct LiveWorld : World {
     boost::asio::executor_work_guard<boost::asio::io_context::executor_type> work{
         io.get_executor()};
     std::function<void()> feed = [] {}; // 推一轮行情，每 50 毫秒一次
+    std::uint16_t port = 0;             // 假交易所的。子进程里没有假交易所，只有这个端口
     Trader::Factory factory;
 
     explicit LiveWorld(const fs::path& where = {}) : World(core::utc_now_ns(), where) {
         config["history_minutes"] = 30;
         config["min_free_gb"] = 0;
         config["tick_ms"] = 50;
+    }
+
+    void secret(const char* name, const json& body) {
+        put(root / name, body.dump());
+        fs::permissions(root / name, fs::perms::owner_read | fs::perms::owner_write);
     }
 
     void start() {
@@ -109,10 +115,15 @@ struct LiveWorld : World {
 
 // 一直跑到被父进程杀掉。父进程自己没了就退出，不留孤儿。
 inline void run_until_killed(LiveWorld& w) {
+    w.port = static_cast<std::uint16_t>(std::stoi(std::getenv("QUANT_TRADER_CHILD_PORT")));
     w.start();
     const pid_t parent = ::getppid();
     while (::getppid() == parent)
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
+}
+inline pid_t start_live_child(const char* test, const LiveWorld& w) {
+    ::setenv("QUANT_TRADER_CHILD_PORT", std::to_string(w.port).c_str(), 1);
+    return start_child(std::string("LiveChild.") + test, w.root);
 }
 inline void kill_child(pid_t pid) {
     int status = 0;

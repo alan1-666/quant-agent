@@ -16,7 +16,7 @@
   "venues": [
     {"name": "binance_um", "gateway": "binance", "options": {"network": "mainnet"}, "cpu": -1},
     {"name": "hyperliquid", "gateway": "hyperliquid", "options": {"network": "mainnet"}, "history_minutes": 4900, "cpu": -1},
-    {"name": "uniswap_v3_arb", "gateway": "uniswap_v3", "history_minutes": 60, "cpu": -1}
+    {"name": "uniswap_v3_arb", "gateway": "uniswap_v3", "options": {"calls_per_second": 10}, "history_minutes": 60, "cpu": -1}
   ],
   "accounts": [
     {

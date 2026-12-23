@@ -47,6 +47,18 @@ inline std::int64_t now_ms() {
     return core::utc_now_ns() / 1'000'000;
 }
 
+inline json position(const std::string& coin, const std::string& size, const std::string& pnl,
+                     const std::string& margin = "cross") {
+    return {{"type", "oneWay"},
+            {"position",
+             {{"coin", coin},
+              {"szi", size},
+              {"leverage", {{"type", margin}, {"value", 3}}},
+              {"entryPx", "46000.12345678"},
+              {"liquidationPx", "31000.55"},
+              {"unrealizedPnl", pnl}}}};
+}
+
 class FakeExchange {
 public:
     struct Reply {
@@ -61,7 +73,27 @@ public:
         std::string equity = "1000.5", maint = "3.25";
         std::int64_t leverage = 3;
         std::string margin_type = "cross", mode = "disabled";
+        // 给了就按成交现算持仓和权益，不用上面写死的那几项：一开始的 BTC 持仓，5 位小数
+        std::optional<std::int64_t> book;
     };
+    static constexpr std::int64_t kMark = 463'675; // 就是 ctx 推的标记价格，1 位小数
+    std::int64_t held(const std::string& user) const {
+        std::int64_t n = *users.at(user).book;
+        for (const auto& f : users.at(user).fills)
+            n += (f["side"] == "B" ? 1 : -1) * *core::parse_fixed(f["sz"].get<std::string>(), 5);
+        return n;
+    }
+    // 一开始的钱是 equity，之后每笔成交按标记价格算盈亏，再减手续费。
+    core::Money money(const std::string& user) const {
+        core::Money m = *core::parse_fixed(users.at(user).equity, core::kMoneyExp);
+        for (const auto& f : users.at(user).fills) {
+            const std::int64_t px = *core::parse_fixed(f["px"].get<std::string>(), 1),
+                               n = *core::parse_fixed(f["sz"].get<std::string>(), 5);
+            m += (f["side"] == "B" ? kMark - px : px - kMark) * n * (core::kMoneyOne / 1'000'000) -
+                 *core::parse_fixed(f["fee"].get<std::string>(), core::kMoneyExp);
+        }
+        return m;
+    }
 
     explicit FakeExchange(asio::io_context& io)
         : io_(io), server(io, nullptr, [this](Stream& s, int) { return serve(s); }) {}
@@ -478,6 +510,17 @@ private:
                 .dump();
         if (type == "userRateLimit")
             return R"({"cumVlm":"5.0","nRequestsUsed":10,"nRequestsCap":10005,"nRequestsSurplus":0})";
+        if (type == "clearinghouseState" && u.book) {
+            json list = json::array();
+            if (const std::int64_t n = held(user); n != 0)
+                list.push_back(position("BTC", core::format_fixed(n, 5), "0.0"));
+            return json{{"marginSummary",
+                         {{"accountValue", core::format_fixed(money(user), core::kMoneyExp)}}},
+                        {"crossMaintenanceMarginUsed", "0.0"},
+                        {"assetPositions", list},
+                        {"time", now_ms()}}
+                .dump();
+        }
         if (type == "clearinghouseState")
             return json{{"marginSummary", {{"accountValue", u.equity}}},
                         {"crossMaintenanceMarginUsed", u.maint},
@@ -515,17 +558,5 @@ private:
 public:
     net::test::Server server;
 };
-
-inline json position(const std::string& coin, const std::string& size, const std::string& pnl,
-                     const std::string& margin = "cross") {
-    return {{"type", "oneWay"},
-            {"position",
-             {{"coin", coin},
-              {"szi", size},
-              {"leverage", {{"type", margin}, {"value", 3}}},
-              {"entryPx", "46000.12345678"},
-              {"liquidationPx", "31000.55"},
-              {"unrealizedPnl", pnl}}}};
-}
 
 } // namespace quant::venues::hyperliquid::test

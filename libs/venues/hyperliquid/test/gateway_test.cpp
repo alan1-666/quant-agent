@@ -860,6 +860,20 @@ TEST_F(HyperliquidGateway, CancelBeforeSentDropsOrder) {
     EXPECT_EQ(ex.count("order"), 0);
 }
 
+// 保护价算出来有 6 位有效数字。拒掉的话，熔断以后仓位就平不掉，所以往里收到合规的格子上。
+TEST_F(HyperliquidGateway, ProtectivePriceIsRoundedInward) {
+    start(config());
+    ASSERT_TRUE(wait_ok());
+    OrderRequest sell = request(1, OrderKind::Ioc, 100, 440'487);
+    sell.side = Side::Sell;
+    send(Cmd::New, sell);
+    ASSERT_TRUE(wait_status(1, Filled));
+    send(Cmd::New, request(2, OrderKind::Ioc, 100, 486'859));
+    ASSERT_TRUE(wait_status(2, Filled));
+    EXPECT_EQ((*ex.order(user, cloid_of(1)))["order"]["limitPx"], "44049"); // 最少收 44048.7
+    EXPECT_EQ((*ex.order(user, cloid_of(2)))["order"]["limitPx"], "48685"); // 最多付 48685.9
+}
+
 TEST_F(HyperliquidGateway, LocalRejects) {
     start(config());
     ASSERT_TRUE(wait_ok());
