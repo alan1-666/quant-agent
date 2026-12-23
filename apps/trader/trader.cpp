@@ -312,7 +312,9 @@ venues::Gateway& Trader::gateway_of(std::uint32_t account) {
 
 void Trader::process(const FromStrategy& in) {
     const std::int64_t started = mono_now_ns();
-    core_log_->input(in.msg); // 先写日志再处理：处理时崩了，日志里有害死它的那一条
+    // 先记再处理。这里只写进内存，手头的消息处理完、或者到了下一个 Tick 才写盘，
+    // 所以被杀或断电会少最后这一小段。
+    core_log_->input(in.msg);
     std::unique_ptr<const AccountSpec> given(in.spec);
     std::optional<AccountSpec> spec;
     if (given) {

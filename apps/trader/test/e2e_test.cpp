@@ -335,6 +335,45 @@ TEST(EndToEnd, OutageStopsOrdersAndMissesNoBar) {
     EXPECT_GT(last, to);
 }
 
+// 一个品种缺一根线：等够时间后照常调用，只是输入里没有它；都缺就跳过这一分钟。和回测同一个约定。
+TEST(EndToEnd, WaitsForLateBarsThenRunsWithoutTheMissingOne) {
+    World w;
+    const std::int64_t gap = kNoon + 3 * kMinuteNs, hole = kNoon + 5 * kMinuteNs;
+    w.before_start = [&](FakeGateway& g) {
+        g.drop_bar(2, gap);
+        g.drop_bar(1, hole);
+        g.drop_bar(2, hole);
+    };
+    w.strategy(3, 101, pair_strategy(), {1, 2});
+    w.start();
+    w.advance(8 * kMinuteNs);
+    w.stop();
+    std::map<std::int64_t, std::size_t> bars; // 收盘时刻 → 有几个品种
+    for (const auto& e : fs::directory_iterator(w.root / "state/inputs")) {
+        wasm::InputLogReader r(e.path());
+        while (r.next())
+            if (!r.is_boot()) {
+                wasm::layout::InputHeader h{};
+                std::memcpy(&h, r.input().data(), sizeof h);
+                bars[h.now_ns] = h.n_bars;
+            }
+    }
+    EXPECT_EQ(bars.at(gap), 2u);
+    EXPECT_EQ(bars.at(gap + kMinuteNs), 1u);
+    EXPECT_EQ(bars.at(gap + 2 * kMinuteNs), 2u);
+    EXPECT_FALSE(bars.contains(hole + kMinuteNs));
+    EXPECT_TRUE(bars.contains(hole + 2 * kMinuteNs));
+    // 真的等过：缺线的那一分钟，目标晚了 bar_wait 才出来
+    std::int64_t now = 0;
+    for (const auto& m : read_log(w.core_logs().at(0)))
+        if (auto* t = std::get_if<Tick>(&m))
+            now = t->now_ns;
+        else if (auto* t = std::get_if<TargetWeight>(&m); t && t->bar_close_ns == gap + kMinuteNs)
+            EXPECT_GE(now, t->bar_close_ns + w.load().bar_wait_ns);
+    expect_same_targets(w, pair_strategy());
+    w.check_replays();
+}
+
 // ---- 策略出错 ----
 
 TEST(EndToEnd, TrapStopsOnlyThatStrategyUntilAPersonResumesIt) {

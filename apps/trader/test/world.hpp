@@ -95,6 +95,22 @@ inline std::vector<std::uint8_t> constant_strategy(double weight, std::uint32_t 
     return wasmtime::wat2wasm(wat).unwrap();
 }
 
+// 同上，但是有品种 1 和 2，各给一个目标，不管这一分钟谁有线。
+inline std::vector<std::uint8_t> pair_strategy() {
+    return wasmtime::wat2wasm(R"((module (memory (export "memory") 1)
+        (data (i32.const 0) "\02\00\00\00\01\00\00\00\01\00\00\00\02\00\00\00\00\00\00\00\01\00\00\00\02\00\00\00")
+        (data (i32.const 512) "\02\00\00\00\00\00\00\00\01\00\00\00\00\00\00\00")
+        (data (i32.const 536) "\02\00\00\00\00\00\00\00")
+        (func (export "qs_spec") (result i32) i32.const 0)
+        (func (export "qs_input") (param i32) (result i32) i32.const 128)
+        (func (export "qs_panic_buf") (result i32) i32.const 64)
+        (func (export "qs_on_bar") (param i32) (result i32)
+            (f64.store (i32.const 528) (f64.const 0.25))
+            (f64.store (i32.const 544) (f64.const 0.25))
+            i32.const 512)))")
+        .unwrap();
+}
+
 // 现场生成的钥匙，不进仓库。
 struct SigningKey {
     std::shared_ptr<EVP_PKEY> key;

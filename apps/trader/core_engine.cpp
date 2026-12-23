@@ -167,7 +167,9 @@ ReplayResult replay_core(const Config& config, const std::string& rec, const std
     }
     r.tail_bytes = reader.size() - reader.offset();
 
-    std::istringstream then(read_all(stem(rec) + ".out")), now(r.output);
+    std::string before = read_all(stem(rec) + ".out");
+    before.resize(before.rfind('\n') + 1); // 被杀时可能只写了半行，那半行不算
+    std::istringstream then(before), now(r.output);
     for (std::uint64_t n = 1;; ++n) {
         std::string a, b;
         const bool have_a = static_cast<bool>(std::getline(then, a));
