@@ -1,0 +1,5 @@
+{
+ "payload": "{\"purpose\":\"quant-strategy-approval\",\"version\":1,\"sha256\":\"e76f4b219c3954a03390e17e729c01891ba67e2c57aabf68b9a2c019a8cd4435\",\"stage\":\"LIVE_SMALL\",\"strategy_id\":2,\"account_id\":7,\"max_capital\":50012345678,\"max_leverage_bp\":20000,\"issued_at_ns\":1800000000000000000,\"expires_at_ns\":1807776000000000000}",
+ "signature": "edf8e89fc700d5ff7dc1670b56a4b8cc857f14bb3a38da62eebda7154e8c34f613ff9c331cce49082d39e44655cfc146b27efd9465c052615ffa443f3c6ede0b",
+ "key_id": "73a78b14841aa075"
+}

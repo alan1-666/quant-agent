@@ -1,0 +1,14 @@
+{
+ "candidate_id": 11,
+ "strategy_id": 1,
+ "sha256": "e76f4b219c3954a03390e17e729c01891ba67e2c57aabf68b9a2c019a8cd4435",
+ "stage": "PAPER",
+ "account_id": 101,
+ "mode": "paper",
+ "capital": 1000000000000,
+ "leverage_bp": 10000,
+ "instruments": [
+  1,
+  2
+ ]
+}

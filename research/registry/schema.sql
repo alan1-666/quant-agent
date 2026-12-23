@@ -45,11 +45,11 @@ create table if not exists proposal (
     created timestamptz not null default now()
 );
 
--- 晋级门的结果。gate 1 打分，2 稳健性，3 锁箱，4 去重。env_sha256 是引擎、数据和门的规则的指纹。
+-- 晋级门的结果。gate 1 打分，2 稳健性，3 锁箱，4 去重，5 模拟盘。env_sha256 是引擎、数据和门的规则的指纹。
 -- 这两张表只给人看：MCP 服务没有读它们的工具，agent 看到锁箱结果就会照着调。
 create table if not exists gate_result (
     candidate_id bigint not null references candidate,
-    gate smallint not null check (gate between 1 and 4),
+    gate smallint not null check (gate between 1 and 5),
     env_sha256 text not null,
     passed boolean not null,
     detail jsonb not null,
@@ -63,4 +63,46 @@ create table if not exists lockbox_opening (
     candidate_id bigint not null references candidate,
     result jsonb not null,
     opened timestamptz not null default now()
+);
+
+-- 门 5 是后加的，老库里的约束只放行到 4。只在需要时改，免得每次启动都锁表。
+do $$ begin
+    if exists (select from pg_constraint where conrelid = 'gate_result'::regclass
+               and conname = 'gate_result_gate_check' and pg_get_constraintdef(oid) not like '%5%') then
+        alter table gate_result drop constraint gate_result_gate_check;
+        alter table gate_result add constraint gate_result_gate_check check (gate between 1 and 5);
+    end if;
+end $$;
+
+-- 阶段变更的历史：谁、为什么、什么时候。只追加。规则在 store.py 的 AUTO 和 HUMAN。
+create table if not exists stage_change (
+    id bigint generated always as identity primary key,
+    candidate_id bigint not null references candidate,
+    from_stage text not null,
+    to_stage text not null,
+    who text not null,
+    why text not null,
+    created timestamptz not null default now()
+);
+
+-- 候选在交易机上怎么跑模拟盘。进实盘以后用的账户和资金在签名里，不在这里；降级回来接着用这一行。
+create table if not exists deployment (
+    strategy_id integer generated always as identity primary key, -- 交易机上的策略号
+    candidate_id bigint not null unique references candidate,
+    paper_account_id integer unique check (paper_account_id > 0), -- 一个账户只给一个策略；下线后置空，让出来
+    capital bigint not null check (capital > 0),                  -- 10^-8
+    leverage_bp bigint not null check (leverage_bp > 0),          -- 万分之一，10000 = 1 倍
+    instruments jsonb not null,                                   -- 品种编号的数组
+    created timestamptz not null default now()
+);
+
+-- 人的批准（D15）。这里只是存放：交易机不信这张表，只信签名。
+create table if not exists approval (
+    id bigint generated always as identity primary key,
+    candidate_id bigint not null references candidate,
+    stage text not null check (stage in ('LIVE_SMALL', 'LIVE')),
+    payload text not null, -- 被签的原始字节（ASCII 的 JSON）
+    signature text not null,
+    key_id text not null,
+    created timestamptz not null default now()
 );
