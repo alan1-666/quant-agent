@@ -51,8 +51,9 @@ def inside() -> dict[str, str]:
     out |= {f"写 {p}": denied(lambda p=p: write(p)) for p in READ_ONLY}
     for name, family in {"IPv4": socket.AF_INET, "IPv6": socket.AF_INET6, "本机": socket.AF_UNIX}.items():  # fmt: skip
         out[f"建 {name} 套接字"] = denied(lambda f=family: socket.socket(f).close())
-    cards = [line.split(":")[0].strip() for line in open("/proc/net/dev").read().splitlines()[2:]]
-    out["看得到外面的网卡"] = "" if set(cards) <= {"lo"} else f"能看到 {cards}"
+    # 只看路由，不看网卡：有些内核会在新的网络空间里自动放几块没启用的隧道网卡
+    routes = open("/proc/net/route").read().splitlines()[1:]
+    out["有路由通到外面"] = f"有 {len(routes)} 条" if routes else ""
     allowed = {"HOME", "PATH", "CARGO_HOME", "RUSTUP_HOME", "USER", "LOGNAME", "SHELL", "PWD", "LANG", "INVOCATION_ID", "SYSTEMD_EXEC_PID", "MEMORY_PRESSURE_WATCH", "MEMORY_PRESSURE_WRITE", "LC_CTYPE"}  # fmt: skip
     extra = sorted(set(os.environ) - allowed)  # 只报名字，不报值
     out["带进来多余的环境变量"] = f"有 {extra}" if extra else ""

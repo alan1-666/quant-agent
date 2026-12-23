@@ -86,6 +86,7 @@ select c.id, c.created, c.status, c.stage, c.origin ->> 'model' as model, c.buil
            when f.gate = 2 then '不稳健'
            when f.gate = 3 then '锁箱'
            when f.gate = 4 then '重复'
+           when f.gate = 5 then '模拟盘'
        end as failure
 from candidate c
 left join lateral (select gate, detail from ops_gate_latest g
@@ -101,7 +102,7 @@ create view ops_gate as
 select n.gate, n.name, count(g.candidate_id) as tried, count(*) filter (where g.passed) as passed,
        count(*) filter (where g.passed)::numeric / nullif(count(g.candidate_id), 0) as pass_rate,
        t.cost_usd / nullif(count(*) filter (where g.passed and c.created >= t.since), 0) as cost_per_pass_usd
-from (values (1, '打分'), (2, '稳健性'), (3, '锁箱'), (4, '去重')) n (gate, name)
+from (values (1, '打分'), (2, '稳健性'), (3, '锁箱'), (4, '去重'), (5, '模拟盘')) n (gate, name)
 left join ops_gate_latest g using (gate)
 left join candidate c on c.id = g.candidate_id
 cross join (select min(created) as since, sum(cost_usd) as cost_usd from llm_usage) t

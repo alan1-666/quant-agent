@@ -158,9 +158,9 @@ def test_candidates_gates_and_proposals(conn):
     assert stops["锁箱"][1] == Decimal("0.1")
     # 门 1：old、good、weak 过，low、fuel 没过。记账之后的只有 good 和 weak，6 美元摊成 3
     rows = run(conn, "各道门的通过率，和平均花多少钱过一个")
-    assert [r[:4] for r in rows] == [(1, "打分", 5, 3), (2, "稳健性", 3, 2), (3, "锁箱", 2, 1), (4, "去重", 1, 1)]  # fmt: skip
-    assert [round(r[4], 4) for r in rows] == [Decimal("0.6"), Decimal("0.6667"), Decimal("0.5"), 1]
-    assert [r[5] for r in rows] == [3, 6, 6, 6]
+    assert [r[:4] for r in rows] == [(1, "打分", 5, 3), (2, "稳健性", 3, 2), (3, "锁箱", 2, 1), (4, "去重", 1, 1), (5, "模拟盘", 0, 0)]  # fmt: skip
+    assert [round(r[4], 4) for r in rows[:4]] == [Decimal("0.6"), Decimal("0.6667"), Decimal("0.5"), 1]
+    assert [r[5] for r in rows] == [3, 6, 6, 6, None]
 
     store.propose(conn, good, "赌动量")
     [(pid, _, cand, stage, score, why)] = run(conn, "提案")

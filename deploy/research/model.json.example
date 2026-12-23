@@ -2,7 +2,7 @@
   "provider": "<厂商名>",
   "id": "<模型名>",
   "baseUrl": "<OpenAI 兼容接口的地址>",
-  "apiKeyEnv": "LLM_API_KEY",
+  "apiKeyEnv": "QUANT_LLM_API_KEY",
   "cost": { "input": "<每百万 token 美元，填数字>", "output": "<填数字>", "cacheRead": "<填数字>", "cacheWrite": "<填数字>" },
   "contextWindow": "<填数字>",
   "maxTokens": 8000
