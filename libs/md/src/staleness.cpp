@@ -31,6 +31,11 @@ void Staleness::on_kline(std::uint32_t instrument_id, std::int64_t open_time_ns,
 
 void Staleness::set_connected(bool connected, std::int64_t now_ns,
                               std::vector<core::MdStatus>& out) {
+    // 断线前后的报价不能混着算：断开时盘口就不可信了，重连后要等到新报价才算正常，
+    // 哪怕断了不到 10 秒。只在变化时清，重复调用不影响。
+    if (connected != connected_)
+        for (auto& [id, in] : instruments_)
+            in.last_bbo_ns.reset();
     connected_ = connected;
     check(now_ns, out);
 }

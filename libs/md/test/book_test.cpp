@@ -76,6 +76,36 @@ TEST(LadderBook, RejectsWhatItCannotHold) {
     EXPECT_EQ(b.best(Side::Buy), (Level{LadderBook::kMaxSlots * 2 * kTick, 1}));
 }
 
+// 价格大步乱走，数组要朝两边反复扩、搬旧数据。用 std::map 当标准答案。
+TEST(LadderBook, MatchesTheMapWhileGrowingBothWays) {
+    std::mt19937 rng(5);
+    LadderBook ladder(kTick);
+    MapBook map;
+    std::int64_t mid = 1'000'000; // 单位是格
+    std::vector<Level> x, y;
+    for (int step = 0; step < 30'000; ++step) {
+        mid += static_cast<std::int64_t>(rng() % 601) - 300;
+        const Side side = rng() % 2 == 0 ? Side::Buy : Side::Sell;
+        Level l{(mid + static_cast<std::int64_t>(rng() % 401) - 200) * kTick,
+                static_cast<std::int64_t>(rng() % 1000)};
+        if (const auto best = map.best(side); best && rng() % 3 == 0)
+            l = {best->price, 0}; // 删掉最优档，要往后找下一个
+        ladder.set(side, l.price, l.qty);
+        map.set(side, l.price, l.qty);
+        for (Side s : {Side::Buy, Side::Sell}) {
+            ASSERT_EQ(ladder.best(s), map.best(s)) << step;
+            ASSERT_EQ(ladder.size(s), map.size(s)) << step;
+            if (step % 100 == 0) {
+                ladder.top(s, map.size(s), x);
+                map.top(s, map.size(s), y);
+                ASSERT_EQ(x, y) << step;
+            }
+        }
+    }
+    EXPECT_GT(map.size(Side::Buy), 1000u);
+    EXPECT_GT(map.size(Side::Sell), 1000u);
+}
+
 // ---- 同步 ----
 
 using SyncStates = BookSync<MapBook>::State;
@@ -134,6 +164,32 @@ TYPED_TEST(BookTest, SnapshotNewerThanEverythingWaitsForTheNextUpdate) {
     EXPECT_EQ(sync.on_update(Update{51, 60, 50, {}, {}}), S::NeedSnapshot);
 }
 
+// 重复请求了快照，后一份晚到：不能把好的盘口扔掉。
+TYPED_TEST(BookTest, SnapshotsThatAreNotNeededAreIgnored) {
+    using Sync = BookSync<TypeParam>;
+    using S = typename Sync::State;
+    Sync sync(make_book<TypeParam>());
+    const std::vector<Level> good{{1000, 5}}, other{{1000, 77}};
+    EXPECT_EQ(sync.on_snapshot({100, good, {}}), S::AwaitingUpdate);
+    // 95-99 已经包含在 100 里，丢掉了；再退回 98 的话，下一条就接不上了
+    EXPECT_EQ(sync.on_update(Update{95, 99, 94, {}, {}}), S::AwaitingUpdate);
+    EXPECT_EQ(sync.on_snapshot({98, other, {}}), S::AwaitingUpdate);
+    EXPECT_EQ(sync.on_update(Update{100, 110, 99, {{990, 6}}, {}}), S::Synced);
+    for (std::int64_t id : {105, 110, 115}) { // 比盘口旧、一样新、更新
+        EXPECT_EQ(sync.on_snapshot({id, other, {}}), S::Synced);
+        EXPECT_EQ(sync.book().best(Side::Buy), (Level{1000, 5}));
+    }
+    EXPECT_EQ(sync.on_update(Update{111, 120, 110, {{1000, 7}}, {}}), S::Synced);
+    EXPECT_EQ(sync.book().best(Side::Buy), (Level{1000, 7}));
+    EXPECT_EQ(sync.gaps(), 0u);
+    // 等第一条增量时来了更新的，换成新的
+    sync.reset();
+    EXPECT_EQ(sync.on_snapshot({200, good, {}}), S::AwaitingUpdate);
+    EXPECT_EQ(sync.on_snapshot({210, other, {}}), S::AwaitingUpdate);
+    EXPECT_EQ(sync.on_update(Update{206, 215, 205, {}, {}}), S::Synced);
+    EXPECT_EQ(sync.book().best(Side::Buy), (Level{1000, 77}));
+}
+
 TYPED_TEST(BookTest, SyncRejectsNonsense) {
     BookSync<TypeParam> sync(make_book<TypeParam>());
     const std::vector<Level> negative{{1000, -1}}, zero{{0, 1}};
@@ -180,8 +236,12 @@ TEST(BookSync, AllBooksMatchTheExchangeUnderLoss) {
     int synced_checks = 0, losses = 0;
     bool lost_last = false; // 刚丢了一条，下一条来之前盘口还不知道自己落后了
     for (int step = 0; step < 30'000; ++step) {
-        mid += (static_cast<std::int64_t>(rng() % 5) - 2) * kTick; // 价格慢慢走，数组要跟着扩
-        Update u{truth.last_id + 1, truth.last_id + 1 + rng() % 5, truth.last_id, {}, {}};
+        mid += (static_cast<std::int64_t>(rng() % 5) - 2) * kTick;
+        Update u{truth.last_id + 1,
+                 truth.last_id + 1 + static_cast<std::int64_t>(rng() % 5),
+                 truth.last_id,
+                 {},
+                 {}};
         truth.last_id = u.u;
         for (int i = 0; i < 8; ++i) {
             const auto away = static_cast<std::int64_t>(rng() % 60) + 1;

@@ -86,6 +86,8 @@ TEST_F(StalenessTest, KlineLaterThanFiveSecondsAfterCloseIsStale) {
     s.on_kline(9, kT0, kT0 + 65 * kSec, out);
     s.check(kT0 + 65 * kSec + 1, out);
     EXPECT_EQ(drain(out), "7:Stale");
+    s.on_kline(9, kT0 - kMinuteNs, kT0 + 66 * kSec, out); // 9 已经有新的一根，补来更早的不往回退
+    EXPECT_EQ(drain(out), "");
     s.on_bbo(7, kT0 + 66 * kSec, out); // 报价来了也没用，缺的是 K 线
     EXPECT_EQ(drain(out), "");
     s.on_kline(7, kT0 - kMinuteNs, kT0 + 67 * kSec, out); // 补来的是更早的一根
@@ -102,12 +104,29 @@ TEST_F(StalenessTest, KlineLaterThanFiveSecondsAfterCloseIsStale) {
 TEST_F(StalenessTest, DisconnectReportsVenueFirstAndRecoveryReportsItLast) {
     warm_up(kT0 + 30 * kSec);
     s.set_connected(false, kT0 + 32 * kSec, out);
-    EXPECT_EQ(drain(out), "0:Unavailable"); // 报价才 2 秒，品种本身还没陈旧
+    EXPECT_EQ(drain(out), "0:Unavailable 7:Stale 9:Stale"); // 断线前的报价一律作废
     s.set_connected(false, kT0 + 33 * kSec, out);
     EXPECT_EQ(drain(out), "");
-    // 断了 20 秒，中间没人调 check：场所报 Ok 之前，必须先把品种报成陈旧
-    s.set_connected(true, kT0 + 52 * kSec, out);
-    EXPECT_EQ(drain(out), "7:Stale 9:Stale 0:Ok");
+    // 断线时才处理到的旧报价
+    s.on_bbo(7, kT0 + 34 * kSec, out);
+    EXPECT_EQ(drain(out), "7:Ok");
+    // 场所报 Ok 之前，必须先把品种报成陈旧
+    s.set_connected(true, kT0 + 35 * kSec, out);
+    EXPECT_EQ(drain(out), "7:Stale 0:Ok");
+}
+
+// 断得再短，重连后也要等到新报价才算正常。
+TEST_F(StalenessTest, QuotesFromBeforeAShortDisconnectDoNotCount) {
+    warm_up(kT0 + 30 * kSec);
+    s.set_connected(false, kT0 + 32 * kSec, out);
+    s.set_connected(true, kT0 + 33 * kSec, out);
+    EXPECT_EQ(drain(out), "0:Unavailable 7:Stale 9:Stale 0:Ok");
+    s.check(kT0 + 34 * kSec, out);
+    EXPECT_EQ(drain(out), "");
+    s.on_bbo(7, kT0 + 34 * kSec, out);
+    EXPECT_EQ(drain(out), "7:Ok");
+    s.set_connected(true, kT0 + 35 * kSec, out); // 本来就连着，不作废
+    EXPECT_EQ(drain(out), "");
 }
 
 TEST_F(StalenessTest, UnknownInstrumentThrows) {

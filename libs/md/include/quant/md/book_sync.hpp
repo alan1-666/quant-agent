@@ -69,8 +69,13 @@ public:
         return state_;
     }
 
-    // 已经同步时收到快照也照做，等于重新对一遍。
+    // 用不上的快照直接忽略：已经同步时盘口靠连续的增量维护，不需要快照（比如重复请求了两次，
+    // 后一份晚到，往往比盘口还旧）；等第一条增量时，不比手里这份新的也不要，否则中间的增量
+    // 已经丢掉了，接不回来。想强制重新对一遍，先调 reset。
     State on_snapshot(const DepthSnapshot& s) {
+        if (state_ == State::Synced ||
+            (state_ == State::AwaitingUpdate && s.last_update_id <= last_id_))
+            return state_;
         book_.clear();
         set_all(core::Side::Buy, s.bids);
         set_all(core::Side::Sell, s.asks);
