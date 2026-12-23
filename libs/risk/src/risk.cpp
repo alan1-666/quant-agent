@@ -24,7 +24,7 @@ Verdict check(const Limits& lim, const Context& c, const OrderRequest& o) {
     bool reducing = is_reducing(c, o);
 
     // 1. 状态
-    if (c.state == CircuitState::Halted)
+    if (c.state == CircuitState::Halted || c.state == CircuitState::Unavailable)
         return Verdict::Halted;
     if (c.state != CircuitState::Active && !reducing)
         return Verdict::ReduceOnly;
@@ -38,7 +38,7 @@ Verdict check(const Limits& lim, const Context& c, const OrderRequest& o) {
     // 3. 行情
     if (c.mark_price <= 0)
         return Verdict::NoMarketData;
-    if (c.now_ns - c.market_ts_ns > lim.stale_after_ns && !reducing)
+    if ((c.stale || c.now_ns - c.market_ts_ns > lim.stale_after_ns) && !reducing)
         return Verdict::StaleMarketData;
 
     // 4. 单笔大小。减仓单也要查：防的是一张错单把整个盘口打穿。

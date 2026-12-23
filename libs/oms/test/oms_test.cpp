@@ -1,5 +1,12 @@
 #include "quant/oms/oms.hpp"
 
+#include <cstdint>
+#include <set>
+#include <span>
+#include <stdexcept>
+#include <utility>
+#include <vector>
+
 #include <gtest/gtest.h>
 
 #include "quant/sim/sim.hpp"
@@ -194,6 +201,24 @@ TEST(Sizing, OrdersLargerThanThePerOrderLimitAreSliced) {
     g.oms.on_equity(100'000 * kUsd);
     g.oms.on_target(1, -0.5, 0, g.out);
     EXPECT_EQ(g.only().order.qty, 120);
+}
+
+// 回测每分钟才看一次，看不出这个问题；实盘每秒看几次，切小的挂单不能每次都撤了重挂。
+TEST(Sizing, ASlicedPassiveOrderIsLeftToWork) {
+    auto cfg = config();
+    cfg.limits.instruments[1].max_order_qty = 60;
+    Fixture f(cfg);
+    f.oms.on_target(1, 0.5, 0, f.out); // 要 100，先挂 60
+    auto o = f.only().order;
+    EXPECT_EQ(o.qty, 60);
+    f.report(o, OrderStatus::New, 0);
+    for (int t = 1; t < 20; ++t)
+        f.oms.on_timer(t * kSec, f.out);
+    f.report(o, OrderStatus::PartiallyFilled, 19 * kSec, 10);
+    f.oms.on_timer(19 * kSec, f.out);
+    EXPECT_TRUE(f.take().empty());
+    f.oms.on_target(1, 0.2, 19 * kSec, f.out); // 只要 40 了，还差 30，挂着 50：太多
+    EXPECT_EQ(f.only().kind, Command::Kind::Cancel);
 }
 
 // ---- 先挂单后吃单 ----
@@ -512,6 +537,299 @@ TEST(Reports, UnexpectedOnesAreCountedAndIgnored) {
     f.report(o, OrderStatus::Rejected, 3, 0,
              RejectReason::UnknownOrder); // 撤一张已结束的单：正常，不计
     EXPECT_EQ(f.oms.counters().unexpected_reports, 2u);
+}
+
+// ---- 订单号 ----
+
+TEST(OrderId, StrategiesStartedInTheSameSecondNeverCollide) {
+    std::set<std::uint64_t> seen;
+    for (std::uint32_t strategy : {0u, 1u, 2u, 65'535u}) {
+        auto cfg = config();
+        cfg.strategy_id = strategy;
+        cfg.algo = Algo::Immediate;
+        cfg.retry_ns = 1;
+        cfg.rate_window_ns = 1;
+        Fixture f(cfg);
+        std::uint64_t last = 0;
+        for (int i = 0; i < 70'000; ++i) { // 超过 16 位序号的上限，要进位
+            f.oms.on_target(1, 0.5, i, f.out);
+            f.oms.on_timer(i, f.out);
+            auto o = f.only().order;
+            // 策略 0 用满 32 位序号，规则和以前一样；它不和别的策略放在一个进程里
+            if (strategy == 0)
+                ASSERT_EQ(o.cl_id, kIdBase | static_cast<std::uint64_t>(i + 1));
+            else
+                ASSERT_TRUE(seen.insert(o.cl_id).second);
+            ASSERT_GT(o.cl_id, last);
+            last = o.cl_id;
+            f.report(o, OrderStatus::Canceled, i);
+        }
+    }
+    auto cfg = config();
+    cfg.strategy_id = 65'536;
+    EXPECT_THROW(Fixture{cfg}, std::invalid_argument);
+}
+
+// ---- 几个 Oms 共用一家场所 ----
+
+TEST(Shared, VenueRateCountsEveryOmsTogether) {
+    auto cfg = config();
+    cfg.limits.venue_orders_per_window = 3;
+    Instrument info = btc();
+    quant::risk::OrderWindow venue(cfg.rate_window_ns);
+    std::vector<Command> out;
+    std::vector<Oms> all;
+    for (std::uint32_t s = 1; s <= 4; ++s) {
+        cfg.strategy_id = s;
+        all.emplace_back(std::span<const Instrument>{&info, 1}, cfg, nullptr, &venue);
+        all.back().on_market(1, 499'999, 500'001, 500'000, 0);
+        all.back().on_equity(10'000 * kUsd);
+        all.back().on_target(1, 0.5, 0, out);
+    }
+    EXPECT_EQ(out.size(), 3u); // 第 4 个自己一张都没发过，但场所的额度用完了
+    EXPECT_EQ(all[3].counters().last_risk_verdict, Verdict::VenueRate);
+    all[3].on_timer(kMin, out); // 窗口过去、冷却时间也过去之后就能发
+    EXPECT_EQ(out.back().kind, Command::Kind::New);
+}
+
+TEST(Shared, OneCircuitsObjectGovernsAll) {
+    quant::risk::Circuits circuits;
+    Instrument info = btc();
+    auto cfg = config();
+    std::vector<Command> out;
+    std::vector<Oms> all;
+    for (std::uint32_t s = 1; s <= 2; ++s) {
+        cfg.strategy_id = cfg.account_id = s;
+        all.emplace_back(std::span<const Instrument>{&info, 1}, cfg, &circuits);
+    }
+    all[0].escalate(CircuitState::Halted, 0, out); // 策略这一级，不影响另一个
+    EXPECT_EQ(all[0].state(), CircuitState::Halted);
+    EXPECT_EQ(all[1].state(), CircuitState::Active);
+    circuits.escalate(0, {.scope = quant::risk::Scope::All, .state = CircuitState::ReduceOnly}, 0);
+    EXPECT_EQ(all[0].state(), CircuitState::Halted);
+    EXPECT_EQ(all[1].state(), CircuitState::ReduceOnly);
+    all[0].resume();
+    EXPECT_EQ(all[0].state(), CircuitState::ReduceOnly); // 全局那一级还在
+}
+
+// ---- 只许减仓时怎么对待会加仓的目标（实盘的规则） ----
+
+namespace {
+Config clamped() {
+    auto c = config();
+    c.clamp_to_reduce = true;
+    return c;
+}
+} // namespace
+
+TEST(Clamp, AWorkingOrderThatWouldAddIsPulled) {
+    Fixture f(clamped());
+    f.oms.on_target(1, 0.5, 0, f.out);
+    auto o = f.only().order;
+    f.report(o, OrderStatus::New, 0);
+    f.oms.escalate(CircuitState::ReduceOnly, 1, f.out);
+    f.oms.on_timer(2, f.out);
+    EXPECT_EQ(f.only().kind, Command::Kind::Cancel);
+    f.report(o, OrderStatus::PartiallyFilled, 3, 30); // 撤单在路上时成交的，拦不住
+    f.report(o, OrderStatus::Canceled, 3);
+    f.oms.on_timer(10 * kMin, f.out);
+    EXPECT_TRUE(f.take().empty()); // 不会再加
+    EXPECT_EQ(f.oms.counters().risk_rejects, 0u);
+}
+
+TEST(Clamp, AFlipOnlyGoesToFlat) {
+    for (bool clamp : {true, false}) {
+        auto cfg = clamped();
+        cfg.clamp_to_reduce = clamp;
+        Fixture f(cfg);
+        f.oms.on_target(1, 0.5, 0, f.out);
+        f.report(f.only().order, OrderStatus::Filled, 0, 100);
+        f.oms.escalate(CircuitState::ReduceOnly, 1, f.out);
+        f.oms.on_target(1, -0.5, 2, f.out); // 从 +100 到 −100
+        if (!clamp) {                       // 回测保留的老行为：整张单被拒，多头一直留着
+            EXPECT_TRUE(f.take().empty());
+            continue;
+        }
+        auto o = f.only().order;
+        EXPECT_EQ(o.side, Side::Sell);
+        EXPECT_EQ(o.qty, 100); // 只平到 0
+        f.report(o, OrderStatus::Filled, 3, 100);
+        f.oms.on_timer(10 * kMin, f.out);
+        EXPECT_TRUE(f.take().empty());
+        f.oms.on_market(1, 499'999, 500'001, 500'000, 10 * kMin);
+        f.oms.resume(); // 恢复之后接着走到原来的目标
+        f.oms.on_timer(10 * kMin, f.out);
+        EXPECT_EQ(f.only().order.qty, 100);
+    }
+}
+
+TEST(Clamp, StaleMarketDataBehavesLikeReduceOnlyAndClearsByItself) {
+    Fixture f(clamped());
+    f.oms.on_target(1, 0.5, 0, f.out);
+    auto o = f.only().order;
+    f.report(o, OrderStatus::New, 0);
+    f.oms.on_md_status(1, MdStatus::State::Stale);
+    f.oms.on_timer(1, f.out);
+    EXPECT_EQ(f.only().kind, Command::Kind::Cancel); // 盘口都不可信了，会加仓的挂单不能留
+    f.report(o, OrderStatus::PartiallyFilled, 2, 40);
+    f.report(o, OrderStatus::Canceled, 2);
+    f.oms.on_target(1, 0.0, 3, f.out);
+    EXPECT_EQ(f.only().order.side, Side::Sell); // 减仓照走
+    EXPECT_EQ(f.oms.state(), CircuitState::Active);
+
+    Fixture g(clamped());
+    g.oms.on_md_status(1, MdStatus::State::Stale);
+    g.oms.on_md_status(0, MdStatus::State::Ok); // 场所好了，不等于这个品种好了
+    g.oms.on_target(1, 0.5, 0, g.out);
+    EXPECT_TRUE(g.take().empty());
+    g.oms.on_md_status(1, MdStatus::State::Ok);
+    g.oms.on_timer(1, g.out);
+    EXPECT_EQ(g.only().kind, Command::Kind::New);
+}
+
+// ---- 场所不可用 ----
+
+TEST(Unavailable, NothingIsSentUntilTheVenueIsBack) {
+    quant::risk::Circuits circuits;
+    Instrument info = btc();
+    auto cfg = clamped();
+    cfg.venue = Venue::BinanceUm;
+    Oms oms({&info, 1}, cfg, &circuits);
+    std::vector<Command> out;
+    oms.on_market(1, 499'999, 500'001, 500'000, 0);
+    oms.on_equity(10'000 * kUsd);
+    auto venue = [&](MdStatus::State s, std::int64_t now) {
+        circuits.on_md_status({.recv_ts = now, .venue = Venue::BinanceUm, .state = s});
+    };
+    oms.on_target(1, 0.5, 0, out);
+    ASSERT_EQ(out.size(), 1u);
+    auto o = out[0].order;
+    out.clear();
+    venue(MdStatus::State::Unavailable, 1 * kSec);
+    // 不下单、不撤单、不查单：没有回报也不算超时
+    oms.on_target(1, -0.5, 2 * kSec, out);
+    oms.escalate(CircuitState::Halted, 3 * kSec, out);
+    for (int t = 3; t < 300; ++t)
+        oms.on_timer(t * kSec, out);
+    EXPECT_TRUE(out.empty());
+    EXPECT_EQ(oms.counters().timeouts, 0u);
+
+    venue(MdStatus::State::Ok, 300 * kSec);
+    EXPECT_EQ(oms.state(), CircuitState::Halted); // 断线期间的人工停机还在
+    oms.on_timer(300 * kSec, out);
+    ASSERT_EQ(out.size(), 1u);
+    EXPECT_EQ(out[0].kind, Command::Kind::Query); // 马上去查那张没有回音的单
+    EXPECT_EQ(oms.oldest_unknown(300 * kSec).age_ns, 0);
+    out.clear();
+    ExecReport ack;
+    ack.cl_id = o.cl_id;
+    ack.instrument_id = 1;
+    ack.status = OrderStatus::New;
+    oms.on_report(ack, 301 * kSec, out);
+    oms.on_timer(301 * kSec, out);
+    ASSERT_EQ(out.size(), 1u);
+    EXPECT_EQ(out[0].kind, Command::Kind::Cancel); // 查到还挂着：停机状态下撤掉
+}
+
+// 只有一个品种不可用（交易所停了这个合约）：定时之外的两条路也不能发。
+TEST(Unavailable, ASingleInstrumentIsFrozenOnEveryPath) {
+    Fixture f(clamped());
+    f.oms.on_target(1, 0.5, 0, f.out);
+    auto o = f.only().order;
+    f.oms.on_md_status(1, MdStatus::State::Unavailable);
+    f.report(o, OrderStatus::PartiallyFilled, 1 * kSec, 40);
+    f.report(o, OrderStatus::Canceled, 1 * kSec); // 还差 60，平时会马上再挂一张
+    EXPECT_TRUE(f.take().empty());
+    f.oms.on_target(1, -0.5, 2 * kSec, f.out);
+    EXPECT_TRUE(f.take().empty());
+    f.oms.on_md_status(1, MdStatus::State::Ok);
+    f.oms.on_timer(3 * kSec, f.out);
+    EXPECT_EQ(f.only().order.side, Side::Sell);
+}
+
+TEST(Unavailable, ATargetReceivedDuringAnOutageDoesNotUndoAFlatten) {
+    quant::risk::Circuits circuits;
+    Instrument info = btc();
+    auto cfg = clamped();
+    cfg.venue = Venue::BinanceUm;
+    Oms oms({&info, 1}, cfg, &circuits);
+    std::vector<Command> out;
+    oms.on_market(1, 499'999, 500'001, 500'000, 0);
+    oms.on_equity(10'000 * kUsd);
+    oms.adopt(1, 100);
+    oms.escalate(CircuitState::Flatten, 0, out);
+    ASSERT_EQ(out.size(), 1u);
+    ExecReport r;
+    r.cl_id = out[0].order.cl_id;
+    r.instrument_id = 1;
+    r.side = Side::Sell;
+    r.status = OrderStatus::Canceled; // 平仓单没吃到
+    oms.on_report(r, 0, out);
+    out.clear();
+    auto venue = [&](MdStatus::State s) {
+        circuits.on_md_status({.recv_ts = 1, .venue = Venue::BinanceUm, .state = s});
+    };
+    venue(MdStatus::State::Unavailable);
+    oms.on_target(1, 0.25, 1, out); // 目标 50，看起来也是「减仓」
+    venue(MdStatus::State::Ok);
+    oms.on_timer(kMin, out);
+    ASSERT_EQ(out.size(), 1u);
+    EXPECT_EQ(out[0].order.qty, 100); // 仍然全部平掉
+}
+
+TEST(Unavailable, TimeSpentInAnOutageDoesNotAgeAnUnknownOrder) {
+    Fixture f;
+    f.oms.on_target(1, 0.5, 0, f.out);
+    f.oms.on_timer(5 * kSec, f.out); // 变成 Unknown
+    f.take();
+    EXPECT_EQ(f.oms.oldest_unknown(15 * kSec).age_ns, 10 * kSec);
+    f.oms.on_md_status(1, MdStatus::State::Unavailable);
+    f.oms.on_timer(100 * kSec, f.out);
+    EXPECT_TRUE(f.take().empty());
+    f.oms.on_md_status(1, MdStatus::State::Ok);
+    EXPECT_EQ(f.oms.oldest_unknown(103 * kSec).age_ns, 3 * kSec);
+}
+
+TEST(Timeout, TheQueryIsRepeatedUntilSomethingComesBack) {
+    Fixture f;
+    f.oms.on_target(1, 0.5, 0, f.out);
+    auto o = f.only().order;
+    for (int t : {5, 10, 15}) { // 查单的回答丢了：每隔一个超时再查一次
+        f.oms.on_timer(t * kSec - 1, f.out);
+        EXPECT_TRUE(f.take().empty());
+        f.oms.on_timer(t * kSec, f.out);
+        EXPECT_EQ(f.only().kind, Command::Kind::Query);
+    }
+    EXPECT_EQ(f.oms.counters().timeouts, 1u); // 还是同一张单
+    EXPECT_EQ(f.oms.oldest_unknown(15 * kSec).age_ns, 10 * kSec);
+    EXPECT_EQ(f.oms.oldest_unknown(15 * kSec).instrument_id, 1u);
+    f.report(o, OrderStatus::Filled, 16 * kSec, 100);
+    EXPECT_EQ(f.oms.oldest_unknown(17 * kSec).instrument_id, 0u);
+}
+
+TEST(Circuit, FlattenIgnoresTheRebalanceThreshold) {
+    auto cfg = config();
+    cfg.rebalance_threshold = 1'000 * kUsd;
+    Fixture f(cfg);
+    f.oms.adopt(1, 4); // 200 美元：低于再平衡阈值，高于最小名义 100
+    f.oms.on_target(1, 0.0, 0, f.out);
+    EXPECT_TRUE(f.take().empty());
+    f.oms.escalate(CircuitState::Flatten, 1, f.out);
+    EXPECT_EQ(f.only().order.qty, 4);
+}
+
+// ---- 接管持仓 ----
+
+TEST(Adopt, ReplacesPositionAndForgetsOrdersAndTargets) {
+    Fixture f;
+    f.oms.on_target(1, 0.5, 0, f.out);
+    f.take();
+    f.oms.adopt(1, -70);
+    EXPECT_EQ(f.oms.position(1), -70);
+    EXPECT_FALSE(f.oms.live_order_state(1));
+    f.oms.on_timer(10 * kMin, f.out);
+    EXPECT_TRUE(f.take().empty()); // 没有新目标就不动
+    EXPECT_THROW(f.oms.adopt(2, 1), std::invalid_argument);
 }
 
 // ---- 接上成交模型，端到端 ----

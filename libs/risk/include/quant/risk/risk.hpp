@@ -4,6 +4,7 @@
 // check 是纯函数：结果只取决于传进来的限额、当时的事实和订单本身，不读时间、不改状态。
 
 #include <cstdint>
+#include <deque>
 #include <unordered_map>
 
 #include "quant/core/order.hpp"
@@ -13,12 +14,15 @@ namespace quant::risk {
 
 using core::Money;
 
-// 熔断状态，越往后越严。降级自动，恢复只能人工。
+// 熔断状态，越往后越严。前四个降级自动、恢复只能人工；最后一个自动进出。
 enum class CircuitState : std::uint8_t {
     Active,
     ReduceOnly, // 只许减仓
     Halted,     // 撤掉所有挂单，不开新单
     Flatten,    // 撤单并立即平仓
+    // 场所连不上：什么都不发，撤单也不发，发了也不知道结果。排在 Flatten 后面，
+    // 因为这时平仓单同样发不出去；恢复后露出原来的状态，该平的接着平。
+    Unavailable,
 };
 
 // 一个订单同时落在几个范围（策略、子账户、交易所、全局）时，取最严的。
@@ -28,7 +32,7 @@ constexpr CircuitState strictest(CircuitState a, CircuitState b) {
 
 enum class Verdict : std::uint8_t {
     Ok,
-    Halted,          // 当前状态不许下单
+    Halted,          // 当前状态不许下单（停机，或场所不可用）
     ReduceOnly,      // 当前状态只许减仓，而这张单会加仓
     NotWhitelisted,  // 品种不在白名单里
     NoMarketData,    // 还没有标记价格
@@ -69,6 +73,7 @@ struct Context {
     CircuitState state{};
     std::int64_t mark_price{}; // raw；0 表示还没有
     std::int64_t market_ts_ns{};
+    bool stale{};                // 行情源自己说陈旧了，不等 stale_after_ns
     std::int64_t position{};     // 这个品种当前的持仓，带符号
     std::int64_t open_buy_qty{}; // 这个品种其他还活着的买单的未成交量
     std::int64_t open_sell_qty{};
@@ -77,6 +82,26 @@ struct Context {
     Money equity{};
     int strategy_orders_in_window{}; // 窗口内已经发出的订单数
     int venue_orders_in_window{};
+};
+
+// 最近一段时间发出的订单。几个 Oms 共用一家场所时共用一个，场所级的频率就是合起来数的。
+class OrderWindow {
+public:
+    explicit OrderWindow(std::int64_t length_ns) : length_ns_(length_ns) {}
+    void add(std::int64_t now_ns) { sent_.push_back(now_ns); }
+    int count(std::int64_t now_ns) {
+        while (!sent_.empty() && now_ns - sent_.front() >= length_ns_)
+            sent_.pop_front();
+        return static_cast<int>(sent_.size());
+    }
+    // 最早什么时候能腾出一个名额。先调过 count，过期的已经清掉。
+    std::int64_t next_expiry(std::int64_t now_ns) const {
+        return (sent_.empty() ? now_ns : sent_.front()) + length_ns_;
+    }
+
+private:
+    std::int64_t length_ns_;
+    std::deque<std::int64_t> sent_;
 };
 
 Verdict check(const Limits& limits, const Context& ctx, const core::OrderRequest& order);
