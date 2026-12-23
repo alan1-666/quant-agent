@@ -78,6 +78,9 @@ void use_example(World& w, const char* name) {
 TEST(TraderConfig, ExampleLoads) {
     World w;
     use_example(w, "trader.example.json");
+    // 样例要一克隆下来就能跑，所以品种表用它自己写的那一份，不能指着没入库的文件
+    const json example = json::parse(read_all(QUANT_REPO "/config/trader.example.json"));
+    w.config["refdata"] = std::string(QUANT_REPO "/") + example["refdata"].get<std::string>();
     const Config c = w.load();
     ASSERT_EQ(c.venues.size(), 3u);
     ASSERT_EQ(c.accounts.size(), 3u);
@@ -139,8 +142,18 @@ TEST(TraderCheck, LiveExampleAndItsMistakes) {
     bad("不是目录", [&] { w.config["state_dir"] = w.root / "hl.json"; });
     fs::create_directories(w.root / "readonly");
     fs::permissions(w.root / "readonly", fs::perms::owner_read | fs::perms::owner_exec);
-    if (::geteuid() != 0) // root 哪里都写得进去
+    if (::geteuid() != 0) { // root 哪里都写得进去
         bad("写不进去", [&] { w.config["record_dir"] = w.root / "readonly/record"; });
+        bad("写不进去",
+            [&] { w.config["venues"][2]["options"]["journal_dir"] = w.root / "readonly"; });
+        // 目录能写，里面的文件是别的用户留下的
+        for (const char* left : {"journal/uniswap_v3-42161-0x1.jsonl", "state/lock"}) {
+            put(w.root / left, "");
+            fs::permissions(w.root / left, fs::perms::none);
+            bad("用不了", [] {});
+            fs::remove_all(w.root / left);
+        }
+    }
     bad("history_minutes", [&] { w.config["venues"][1]["history_minutes"] = 20'000; });
     secret("uni.json", {{"private_key", "12"}});
     bad("uniswap_v3_arb", [] {});
@@ -148,8 +161,19 @@ TEST(TraderCheck, LiveExampleAndItsMistakes) {
     fs::permissions(w.root / "hl.json", fs::perms::group_read, fs::perm_options::add);
     bad("chmod 600", [] {});
     fs::permissions(w.root / "hl.json", fs::perms::group_read, fs::perm_options::remove);
-    put(w.root / "state/state.json", "{}"); // 存盘坏了，启动会失败，检查也要说出来
-    throws_with("", [&] { check(w.load(), now); });
+    // 存盘坏了，启动会失败，检查也要说出来
+    put(w.root / "state/loaded.json", "{坏");
+    bad("loaded.json 读不懂", [] {});
+    fs::remove(w.root / "state/loaded.json");
+    put(w.root / "state/paper-101.json", "{坏");
+    EXPECT_NO_THROW(check(w.load(), now)); // 这个账户现在是实盘，用不到它
+    bad("paper-101.json 用不了", [&] {
+        w.config["accounts"][0]["mode"] = "paper";
+        w.config["accounts"][0]["paper_cash"] = "10000";
+        w.config["accounts"][0].erase("gateway");
+    });
+    put(w.root / "state/state.json", "{}");
+    bad("熔断存盘", [] {});
 }
 
 TEST(TraderConfig, MistakesAreRefused) {
@@ -390,6 +414,7 @@ struct Paper : ::testing::Test, venues::EventSink {
                    ("quant_paper_" + std::to_string(::getpid()) + "_" +
                     ::testing::UnitTest::GetInstance()->current_test_info()->name());
     std::int64_t now = kNoon;
+    std::int64_t skew = 0; // 交易所的钟比本机快多少
     std::vector<Msg> events;
     std::vector<GatewayCmd> inner;
     Events told;
@@ -413,10 +438,12 @@ struct Paper : ::testing::Test, venues::EventSink {
     void on_event(const Msg& m) override { events.push_back(m); }
 
     void quote(std::int64_t bid, std::int64_t ask) {
-        feed->on_event(Bbo{.recv_ts = now, .instrument_id = 1, .bid = bid, .ask = ask});
+        feed->on_event(
+            Bbo{.exch_ts = now + skew, .recv_ts = now, .instrument_id = 1, .bid = bid, .ask = ask});
     }
     void funding(std::int64_t at, bool settled, std::int64_t mark) {
         Funding f;
+        f.exch_ts = now + skew;
         f.recv_ts = now;
         f.next_ns = at;
         f.instrument_id = 1;
@@ -545,6 +572,41 @@ TEST_F(Paper, FundingUsesThePositionAtSettlement) {
     funding(at + 40'000'000, true, 5'000'000);
     EXPECT_EQ(saved()["cash"].get<Money>(), before - 50'000'000);
     EXPECT_EQ(saved()["funding"], 50'000'000);
+}
+
+// 本机的钟比交易所慢：到点后的第一条消息已经在说再下一次了，而本机以为还没到。
+TEST_F(Paper, FundingIsNotMissedWhenOurClockIsSlow) {
+    for (const std::int64_t slow : {kSecondNs / 30, 2 * kSecondNs}) {
+        fs::remove(dir / "paper-101.json");
+        now = kNoon;
+        open();
+        skew = slow;
+        const std::int64_t at = kNoon + 4 * kHourNs;
+        funding(at, false, 5'000'000);
+        quote(5'000'000, 5'000'010);
+        send(GatewayCmd::Kind::New, order(1, Side::Buy, OrderKind::Ioc, 5'050'000, 100));
+        now = at - slow; // 交易所正好到点
+        funding(at + 8 * kHourNs, false, 5'000'000);
+        now = at + 50 * kSecondNs;
+        send(GatewayCmd::Kind::New, order(2, Side::Sell, OrderKind::Ioc, 4'950'000, 100, true));
+        const Money before = saved()["cash"];
+        now = at + 2 * kMinuteNs;
+        funding(at, true, 5'000'000);
+        EXPECT_EQ(saved()["cash"].get<Money>(), before - 50'000'000) << slow; // 0.5
+        EXPECT_EQ(saved()["settlements"][0]["next_ns"], at + 8 * kHourNs) << slow;
+
+        // 交易所到点以后、下一条资金费消息之前成交的，不算进这一次。预测值晚一步才换成下一次的也一样
+        const std::int64_t next = at + 8 * kHourNs;
+        now = next - slow;
+        quote(5'000'000, 5'000'010);
+        send(GatewayCmd::Kind::New, order(3, Side::Buy, OrderKind::Ioc, 5'050'000, 100));
+        funding(next, false, 5'000'000);
+        quote(5'000'000, 5'000'010);
+        const Money held_none = saved()["cash"];
+        now = next + kMinuteNs;
+        funding(next, true, 5'000'000);
+        EXPECT_EQ(saved()["cash"].get<Money>(), held_none) << slow;
+    }
 }
 
 // 进程停着的时候跨过了结算。

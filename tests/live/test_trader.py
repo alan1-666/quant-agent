@@ -101,6 +101,23 @@ def test_the_real_program_stops_on_sigterm_and_replays(tmp_path):
     assert replay.returncode == 0, replay.stderr
 
 
+def test_the_example_needs_nothing_outside_the_repository(tmp_path):
+    """刚克隆下来的仓库里没有 data/ 和 runs/，样例也要能用。"""
+    names = subprocess.run(
+        ["git", "ls-files", "config"], cwd=REPO, capture_output=True, text=True, check=True
+    ).stdout.split()
+    (tmp_path / "config").mkdir()
+    for name in names:
+        (tmp_path / name).write_bytes((REPO / name).read_bytes())
+    r = subprocess.run(
+        [TRADER, "--config", "config/trader.example.json", "--check"],
+        cwd=tmp_path, capture_output=True, text=True, timeout=60,
+    )  # fmt: skip
+    assert r.returncode == 0, r.stderr
+    assert r.stdout.count("，模拟，") == 3 and "实盘" not in r.stdout
+    assert [p.name for p in tmp_path.iterdir()] == ["config"]
+
+
 def test_check_and_exit_codes(tmp_path):
     """2 = 再起一次还是一样，systemd 靠它决定不反复拉起。"""
     path = write_config(tmp_path)

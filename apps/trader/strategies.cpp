@@ -22,6 +22,9 @@ constexpr std::int64_t kFundingWaitNs = 45 * kSecondNs;
 std::string scope_of(std::uint32_t strategy) {
     return scope_name(AdminCmd::Scope::Strategy, strategy);
 }
+std::string loaded_path(const std::string& state_dir) {
+    return state_dir + "/loaded.json";
+}
 } // namespace
 
 approval::Policy policy_of(const Config& config) {
@@ -53,20 +56,26 @@ void confirm(const Config& config, AccountSpec& spec, const backtest::StrategyHo
     oms::Desk({make_account(config, spec)});
 }
 
+std::vector<AccountSpec> load_orphans(const std::string& state_dir) {
+    const std::string path = loaded_path(state_dir);
+    std::vector<AccountSpec> out;
+    if (!std::filesystem::exists(path))
+        return out;
+    try {
+        for (const auto& j : json::parse(read_all(path)))
+            out.push_back(spec_from_json(j));
+    } catch (const std::exception& e) {
+        throw std::runtime_error(path + " 读不懂。它记着哪些账户可能还有持仓，先人工检查：" +
+                                 e.what());
+    }
+    return out;
+}
+
 Strategies::Strategies(const Config& config, Events& events, std::set<std::uint32_t> disabled,
                        Send send, std::function<void()> alive)
     : config_(config), events_(events), policy_(policy_of(config)), disabled_(std::move(disabled)),
-      send_(std::move(send)), alive_(std::move(alive)) {
+      send_(std::move(send)), alive_(std::move(alive)), orphans_(load_orphans(config_.state_dir)) {
     std::filesystem::create_directories(config_.state_dir + "/inputs");
-    if (std::filesystem::exists(loaded_path())) {
-        try {
-            for (const auto& j : json::parse(read_all(loaded_path())))
-                orphans_.push_back(spec_from_json(j));
-        } catch (const std::exception& e) {
-            throw std::runtime_error(
-                loaded_path() + " 读不懂。它记着哪些账户可能还有持仓，先人工检查：" + e.what());
-        }
-    }
 }
 
 Strategies::~Strategies() = default;
@@ -88,7 +97,7 @@ void Strategies::save_loaded() const {
     for (const auto& s : orphans_)
         list.push_back(to_json(s));
     try {
-        write_atomically(loaded_path(), list.dump(2) + "\n");
+        write_atomically(loaded_path(config_.state_dir), list.dump(2) + "\n");
     } catch (const std::exception& e) {
         fatal(kThread, e.what()); // 记不下来就不能开新账户：万一这时死了，仓位没人管
     }

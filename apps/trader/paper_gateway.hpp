@@ -44,6 +44,11 @@ public:
                  const std::vector<PaperAccount>& paper, std::set<std::uint32_t> live,
                  std::string dir, Clock clock, Events& events);
 
+    // 这个账户存在哪个文件里。
+    static std::string path_of(const std::string& dir, std::uint32_t account_id) {
+        return dir + "/paper-" + std::to_string(account_id) + ".json";
+    }
+
     core::Venue venue() const override { return inner_->venue(); }
     void start(venues::EventSink& sink) override;
     void stop() override { inner_->stop(); }
@@ -93,6 +98,7 @@ private:
     venues::EventSink* sink_ = nullptr;
     std::map<std::uint32_t, Account> accounts_;
     std::set<std::uint32_t> marked_; // 这次启动以来收到过价格的品种
+    std::int64_t venue_ns_ = 0;      // 最近一条行情里交易所的时间
 };
 
 } // namespace quant::trader

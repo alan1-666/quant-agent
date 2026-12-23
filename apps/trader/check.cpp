@@ -1,18 +1,15 @@
 #include "check.hpp"
 
-#include <cerrno>
 #include <cstdint>
 #include <exception>
 #include <filesystem>
 #include <map>
 #include <stdexcept>
 #include <string>
-#include <system_error>
 #include <vector>
 
-#include <unistd.h>
-
 #include "gateway_factory.hpp"
+#include "paper_gateway.hpp"
 #include "state.hpp"
 #include "strategies.hpp"
 
@@ -24,18 +21,6 @@ using core::kMoneyExp;
 using std::to_string;
 
 namespace {
-
-// 目录在就要能写；不在，启动时会自己建，那么最近的上一级要能写。
-void need_writable(const std::string& dir) {
-    fs::path p = fs::absolute(dir);
-    while (!fs::exists(p) && p.has_relative_path())
-        p = p.parent_path();
-    if (!fs::is_directory(p))
-        throw std::runtime_error(p.string() + " 不是目录");
-    if (::access(p.c_str(), W_OK | X_OK) != 0)
-        throw std::runtime_error(p.string() + " 写不进去：" +
-                                 std::system_category().message(errno));
-}
 
 std::string ids(const std::vector<std::uint32_t>& list) {
     std::string out;
@@ -49,14 +34,26 @@ std::string ids(const std::vector<std::uint32_t>& list) {
 std::string check(const Config& config, std::int64_t now) {
     std::string out;
     for (const auto& dir : {config.state_dir, config.record_dir, config.results_dir})
-        need_writable(dir);
+        need_writable_dir(dir);
+    // 用别的用户试跑过一次，锁文件就归了那个用户，目录能写也没用
+    if (const std::string lock = config.state_dir + "/lock"; fs::exists(lock))
+        need_writable_file(lock);
     load_state(config.state_dir + "/state.json");
+    load_orphans(config.state_dir);
 
     for (const VenueSettings& v : config.venues) {
         const std::string name(core::to_string(v.venue));
         const auto market = config.market_of(v, now);
+        std::vector<PaperAccount> paper; // 只查已经有存盘的：没有的，构造时会新建一份
+        for (const auto& [id, a] : config.accounts)
+            if (a.venue == v.venue && a.mode == approval::Mode::Paper &&
+                fs::exists(PaperGateway::path_of(config.state_dir, id)))
+                paper.push_back({id, a.paper_cash});
         try {
             check_gateway(v, market, live_accounts(config, v.venue));
+            Events ignored;
+            PaperGateway(nullptr, market.instruments, paper, {}, config.state_dir, core::utc_now_ns,
+                         ignored);
         } catch (const std::exception& e) {
             throw std::invalid_argument("场所 " + name + "：" + e.what());
         }

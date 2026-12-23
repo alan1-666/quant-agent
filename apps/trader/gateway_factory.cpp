@@ -34,8 +34,13 @@ void check_gateway(const VenueSettings& settings, venues::MarketConfig market,
         } catch (const std::exception& e) {
             app::bad_config("账户 " + std::to_string(a.account_id) + " 的凭证文件", e.what());
         }
-    if (!c.accounts.empty() && !std::filesystem::is_directory(c.journal_dir))
-        app::bad_config("journal_dir", c.journal_dir + " 不是目录，要先建好");
+    if (!c.accounts.empty()) {
+        if (!std::filesystem::is_directory(c.journal_dir))
+            app::bad_config("journal_dir", c.journal_dir + " 不是目录，要先建好");
+        need_writable_dir(c.journal_dir);
+        for (const auto& f : std::filesystem::directory_iterator(c.journal_dir))
+            need_writable_file(f.path().string());
+    }
     make_gateway(settings, std::move(market), {}, core::utc_now_ns);
 }
 

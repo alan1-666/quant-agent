@@ -203,6 +203,11 @@ private:
     std::vector<Event> list_;
 };
 
+// 部署前的检查用。目录要能往里写；不在的话启动时会自己建，那么最近的上一级要能写。
+// 已经有的文件要能读能写。不行就抛 std::runtime_error。
+void need_writable_dir(const std::string& dir);
+void need_writable_file(const std::string& path);
+
 // 正在运行的这个程序文件的 sha256。两次运行这个值相同，就一定是同一份代码。
 std::string build_hash();
 

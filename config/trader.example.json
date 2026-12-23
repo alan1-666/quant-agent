@@ -1,5 +1,5 @@
 {
-  "refdata": "data/refdata.json",
+  "refdata": "config/trader.refdata.example.json",
   "strategies_dir": "runs/trader/strategies",
   "state_dir": "runs/trader/state",
   "record_dir": "runs/trader/record",
