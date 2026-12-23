@@ -42,15 +42,17 @@ CAPITAL = 10_000 * 10**8
 BOOT = START_NS - 60 * 10**9
 
 
-def missing() -> list[str]:
+def missing() -> str:
+    if programs := [p.name for p in (CFG.backtest_bin, TRADER, WASM) if not p.exists()]:
+        return f"先编好 build/release：没有 {'、'.join(programs)}"
     bars = DATA / "binance_um/BTCUSDT/bars"
-    out = [str(p) for p in (CFG.backtest_bin, TRADER, WASM, CFG.refdata, bars) if not p.exists()]
-    if not out and not colfile.read_dataset(bars)["open_time_ns"][-1] > NOW:
-        out = [f"{bars} 里 {START:%Y-%m} 的行情"]
-    return out
+    if not CFG.refdata.exists() or not bars.exists():
+        return "本机没有行情"
+    last = colfile.read_dataset(bars)["open_time_ns"][-1]
+    return "" if last > NOW else f"本机的行情不到 {START:%Y-%m} 底"
 
 
-pytestmark = pytest.mark.skipif(bool(missing()), reason=f"缺 {'、'.join(missing())}")
+pytestmark = pytest.mark.skipif(bool(missing()), reason=missing())
 
 
 def run(params: dict, out: Path) -> dict:
