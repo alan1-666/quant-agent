@@ -68,7 +68,8 @@ class WsClient {
 public:
     // 构造完就开始连。三个回调都要给，不给抛 std::invalid_argument。
     // 回调不会在构造函数里触发；回调里可以调 send、stop、析构这个客户端；
-    // 回调抛的异常会从 io_context::run 抛出来。
+    // 回调抛的异常会从 io_context::run 抛出来。连接不受影响，接住之后继续 run，后面的消息
+    // 照样来；抛异常的那条消息不会再给一遍。
     WsClient(boost::asio::io_context& io, boost::asio::ssl::context& tls, WsConfig config,
              WsHandlers handlers);
     // 直接断开，不再有任何回调。
@@ -81,6 +82,7 @@ public:
     [[nodiscard]] bool send(std::uint32_t conn, std::string text);
 
     // 断开并不再重连。还在的连接在返回之前各收到一次 on_close，之后不会再有回调。可以重复调。
+    // on_close 抛了异常也会先关完，再从 stop 抛出第一个。
     void stop();
 
 private:

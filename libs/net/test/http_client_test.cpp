@@ -3,6 +3,8 @@
 #include <gtest/gtest.h>
 
 #include <array>
+#include <chrono>
+#include <exception>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -13,8 +15,10 @@
 #include <vector>
 
 #include <boost/asio/buffer.hpp>
+#include <boost/asio/co_spawn.hpp>
 #include <boost/asio/executor_work_guard.hpp>
 #include <boost/asio/post.hpp>
+#include <boost/asio/steady_timer.hpp>
 #include <boost/asio/write.hpp>
 #include <boost/beast/core/flat_buffer.hpp>
 #include <boost/beast/http.hpp>
@@ -71,7 +75,8 @@ INSTANTIATE_TEST_SUITE_P(Net, HttpTest, testing::Bool(),
 
 } // namespace
 
-TEST_P(HttpTest, 长连接复用且按顺序) {
+// 长连接复用且按顺序
+TEST_P(HttpTest, ReusesConnectionInOrder) {
     std::vector<std::string> seen;
     std::string sni;
     Server server(io, cert(), [&](Stream& s, int) -> asio::awaitable<void> {
@@ -117,7 +122,8 @@ TEST_P(HttpTest, 长连接复用且按顺序) {
         EXPECT_EQ(sni, "localhost");
 }
 
-TEST_P(HttpTest, 超时分得清发没发出去) {
+// 超时分得清发没发出去
+TEST_P(HttpTest, TimeoutTellsSentFromNotSent) {
     Server server(io, cert(), [&](Stream& s, int n) -> asio::awaitable<void> {
         co_await server_handshake(s, GetParam());
         flat_buffer buffer;
@@ -149,7 +155,8 @@ TEST_P(HttpTest, 超时分得清发没发出去) {
     EXPECT_EQ(server.accepted(), 2); // 超时后旧连接不能再用，晚到的响应会被当成下一个的
 }
 
-TEST_P(HttpTest, 响应写到一半断开) {
+// 响应写到一半断开
+TEST_P(HttpTest, CutOffMidResponse) {
     Server server(io, cert(), [&](Stream& s, int) -> asio::awaitable<void> {
         co_await server_handshake(s, GetParam());
         flat_buffer buffer;
@@ -163,7 +170,8 @@ TEST_P(HttpTest, 响应写到一半断开) {
     EXPECT_EQ(r.body, "");
 }
 
-TEST_P(HttpTest, 请求写出后断开报不确定且不重发) {
+// 请求写出后断开报不确定且不重发
+TEST_P(HttpTest, DropAfterWriteIsUnknownAndNotResent) {
     int requests = 0;
     Server server(io, cert(), [&](Stream& s, int n) -> asio::awaitable<void> {
         co_await server_handshake(s, GetParam());
@@ -189,7 +197,8 @@ TEST_P(HttpTest, 请求写出后断开报不确定且不重发) {
     EXPECT_EQ(requests, 2);
 }
 
-TEST_P(HttpTest, 闲着时断开_下个请求自动重连) {
+// 闲着时断开，下个请求自动重连
+TEST_P(HttpTest, ReconnectsAfterIdleClose) {
     bool client_closed = false;
     Server server(io, cert(), [&](Stream& s, int n) -> asio::awaitable<void> {
         co_await server_handshake(s, GetParam());
@@ -212,7 +221,8 @@ TEST_P(HttpTest, 闲着时断开_下个请求自动重连) {
     EXPECT_EQ(r.body, "2");
 }
 
-TEST_P(HttpTest, 闲置太久主动断开) {
+// 闲置太久主动断开
+TEST_P(HttpTest, ClosesWhenIdleTooLong) {
     bool client_closed = false;
     Server server(io, cert(), [&](Stream& s, int n) -> asio::awaitable<void> {
         co_await server_handshake(s, GetParam());
@@ -231,7 +241,8 @@ TEST_P(HttpTest, 闲置太久主动断开) {
     EXPECT_EQ(get(c).body, "2");
 }
 
-TEST_P(HttpTest, 超大正文拒绝) {
+// 超大正文拒绝
+TEST_P(HttpTest, RejectsOversizedBody) {
     Server server(io, cert(), [&](Stream& s, int n) -> asio::awaitable<void> {
         co_await server_handshake(s, GetParam());
         flat_buffer buffer;
@@ -258,7 +269,8 @@ TEST_P(HttpTest, 超大正文拒绝) {
     EXPECT_EQ(r.body.size(), 100u);
 }
 
-TEST_P(HttpTest, 响应后面跟着多余字节_连接不再用) {
+// 响应后面跟着多余字节，连接不再用
+TEST_P(HttpTest, ExtraBytesRetireConnection) {
     Server server(io, cert(), [&](Stream& s, int n) -> asio::awaitable<void> {
         co_await server_handshake(s, GetParam());
         flat_buffer buffer;
@@ -276,7 +288,8 @@ TEST_P(HttpTest, 响应后面跟着多余字节_连接不再用) {
     EXPECT_EQ(bodies, (std::vector<std::string>{"1", "2", "3"}));
 }
 
-TEST_P(HttpTest, 停止时全部回调_之后不再有动静) {
+// 停止时全部回调，之后不再有动静
+TEST_P(HttpTest, StopCallsBackEverythingThenSilent) {
     bool received = false;
     Server server(io, cert(), [&](Stream& s, int) -> asio::awaitable<void> {
         co_await server_handshake(s, GetParam());
@@ -306,7 +319,8 @@ TEST_P(HttpTest, 停止时全部回调_之后不再有动静) {
     EXPECT_EQ(got.size(), 3u);
 }
 
-TEST_P(HttpTest, 各个时刻析构都安全) {
+// 各个时刻析构都安全
+TEST_P(HttpTest, DestructionIsSafeAnytime) {
     bool received = false;
     Server server(io, cert(), [&](Stream& s, int n) -> asio::awaitable<void> {
         co_await server_handshake(s, GetParam());
@@ -343,7 +357,8 @@ TEST_P(HttpTest, 各个时刻析构都安全) {
     EXPECT_TRUE(drains());
 }
 
-TEST_P(HttpTest, 事件循环先没了也不泄漏) {
+// 事件循环先没了也不泄漏
+TEST_P(HttpTest, NoLeakWhenLoopDiesFirst) {
     // 不收尾就把 io_context 析构掉：挂着的协程要能跟着释放（asan 查泄漏）。
     asio::io_context other;
     Server server(other, cert(), [&](Stream& s, int) -> asio::awaitable<void> {
@@ -355,7 +370,8 @@ TEST_P(HttpTest, 事件循环先没了也不泄漏) {
     other.run_for(20ms);
 }
 
-TEST_P(HttpTest, 在回调里接着发) {
+// 在回调里接着发
+TEST_P(HttpTest, RequestFromCallback) {
     Server server(io, cert(), [&](Stream& s, int) -> asio::awaitable<void> {
         co_await server_handshake(s, GetParam());
         flat_buffer buffer;
@@ -376,9 +392,138 @@ TEST_P(HttpTest, 在回调里接着发) {
     EXPECT_EQ(server.accepted(), 1);
 }
 
+// 回调抛异常，后面的请求照常
+TEST_P(HttpTest, ThrowingCallbackDoesNotBreakClient) {
+    int requests = 0;
+    Server server(io, cert(), [&](Stream& s, int) -> asio::awaitable<void> {
+        co_await server_handshake(s, GetParam());
+        flat_buffer buffer;
+        for (;;) {
+            co_await read_request(s, buffer);
+            co_await write_text(s, ok(std::to_string(++requests)));
+        }
+    });
+    HttpClient c(io, tls, server.endpoint());
+    std::optional<HttpResponse> queued;
+    c.request({.target = "/"}, [](HttpResponse) { throw std::runtime_error("用户的错"); });
+    c.request({.target = "/"}, [&](HttpResponse r) { queued = std::move(r); });
+    EXPECT_EQ(run_until_throw(), "用户的错");
+    ASSERT_TRUE(run_until([&] { return queued.has_value(); })); // 当时在排队的
+    EXPECT_EQ(queued->body, "2") << queued->error;
+    EXPECT_EQ(get(c).body, "3"); // 抛了之后才发的
+    EXPECT_EQ(server.accepted(), 1);
+
+    // 超时的回调抛了也一样
+    c.request({.target = "/", .timeout = 0ms},
+              [](HttpResponse) { throw std::runtime_error("超时时抛"); });
+    EXPECT_EQ(run_until_throw(), "超时时抛");
+    EXPECT_EQ(get(c).outcome, Outcome::Ok);
+
+    // stop：先回调完，再抛第一个
+    int called = 0;
+    for (int i = 0; i < 3; ++i)
+        c.request({.target = "/"}, [&](HttpResponse) {
+            throw std::runtime_error("第" + std::to_string(++called) + "个");
+        });
+    try {
+        c.stop();
+        ADD_FAILURE() << "应该抛";
+    } catch (const std::runtime_error& e) {
+        EXPECT_STREQ(e.what(), "第1个");
+    }
+    EXPECT_EQ(called, 3);
+}
+
+// 服务器说不再复用，下个请求换连接
+TEST_P(HttpTest, ConnectionCloseHeaderRetiresConnection) {
+    Server server(io, cert(), [&](Stream& s, int n) -> asio::awaitable<void> {
+        co_await server_handshake(s, GetParam());
+        flat_buffer buffer;
+        co_await read_request(s, buffer);
+        co_await write_text(s, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 1\r\n\r\n" +
+                                   std::to_string(n));
+        co_await read_until_closed(s); // 说了要关，但拖着不关
+    });
+    HttpClient c(io, tls, server.endpoint());
+    std::vector<std::string> bodies;
+    for (int i = 0; i < 2; ++i)
+        c.request({.target = "/", .timeout = 2s},
+                  [&](HttpResponse r) { bodies.push_back(r.body); });
+    ASSERT_TRUE(run_until([&] { return bodies.size() == 2; }));
+    EXPECT_EQ(bodies, (std::vector<std::string>{"1", "2"}));
+}
+
+// 请求没写完就来了响应，下个请求换连接
+TEST_P(HttpTest, EarlyResponseRetiresConnection) {
+    Server server(io, cert(), [&](Stream& s, int n) -> asio::awaitable<void> {
+        co_await server_handshake(s, GetParam());
+        std::array<char, 64> some;
+        co_await s.async_read_some(asio::buffer(some), use_awaitable);
+        co_await write_text(s, ok(std::to_string(n)));
+        // 剩下的不读：客户端那一大块一直写不完
+        asio::steady_timer forever(io, std::chrono::steady_clock::time_point::max());
+        co_await forever.async_wait(use_awaitable);
+    });
+    HttpClient c(io, tls, server.endpoint());
+    std::vector<HttpResponse> got;
+    const auto save = [&](HttpResponse r) { got.push_back(std::move(r)); };
+    c.request({.method = "POST", .target = "/big", .body = std::string(32 << 20, 'x')}, save);
+    c.request({.target = "/", .timeout = 5s}, save);
+    ASSERT_TRUE(run_until([&] { return got.size() == 2; }));
+    EXPECT_EQ(got[0].body, "1") << got[0].error;
+    EXPECT_EQ(got[1].body, "2") << got[1].error;
+}
+
 using HttpOnce = NetTest;
 
-TEST_F(HttpOnce, 连不上_肯定没发出去) {
+// TLS最低1，2
+TEST_F(HttpOnce, TlsMinimumIs12) {
+    EXPECT_EQ(SSL_CTX_get_min_proto_version(tls.native_handle()), TLS1_2_VERSION);
+}
+
+// 前面的地址没反应，试下一个
+TEST_F(HttpOnce, SkipsUnresponsiveAddress) {
+    // 装一个没反应的地址：一直不 accept，把它的等候队列塞满，之后的连接请求就石沉大海。
+    tcp::acceptor full(io, tcp::v4());
+    full.bind({asio::ip::address_v4::loopback(), 0});
+    full.listen(1);
+    std::vector<tcp::socket> filler;
+    for (int i = 0; i < 16; ++i)
+        filler.emplace_back(io).async_connect(full.local_endpoint(), [](error_code) {});
+
+    int served = 0;
+    Server good(io, nullptr, [&](Stream&, int) -> asio::awaitable<void> {
+        ++served;
+        co_return;
+    });
+    const tcp::endpoint live(asio::ip::address_v4::loopback(), good.endpoint().port);
+    const auto start = [&](Stream& s, std::vector<tcp::endpoint> addrs,
+                           std::optional<error_code>& result) {
+        asio::co_spawn(io, connect(s, std::move(addrs)),
+                       [&](std::exception_ptr, error_code ec) { result = ec; });
+    };
+
+    std::optional<error_code> result;
+    Stream s(io, tls, false);
+    // 连放两个：macOS 连本机的端口 8 秒左右就自己放弃，只放一个的话不限时也能在 10 秒内过
+    start(s, {full.local_endpoint(), full.local_endpoint(), live}, result);
+    ASSERT_TRUE(run_until([&] { return result.has_value(); }));
+    EXPECT_FALSE(*result) << result->message();
+    EXPECT_EQ(s.next_layer().remote_endpoint(), live);
+    ASSERT_TRUE(run_until([&] { return served == 1; }));
+
+    // 正等着的时候被关：不再去试后面的
+    std::optional<error_code> closed;
+    Stream s2(io, tls, false);
+    start(s2, {full.local_endpoint(), live}, closed);
+    asio::post(io, [&] { s2.close(); });
+    ASSERT_TRUE(run_until([&] { return closed.has_value(); }));
+    EXPECT_TRUE(*closed);
+    EXPECT_FALSE(s2.next_layer().is_open());
+}
+
+// 连不上，肯定没发出去
+TEST_F(HttpOnce, ConnectFailureIsNotSent) {
     Endpoint nobody;
     {
         Server gone(io, nullptr, [](Stream&, int) -> asio::awaitable<void> { co_return; });
@@ -395,12 +540,14 @@ TEST_F(HttpOnce, 连不上_肯定没发出去) {
     }
 }
 
-TEST_F(HttpOnce, 证书不对就拒绝_一个字节都不发) {
+// 证书不对就拒绝，一个字节都不发
+TEST_F(HttpOnce, BadCertificateSendsNothing) {
     static const Cert stranger("DNS:localhost"), other_host("DNS:other.test");
     // 不在信任列表里的证书；受信任但不是发给这个主机名的证书
     tls.add_certificate_authority(asio::buffer(other_host.cert));
-    // 调用方把上下文设成不校验也没用
+    // 调用方把上下文设成不校验、什么都放行也没用
     tls.set_verify_mode(asio::ssl::verify_none);
+    tls.set_verify_callback([](bool, asio::ssl::verify_context&) { return true; });
     for (const auto& [cert, why] : {std::pair(&stranger, "self-signed certificate"),
                                     std::pair(&other_host, "hostname mismatch")}) {
         bool handshake_ok = false;
@@ -424,7 +571,8 @@ TEST_F(HttpOnce, 证书不对就拒绝_一个字节都不发) {
     }
 }
 
-TEST_F(HttpOnce, 按IP连时核对证书里的IP) {
+// 按IP连时核对证书里的IP
+TEST_F(HttpOnce, IpHostChecksIpInCertificate) {
     static const Cert ip_cert("IP:127.0.0.1");
     tls.add_certificate_authority(asio::buffer(ip_cert.cert));
     for (const Cert* cert : {&ip_cert, &localhost_cert()}) {
@@ -446,7 +594,8 @@ TEST_F(HttpOnce, 按IP连时核对证书里的IP) {
     }
 }
 
-TEST_F(HttpOnce, 握手卡住时按时超时) {
+// 握手卡住时按时超时
+TEST_F(HttpOnce, StalledHandshakeTimesOut) {
     Server server(io, &localhost_cert(), [](Stream& s, int) -> asio::awaitable<void> {
         std::array<char, 256> trash; // 收下客户端的握手消息，不回
         for (;;)
@@ -459,7 +608,8 @@ TEST_F(HttpOnce, 握手卡住时按时超时) {
     EXPECT_EQ(got->outcome, Outcome::NotSent);
 }
 
-TEST_F(HttpOnce, 非法请求当场抛) {
+// 非法请求当场抛
+TEST_F(HttpOnce, InvalidRequestThrows) {
     HttpClient c(io, tls, {.host = "localhost"});
     const auto cb = [](HttpResponse) {};
     EXPECT_THROW(c.request({.method = "HEAD", .target = "/"}, cb), std::invalid_argument);
@@ -472,7 +622,8 @@ TEST_F(HttpOnce, 非法请求当场抛) {
     EXPECT_THROW(c.request({.target = "/"}, nullptr), std::invalid_argument);
 }
 
-TEST_F(HttpOnce, 从别的线程用post投进来) {
+// 从别的线程用post投进来
+TEST_F(HttpOnce, PostFromAnotherThread) {
     // 网关的真实用法：io_context 在自己的线程上跑，别的线程只 post。给 tsan 查。
     Server server(io, &localhost_cert(), [](Stream& s, int) -> asio::awaitable<void> {
         co_await server_handshake(s, true);

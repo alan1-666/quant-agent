@@ -139,7 +139,7 @@ struct WsClient::Impl : std::enable_shared_from_this<Impl> {
         if (c == self->cur)
             self->arm_rotate();
         if (!self->silent)
-            self->handlers.on_open(c->id);
+            call_user(self->io, [&] { self->handlers.on_open(c->id); });
 
         beast::flat_buffer buffer;
         while (self->alive(c)) {
@@ -158,9 +158,11 @@ struct WsClient::Impl : std::enable_shared_from_this<Impl> {
                 if (c == self->next)
                     self->arm(Clock::now() + self->config.rotate_overlap);
             }
-            self->handlers.on_frame(
-                c->id, recv_ts,
-                {static_cast<const char*>(buffer.cdata().data()), buffer.cdata().size()});
+            call_user(self->io, [&] {
+                self->handlers.on_frame(
+                    c->id, recv_ts,
+                    {static_cast<const char*>(buffer.cdata().data()), buffer.cdata().size()});
+            });
             buffer.consume(buffer.size());
         }
     }
@@ -228,7 +230,7 @@ struct WsClient::Impl : std::enable_shared_from_this<Impl> {
         else
             disarm(); // 新的还在连，等它的结果
         if (!silent)
-            handlers.on_close(c->id, reason);
+            call_user(io, [&] { handlers.on_close(c->id, reason); });
     }
 
     static void close(Conn& c) {
@@ -238,13 +240,21 @@ struct WsClient::Impl : std::enable_shared_from_this<Impl> {
 
     void stop() {
         disarm();
+        std::exception_ptr first;
         for (const auto& c : {std::exchange(cur, nullptr), std::exchange(next, nullptr)}) {
             if (!c)
                 continue;
             close(*c);
-            if (!silent)
+            if (silent)
+                continue;
+            try {
                 handlers.on_close(c->id, "已停止");
+            } catch (...) { // 先把剩下的那条也关掉再抛
+                first = first ? first : std::current_exception();
+            }
         }
+        if (first)
+            std::rethrow_exception(first);
     }
 };
 

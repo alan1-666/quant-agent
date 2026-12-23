@@ -204,7 +204,7 @@ struct HttpClient::Impl : std::enable_shared_from_this<Impl> {
                 self->conn.reset();
                 c->stream.close();
             }
-            self->finish(std::exchange(self->active, nullptr), std::move(r));
+            self->report(std::exchange(self->active, nullptr), std::move(r));
             self->pump();
             if (self->conn != c)
                 co_return;
@@ -219,7 +219,7 @@ struct HttpClient::Impl : std::enable_shared_from_this<Impl> {
         conn.reset();
         if (active) {
             auto p = std::exchange(active, nullptr);
-            finish(p, {.outcome = p->written ? Outcome::Unknown : Outcome::NotSent,
+            report(p, {.outcome = p->written ? Outcome::Unknown : Outcome::NotSent,
                        .status = status,
                        .error = reason});
         }
@@ -233,7 +233,11 @@ struct HttpClient::Impl : std::enable_shared_from_this<Impl> {
             return;
         }
         std::erase(queue, p);
-        finish(p, {.error = "超时：还在排队"});
+        report(p, {.error = "超时：还在排队"});
+    }
+
+    void report(const std::shared_ptr<Pending>& p, HttpResponse r) {
+        call_user(io, [&] { finish(p, std::move(r)); });
     }
 
     void finish(const std::shared_ptr<Pending>& p, HttpResponse r) {
@@ -256,10 +260,18 @@ struct HttpClient::Impl : std::enable_shared_from_this<Impl> {
         queue.clear();
         if (active)
             rest.push_front(std::exchange(active, nullptr));
-        for (const auto& p : rest)
-            finish(p, {.outcome = p->written ? Outcome::Unknown : Outcome::NotSent,
-                       .stopped = true,
-                       .error = "已停止"});
+        std::exception_ptr first;
+        for (const auto& p : rest) {
+            try {
+                finish(p, {.outcome = p->written ? Outcome::Unknown : Outcome::NotSent,
+                           .stopped = true,
+                           .error = "已停止"});
+            } catch (...) { // 先把剩下的都回调完再抛
+                first = first ? first : std::current_exception();
+            }
+        }
+        if (first)
+            std::rethrow_exception(first);
     }
 };
 

@@ -80,11 +80,14 @@ public:
     HttpClient& operator=(const HttpClient&) = delete;
 
     // 每个请求恰好回调一次。除了 stop 之后再调的，都不会在 request 里面当场回调。
-    // 回调里可以再发请求、调 stop、析构这个客户端；回调抛的异常会从 io_context::run 抛出来。
+    // 回调里可以再发请求、调 stop、析构这个客户端。
+    // 回调抛的异常会从 io_context::run 抛出来。客户端不受影响，接住之后继续 run 就行，
+    // 排队的请求照发；不想让它们发出去，就在回调里先 stop 再抛。
     // 方法不认识，或者路径、头里有换行之类的非法字符，抛 std::invalid_argument。
     void request(HttpRequest req, Callback callback);
 
     // 断开连接，没完成的请求在返回之前全部回调（stopped = true），之后不会再有回调。
+    // 回调抛了异常也会先回调完其余的，再从 stop 抛出第一个。
     // 可以重复调。stop 之后再 request，会当场回调「已停止」。
     void stop();
 

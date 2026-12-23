@@ -4,8 +4,10 @@
 // 带不带是运行时决定的，这样 HTTP 和 WebSocket 客户端各自只有一份代码，不用按类型写成模板。
 
 #include <cstddef>
+#include <exception>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include <boost/asio/async_result.hpp>
 #include <boost/asio/awaitable.hpp>
@@ -80,9 +82,23 @@ void async_teardown(boost::beast::role_type, Stream& s, Handler&& handler) {
     asio::post(s.get_executor(), asio::prepend(std::forward<Handler>(handler), error_code{}));
 }
 
+// 挨个试这些地址，直到连上一个，返回最后一次的结果。中途被 close 就不再往下试。
+asio::awaitable<error_code> connect(Stream& s, std::vector<tcp::endpoint> addrs);
+
 // 解析域名、连接、TLS 握手（校验证书链和主机名）。成功返回空串，失败返回原因。
 // 中途被 close 会失败返回；但系统的域名解析打断不了，要等它自己返回。
 asio::awaitable<std::string> open(Stream& s, const Endpoint& ep);
+
+// 事件循环里触发的回调都从这里过（stop 里的除外，那里直接抛给调 stop
+// 的人）。它抛的异常挪到事件循环里再抛，照样从 io_context::run 出来，
+// 但不打断我们自己的协程：打断了，连接还算开着却没人读，后面的数据和请求就无声地丢了。
+template <class F> void call_user(asio::io_context& io, F&& f) {
+    try {
+        std::forward<F>(f)();
+    } catch (...) {
+        asio::post(io, [e = std::current_exception()] { std::rethrow_exception(e); });
+    }
+}
 
 // HTTP 的 Host 头：不是默认端口就要带上端口。
 std::string host_header(const Endpoint& ep);

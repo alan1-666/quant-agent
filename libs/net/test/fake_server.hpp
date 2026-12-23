@@ -1,5 +1,7 @@
 #pragma once
 
+// 测试名只用英文：ctest 会把中文名重复编码一次，过滤器一条都匹配不上，空跑也算通过。
+//
 // 测试用：现场生成的证书、跑在同一个 io_context 上的本机假服务、按条件等待。
 //
 // 客户端和服务器在同一个线程上轮流跑，没有线程切换带来的不确定；不睡固定时间，
@@ -174,6 +176,15 @@ protected:
                 return pred();
         }
         return true;
+    }
+    // 跑到事件循环抛出一个异常为止，返回它的内容。正常跑不出异常就返回空串。
+    [[nodiscard]] std::string run_until_throw() {
+        try {
+            (void)run_until([] { return false; });
+        } catch (const std::runtime_error& e) {
+            return e.what();
+        }
+        return "";
     }
     // 跑到没有任何未完成的操作为止。跑不完说明有东西没收干净。
     [[nodiscard]] bool drains() {

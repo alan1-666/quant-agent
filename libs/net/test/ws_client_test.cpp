@@ -97,7 +97,8 @@ protected:
 
 } // namespace
 
-TEST_F(WsTest, 收发和回复ping) {
+// 收发和回复ping
+TEST_F(WsTest, SendReceiveAndPong) {
     for (const bool with_tls : {true, false}) {
         bool ponged = false;
         std::string upgrade_target;
@@ -156,7 +157,8 @@ TEST_F(WsTest, 收发和回复ping) {
     }
 }
 
-TEST_F(WsTest, 断线重连_编号递增) {
+// 断线重连，编号递增
+TEST_F(WsTest, ReconnectsWithIncreasingIds) {
     Server server(
         io, &localhost_cert(), accept_ws([](WsStream& ws, int n) -> asio::awaitable<void> {
             co_await send_text(ws, "n" + std::to_string(n));
@@ -176,7 +178,8 @@ TEST_F(WsTest, 断线重连_编号递增) {
     EXPECT_NE(events[2].reason.find("1001 bye"), std::string::npos) << events[2].reason;
 }
 
-TEST_F(WsTest, 一连上就被踢_越等越久) {
+// 一连上就被踢，越等越久
+TEST_F(WsTest, KickedOnOpenBacksOff) {
     std::vector<Steady::time_point> at;
     Server server(io, &localhost_cert(), accept_ws([&](WsStream&, int) -> asio::awaitable<void> {
                       at.push_back(Steady::now());
@@ -192,7 +195,8 @@ TEST_F(WsTest, 一连上就被踢_越等越久) {
         EXPECT_GE(at[n + 1] - at[n], 10ms * (1 << n)) << n;
 }
 
-TEST_F(WsTest, 稳定之后退避复位) {
+// 稳定之后退避复位
+TEST_F(WsTest, BackoffResetsOnceStable) {
     int n = 0;
     Server server(io, &localhost_cert(), accept_ws([&](WsStream&, int k) -> asio::awaitable<void> {
                       n = k;
@@ -209,7 +213,8 @@ TEST_F(WsTest, 稳定之后退避复位) {
     EXPECT_LT(Steady::now() - begin, 2550ms);
 }
 
-TEST_F(WsTest, 没连上只有关闭回调_服务器回来后能连上) {
+// 没连上只有关闭回调，服务器回来后能连上
+TEST_F(WsTest, FailedConnectOnlyClosesThenRecovers) {
     Endpoint ep;
     {
         Server gone(io, &localhost_cert(),
@@ -231,7 +236,8 @@ TEST_F(WsTest, 没连上只有关闭回调_服务器回来后能连上) {
         EXPECT_EQ(e.conn, ++id);
 }
 
-TEST_F(WsTest, 静默就断_连接卡在握手也断) {
+// 静默就断，连接卡在握手也断
+TEST_F(WsTest, SilenceAndStalledHandshakeDrop) {
     Server server(io, &localhost_cert(), [&](Stream& s, int n) -> asio::awaitable<void> {
         if (n == 1) { // 不握手
             asio::steady_timer forever(s.get_executor(), Steady::time_point::max());
@@ -255,7 +261,8 @@ TEST_F(WsTest, 静默就断_连接卡在握手也断) {
     EXPECT_NE(events[2].reason.find("静默超时"), std::string::npos) << events[2].reason;
 }
 
-TEST_F(WsTest, 没数据但对方回pong就不断) {
+// 没数据但对方回pong就不断
+TEST_F(WsTest, PongKeepsAlive) {
     int pings = 0;
     Server server(io, &localhost_cert(), accept_ws([&](WsStream& ws, int) -> asio::awaitable<void> {
                       ws.control_callback([&](websocket::frame_type t, std::string_view) {
@@ -268,7 +275,8 @@ TEST_F(WsTest, 没数据但对方回pong就不断) {
     EXPECT_EQ(count("close"), 0);
 }
 
-TEST_F(WsTest, 换连接期间不丢帧) {
+// 换连接期间不丢帧
+TEST_F(WsTest, RotationLosesNoFrames) {
     // 服务器像行情那样每毫秒推一个序号，每条连接从它连上的那一刻开始收。
     // 单号的连接慢 10 个序号：收到新连接的消息就马上关旧的，会漏掉旧的还在路上的那几个。
     // 第 2 条连接握手时直接断掉：换连接没换成，旧的要接着用。
@@ -332,7 +340,8 @@ TEST_F(WsTest, 换连接期间不丢帧) {
     EXPECT_GT(twice, 0) << "两条连接应该有一段同时有数据";
 }
 
-TEST_F(WsTest, 新连接没数据就不关旧的_旧的断了新的顶上) {
+// 新连接没数据就不关旧的，旧的断了新的顶上
+TEST_F(WsTest, RotationWaitsForDataThenTakesOver) {
     Server server(io, &localhost_cert(),
                   accept_ws([&](WsStream& ws, int n) -> asio::awaitable<void> {
                       if (n == 1) {
@@ -359,7 +368,61 @@ TEST_F(WsTest, 新连接没数据就不关旧的_旧的断了新的顶上) {
     EXPECT_TRUE(client->send(2, "x"));
 }
 
-TEST_F(WsTest, 握手被拒_看得到状态码) {
+// 换连接总换不成，也要退避
+TEST_F(WsTest, FailedRotationBacksOff) {
+    // 旧连接一直好好的，新的每次都建不成。换连接的时刻早就过了，不退避就会一刻不停地连。
+    std::vector<Steady::time_point> at;
+    Server server(io, &localhost_cert(), [&](Stream& s, int n) -> asio::awaitable<void> {
+        if (n > 1) {
+            at.push_back(Steady::now());
+            co_return;
+        }
+        co_await accept_ws([](WsStream& ws, int) { return read_until_closed(ws); })(s, n);
+    });
+    start({.endpoint = server.endpoint(),
+           .backoff_min = 20ms,
+           .backoff_max = 10s,
+           .rotate_after = 1ms});
+    ASSERT_TRUE(run_until([&] { return at.size() == 5; }));
+    for (int n = 0; n < 4; ++n)
+        EXPECT_GE(at[n + 1] - at[n], 10ms * (1 << n)) << n;
+    EXPECT_TRUE(client->send(1, "x")); // 旧的没受影响
+}
+
+// 回调抛异常，连接照常
+TEST_F(WsTest, ThrowingCallbackDoesNotBreakConnection) {
+    Server server(io, &localhost_cert(), accept_ws([](WsStream& ws, int) -> asio::awaitable<void> {
+                      for (const char* t : {"a", "b", "c"})
+                          co_await send_text(ws, t);
+                      co_await read_text(ws); // 收到一条就断，看客户端会不会重连
+                  }));
+    std::vector<std::string> seen;
+    // 每种回调的第一次都抛
+    const auto note = [&](const std::string& what, bool boom) {
+        seen.push_back(what);
+        if (boom)
+            throw std::runtime_error(what);
+    };
+    WsClient c(io, tls, {.endpoint = server.endpoint(), .backoff_min = 1ms, .backoff_max = 1ms},
+               {.on_open = [&](std::uint32_t id) { note("open" + std::to_string(id), id == 1); },
+                .on_frame = [&](std::uint32_t id, std::int64_t,
+                                std::string_view f) { note(std::string(f), id == 1 && f == "a"); },
+                .on_close = [&](std::uint32_t id,
+                                const std::string&) { note("close" + std::to_string(id), true); }});
+    EXPECT_EQ(run_until_throw(), "open1");
+    EXPECT_EQ(run_until_throw(), "a");
+    ASSERT_TRUE(run_until([&] { return seen.back() == "c"; }));
+    EXPECT_TRUE(c.send(1, "x"));
+    EXPECT_EQ(run_until_throw(), "close1");
+    ASSERT_TRUE(run_until([&] { return seen.size() == 9; }));
+    EXPECT_EQ(seen,
+              (std::vector<std::string>{"open1", "a", "b", "c", "close1", "open2", "a", "b", "c"}));
+    EXPECT_THROW(c.stop(), std::runtime_error);
+    EXPECT_EQ(seen.back(), "close2");
+}
+
+// 握手被拒，看得到状态码
+TEST_F(WsTest, DeclinedUpgradeShowsStatus) {
     Server server(io, &localhost_cert(), [](Stream& s, int) -> asio::awaitable<void> {
         co_await server_handshake(s, true);
         flat_buffer b;
@@ -373,7 +436,8 @@ TEST_F(WsTest, 握手被拒_看得到状态码) {
     EXPECT_NE(events[0].reason.find("HTTP 429"), std::string::npos) << events[0].reason;
 }
 
-TEST_F(WsTest, 主机名不符拒绝) {
+// 主机名不符拒绝
+TEST_F(WsTest, HostnameMismatchRejected) {
     static const Cert other("DNS:other.test");
     tls.add_certificate_authority(asio::buffer(other.cert));
     Server server(io, &other, accept_ws([](WsStream&, int) -> asio::awaitable<void> {
@@ -385,7 +449,8 @@ TEST_F(WsTest, 主机名不符拒绝) {
     EXPECT_NE(events[0].reason.find("hostname mismatch"), std::string::npos) << events[0].reason;
 }
 
-TEST_F(WsTest, 单条消息太大就断开) {
+// 单条消息太大就断开
+TEST_F(WsTest, OversizedMessageDrops) {
     Server server(io, &localhost_cert(), accept_ws([](WsStream& ws, int) -> asio::awaitable<void> {
                       co_await send_text(ws, std::string(100, 'x'));
                       co_await send_text(ws, std::string(101, 'y'));
@@ -397,7 +462,8 @@ TEST_F(WsTest, 单条消息太大就断开) {
     EXPECT_EQ(count(std::string(101, 'y')), 0);
 }
 
-TEST_F(WsTest, 停止后每条连接收到一次关闭_不再有动静) {
+// 停止后每条连接收到一次关闭，不再有动静
+TEST_F(WsTest, StopClosesEachOnceThenSilent) {
     Server server(io, &localhost_cert(), accept_ws([](WsStream& ws, int) -> asio::awaitable<void> {
                       co_await send_text(ws, "hi");
                       co_await read_until_closed(ws);
@@ -416,7 +482,8 @@ TEST_F(WsTest, 停止后每条连接收到一次关闭_不再有动静) {
     EXPECT_EQ(events.size(), size);
 }
 
-TEST_F(WsTest, 各个时刻析构都安全) {
+// 各个时刻析构都安全
+TEST_F(WsTest, DestructionIsSafeAnytime) {
     Server server(io, &localhost_cert(), accept_ws([](WsStream& ws, int) -> asio::awaitable<void> {
                       co_await send_text(ws, "hi");
                       co_await read_until_closed(ws);
@@ -463,7 +530,8 @@ TEST_F(WsTest, 各个时刻析构都安全) {
     EXPECT_TRUE(drains());
 }
 
-TEST_F(WsTest, 配置不对就抛) {
+// 配置不对就抛
+TEST_F(WsTest, InvalidConfigThrows) {
     const WsHandlers ok{.on_open = [](std::uint32_t) {},
                         .on_frame = [](std::uint32_t, std::int64_t, std::string_view) {},
                         .on_close = [](std::uint32_t, const std::string&) {}};
