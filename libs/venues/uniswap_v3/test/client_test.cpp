@@ -3,6 +3,7 @@
 #include <gtest/gtest.h>
 
 #include <csignal>
+#include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -682,6 +683,7 @@ TEST_F(ClientTest, NothingIsSentWhenJournalCannotBeWritten) {
     ASSERT_EQ(setrlimit(RLIMIT_FSIZE, &tiny), 0);
     execute(order(Side::Buy));
     ASSERT_EQ(setrlimit(RLIMIT_FSIZE, &old), 0);
+    std::clearerr(stderr); // 标准错误要是也写进文件，刚才一样写不进去，会一直记着出过错
     EXPECT_EQ(result().status, OrderStatus::Rejected);
     EXPECT_EQ(sends(), 0);
     execute(order(Side::Buy)); // 磁盘好了就能接着用
