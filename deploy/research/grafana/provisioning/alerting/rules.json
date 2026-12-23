@@ -198,13 +198,13 @@
         },
         {
           "uid": "evolve-stopped",
-          "title": "进化循环停了",
+          "title": "进化循环停了或暂停了",
           "condition": "B",
           "for": "30m",
           "noDataState": "OK",
           "execErrState": "Alerting",
           "annotations": {
-            "summary": "进化循环该跑却没在跑。原因在看板的「自检」表。有意停的话：systemctl disable --now quant-evolve"
+            "summary": "进化循环没有在干活：停了、出错、跑完了，或者因为预算暂停着。原因在看板的「自检」表。有意停的话：systemctl disable --now quant-evolve"
           },
           "labels": {
             "from": "research"
@@ -290,6 +290,69 @@
                 "rawQuery": true,
                 "editorMode": "code",
                 "rawSql": "select name, (not ok or at < now() - interval '1 hour')::int as value from ops_check where name like 'units-%'"
+              }
+            },
+            {
+              "refId": "B",
+              "datasourceUid": "__expr__",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "model": {
+                "refId": "B",
+                "datasource": {
+                  "type": "__expr__",
+                  "uid": "__expr__"
+                },
+                "type": "threshold",
+                "expression": "A",
+                "conditions": [
+                  {
+                    "type": "query",
+                    "evaluator": {
+                      "type": "gt",
+                      "params": [
+                        0
+                      ]
+                    }
+                  }
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "uid": "strategy-demoted",
+          "title": "策略从实盘降回模拟盘",
+          "condition": "B",
+          "for": "0s",
+          "noDataState": "OK",
+          "execErrState": "Alerting",
+          "annotations": {
+            "summary": "实盘里有策略被自动降回模拟盘，仓位会平掉，旧签名作废。是哪个、为什么见标签 name 和 why。这条告警响一天后自己消，不代表有人处理过。想再进实盘要重新跑满模拟盘、重新批准。"
+          },
+          "labels": {
+            "from": "research"
+          },
+          "data": [
+            {
+              "refId": "A",
+              "datasourceUid": "quant-pg",
+              "relativeTimeRange": {
+                "from": 600,
+                "to": 0
+              },
+              "model": {
+                "refId": "A",
+                "datasource": {
+                  "type": "grafana-postgresql-datasource",
+                  "uid": "quant-pg"
+                },
+                "format": "table",
+                "rawQuery": true,
+                "editorMode": "code",
+                "rawSql": "select '候选 ' || candidate_id || '，策略 ' || strategy_id as name, left(why, 200) as why, 1 as value from ops_demotion where created > now() - interval '1 day'"
               }
             },
             {

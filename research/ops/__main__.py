@@ -23,12 +23,15 @@ from research.registry import store
 RESEARCH = Path(__file__).resolve().parents[1]
 STALE_INDEX_S = 26 * 3600  # 定时器每 12 小时一次
 STALE_EVOLVE_S = 2 * 3600  # 循环每轮都要调模型，这么久没有一笔就是卡住了
+STALE_HEARTBEAT_S = 20 * 60  # 平时 10 秒一次。启动时先给种子打分，那一步最多 16 分钟，期间不报
 Systemctl = Callable[..., str]
 
 
 def init(conn: psycopg.Connection) -> None:
-    for name in ("registry/schema.sql", "ledger/schema.sql", "live/schema.sql", "ledger/views.sql"):
-        conn.execute((RESEARCH / name).read_text())
+    # 视图放最后：它要读前面各处的表，也包括进化循环的，那台机器上可能还没跑过循环
+    for name in ("registry", "ledger", "live", "evolve"):
+        conn.execute((RESEARCH / name / "schema.sql").read_text())
+    conn.execute((RESEARCH / "ledger/views.sql").read_text())
 
 
 def systemctl(*args: str) -> str:
@@ -79,24 +82,38 @@ def check_index(root: Path, now_s: float) -> list[str]:
 def check_evolve(conn, now_s: float, ctl: Systemctl) -> list[str] | None:
     """进化循环。返回 None 表示没有启用（人停的），不算问题。
 
-    算「停了」的起点取三者里最晚的：最近一笔模型费用、这次启动的时间、今天零点（UTC）。
-    取零点是因为前一天可能停在预算上，零点额度恢复，要给它时间接着跑。
+    服务开没开问 systemd，在做什么、为什么停着看它自己写的 evolve_run。暂停和跑完也报：
+    这时候什么都没产出，是调预算、换一轮，还是关掉，要人来定。
+
+    心跳只说明进程活着。说自己在跑、却很久没调过模型的，也算停了。起点取三者里最晚的：
+    最近一笔模型费用、这次启动的时间、今天零点（UTC）。取零点是因为前一天可能停在预算上。
     """
     out = ctl("show", "quant-evolve.service", "--timestamp=unix", "-p", "UnitFileState,ActiveState,ActiveEnterTimestamp")  # fmt: skip
     unit = dict(line.split("=", 1) for line in out.splitlines() if line)
     if unit["UnitFileState"] != "enabled":
         return None
+    row = conn.execute(
+        "select run_id, state, reason, iteration, extract(epoch from heartbeat)::float8 as beat from evolve_run order by heartbeat desc limit 1"
+    ).fetchone()
+    ended = {"finished": "跑完了 {iteration} 次，要接着跑就换个 run 名字或者调大 iterations", "failed": "出错停下了：{reason}"}  # fmt: skip
+    if row and row["state"] in ended:
+        return [f"{row['run_id']} " + ended[row["state"]].format(**row)]
     if unit["ActiveState"] != "active":
         return [f"服务没在跑（{unit['ActiveState']}），看 journalctl -u quant-evolve"]
-    row = conn.execute(
-        "select (select extract(epoch from max(created)) from llm_usage where source = 'openevolve') as last, spent_usd >= daily_usd as capped from llm_today"
-    ).fetchone()
-    if row["capped"]:
-        return []  # 今天的预算用完了，停着是对的
+    if row is None:
+        return ["服务在跑，但库里没有它的运行记录"]
+    if (silent_s := now_s - row["beat"]) > STALE_HEARTBEAT_S:
+        return [f"服务在跑，但 {row['run_id']} 已经 {silent_s / 60:.0f} 分钟没有报过状态"]
+    if row["state"] == "paused_budget":
+        return [f"{row['run_id']} 因为预算暂停着：{row['reason']}"]
+    last = conn.execute(
+        "select extract(epoch from max(created))::float8 as last from llm_usage where source = 'openevolve'"
+    ).fetchone()["last"]
     started = float(unit["ActiveEnterTimestamp"].removeprefix("@"))
-    idle_s = now_s - max(float(row["last"] or 0), started, now_s // 86_400 * 86_400)
+    idle_s = now_s - max(last or 0, started, now_s // 86_400 * 86_400)
     if idle_s > STALE_EVOLVE_S:
-        return [f"服务在跑，但 {idle_s / 3600:.1f} 小时没有调过模型"]
+        why = f"，在等模型接口：{row['reason']}" if row["state"] == "waiting_upstream" else ""
+        return [f"服务在跑，但 {idle_s / 3600:.1f} 小时没有调过模型{why}"]
     return []
 
 

@@ -107,31 +107,68 @@ def spend(conn, at_s, cost="0.1", source="openevolve"):
     conn.execute("insert into llm_usage values (%s, 'r', %s, 'm', 1, 1, %s, to_timestamp(%s))", (source, uuid.uuid4().hex, cost, at_s))  # fmt: skip
 
 
+def loop(conn, state="running", reason="", beat_s=NOON, run="seed-1"):
+    conn.execute(
+        "insert into evolve_run (run_id, state, reason, heartbeat, iteration, iterations, prompt_version, env_sha256, config) "
+        "values (%s, %s, %s, to_timestamp(%s), 40, 200, 'v', 'e', '{}') "
+        "on conflict (run_id) do update set state = excluded.state, reason = excluded.reason, heartbeat = excluded.heartbeat",
+        (run, state, reason, beat_s),
+    )
+
+
 def test_evolve_running_stuck_dead_and_switched_off(conn):
     def go(**kw):
         return ops.check_evolve(conn, NOON, FakeCtl(**kw))
 
+    assert go() == ["服务在跑，但库里没有它的运行记录"]
+    loop(conn)
     spend(conn, NOON - 3 * 3600)
     spend(conn, NOON - 60, source="harness")  # 别人花的钱不能证明循环活着
-    assert go() == ["服务在跑，但 3.0 小时没有调过模型"]
+    assert go() == ["服务在跑，但 3.0 小时没有调过模型"]  # 心跳是新的也不行：进程活着，没干活
     assert go(started=NOON - 3600) == []  # 刚重启过，再等等
+    loop(conn, "waiting_upstream", "HTTP 503")
+    assert go() == ["服务在跑，但 3.0 小时没有调过模型，在等模型接口：HTTP 503"]
     spend(conn, NOON - 3600)
     assert go() == []
     assert go(state="failed") == ["服务没在跑（failed），看 journalctl -u quant-evolve"]
     assert go(state="failed", enabled="disabled") is None
 
 
+def test_evolve_heartbeat(conn):
+    spend(conn, NOON - 60)
+    loop(conn, beat_s=NOON - 15 * 60)  # 启动时给种子打分要几分钟，不报
+    assert ops.check_evolve(conn, NOON, FakeCtl()) == []
+    loop(conn, beat_s=NOON - 25 * 60)
+    assert ops.check_evolve(conn, NOON, FakeCtl()) == ["服务在跑，但 seed-1 已经 25 分钟没有报过状态"]  # fmt: skip
+
+
+def test_evolve_says_why_it_is_not_working(conn):
+    """看最近在动的那次运行。以前跑完的、出过错的不算。"""
+
+    def go(**kw):
+        return ops.check_evolve(conn, NOON, FakeCtl(**kw))
+
+    spend(conn, NOON - 60)
+    loop(conn, "failed", "旧的错", NOON - 86_400, run="old")
+    loop(conn, "paused_budget", "今天已花 10 美元，上限 10")
+    assert go() == ["seed-1 因为预算暂停着：今天已花 10 美元，上限 10"]
+    loop(conn, "failed", "种子评不出分")
+    # 出错退出以后 systemd 在等着重新拉起，这时要看到的是为什么出错
+    assert go(state="activating") == ["seed-1 出错停下了：种子评不出分"]
+    loop(conn, "finished")
+    assert go(state="inactive") == ["seed-1 跑完了 40 次，要接着跑就换个 run 名字或者调大 iterations"]  # fmt: skip
+    loop(conn, "stopped")
+    assert go(state="inactive") == ["服务没在跑（inactive），看 journalctl -u quant-evolve"]
+    loop(conn)
+    assert go() == []
+
+
 def test_evolve_gets_time_to_resume_after_midnight(conn):
     midnight = NOON - 12 * 3600
     spend(conn, midnight - 5 * 3600)
-    assert ops.check_evolve(conn, midnight + 3600, FakeCtl()) == []
-    assert ops.check_evolve(conn, midnight + 3 * 3600, FakeCtl()) == ["服务在跑，但 3.0 小时没有调过模型"]  # fmt: skip
-
-
-def test_evolve_resting_on_the_budget_is_fine(conn):
-    conn.execute("insert into llm_usage values ('openevolve', 'r', 'x', 'm', 1, 1, 10, now())")
-    # 预算按库里的今天算，这里只要「最近一笔已经很久」加「今天到顶」同时成立
-    assert ops.check_evolve(conn, time.time() + 90_000, FakeCtl()) == []
+    for hours, problems in ((1, []), (3, ["服务在跑，但 3.0 小时没有调过模型"])):
+        loop(conn, beat_s=midnight + hours * 3600)
+        assert ops.check_evolve(conn, midnight + hours * 3600, FakeCtl()) == problems
 
 
 def test_switching_the_loop_off_removes_its_row(conn, tmp_path):
