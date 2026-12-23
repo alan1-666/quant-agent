@@ -2,16 +2,16 @@ name: cpp
 # C++：交易和回测的库。测试要加载真实的策略模块，所以 Rust 那边改了也要跑。
 on:
   push:
-    paths: ['libs/**', 'apps/**', 'bench/**', 'fuzz/**', 'CMakeLists.txt', 'CMakePresets.json', '.clang-format', 'sdk/**', 'strategies/**', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'scripts/build_strategy.sh', 'scripts/check_wasm.py', '.github/workflows/cpp.yml']
+    paths: ['libs/**', 'apps/**', 'bench/**', 'fuzz/**', 'config/**', 'CMakeLists.txt', 'CMakePresets.json', '.clang-format', 'sdk/**', 'strategies/**', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'scripts/build_strategy.sh', 'scripts/check_wasm.py', '.github/workflows/cpp.yml']
   pull_request:
-    paths: ['libs/**', 'apps/**', 'bench/**', 'fuzz/**', 'CMakeLists.txt', 'CMakePresets.json', '.clang-format', 'sdk/**', 'strategies/**', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'scripts/build_strategy.sh', 'scripts/check_wasm.py', '.github/workflows/cpp.yml']
+    paths: ['libs/**', 'apps/**', 'bench/**', 'fuzz/**', 'config/**', 'CMakeLists.txt', 'CMakePresets.json', '.clang-format', 'sdk/**', 'strategies/**', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'scripts/build_strategy.sh', 'scripts/check_wasm.py', '.github/workflows/cpp.yml']
 jobs:
   cpp:
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        preset: [release, asan, tsan]
+        preset: [release, asan, tsan] # release 里开着 QUANT_BENCH，微基准也在这里编
     env:
       CC: clang
       CXX: clang++

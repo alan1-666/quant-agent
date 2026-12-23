@@ -33,7 +33,7 @@ create table if not exists ops_check (
     at timestamptz not null default now()
 );
 
-drop view if exists ops_budget, ops_cost_day, ops_run, ops_agent_day, ops_candidate, ops_gate, ops_proposal, ops_gate_latest;
+drop view if exists ops_budget, ops_cost_day, ops_run, ops_agent_day, ops_candidate, ops_gate, ops_proposal, ops_demotion, ops_gate_latest;
 
 -- 今天花了多少、占上限多少。上限是 0 或者没设，都按已经用完算。
 create view ops_budget as
@@ -90,8 +90,13 @@ select c.id, c.created, c.status, c.stage, c.origin ->> 'model' as model, c.buil
            when c.reject_kind = 'source_check' then '源码检查'
            when c.reject_kind = 'compile' then '编译错'
            when c.reject_kind = 'wasm_check' then '模块检查'
+           -- 没跑过晋级门的，先看进化循环自己打的分，再看它自己的回测任务
+           when e.failure = 'fuel' then 'fuel 用完'
+           when e.failure = 'trap' then '运行出错'
+           when e.failure = 'timeout' then '超时'
+           when e.failure = 'no_score' then '分数低' -- 成交太少之类，算不出分。门 1 也这么归
            when f.gate = 1 and not f.detail ? 'score' or f.gate is null and b.error is not null then
-               -- 门 1 没有分数，说明回测没跑完；还没过门的看它自己的回测任务。wasmtime 的原话是 all fuel consumed
+               -- 门 1 没有分数，说明回测没跑完。wasmtime 的原话是 all fuel consumed
                case when coalesce(f.detail ->> 'failures', b.error) like '%all fuel consumed%' then 'fuel 用完' else '运行出错' end
            when f.gate = 1 then '分数低'
            when f.gate = 2 then '不稳健'
@@ -105,7 +110,11 @@ left join lateral (select gate, detail from ops_gate_latest g
 left join lateral (select error from backtest t
                    where t.candidate_id = c.id and t.status = 'failed'
                      and not exists (select from gate_result g where g.candidate_id = c.id)
-                   order by t.id desc limit 1) b on true;
+                   order by t.id desc limit 1) b on true
+left join lateral (select failure from evolve_eval v
+                   where v.candidate_id = c.id
+                     and not exists (select from gate_result g where g.candidate_id = c.id)
+                   order by v.created desc limit 1) e on true;
 
 -- 每道门：试了几个、过了几个、平均花多少钱过一个。
 -- 平均成本 = 账本里的全部费用 ÷ 账本开始记账之后提交、并且过了这道门的候选数。没有一个过，就是空。
@@ -125,10 +134,18 @@ from proposal p
 join candidate c on c.id = p.candidate_id
 left join ops_gate_latest g on g.candidate_id = p.candidate_id and g.gate = 1;
 
+-- 从实盘降回模拟盘的，每个候选只留最近一次。告警读它。
+create view ops_demotion as
+select distinct on (s.candidate_id) s.created, s.candidate_id, d.strategy_id, s.from_stage, s.who, s.why
+from stage_change s
+left join deployment d using (candidate_id)
+where s.from_stage in ('LIVE_SMALL', 'LIVE') and s.to_stage = 'PAPER'
+order by s.candidate_id, s.id desc;
+
 do $$
 begin
     if exists (select from pg_roles where rolname = 'grafana') then
         execute format('grant usage on schema %I to grafana', current_schema());
-        grant select on ops_check, ops_budget, ops_cost_day, ops_run, ops_agent_day, ops_candidate, ops_gate, ops_proposal to grafana;
+        grant select on ops_check, ops_budget, ops_cost_day, ops_run, ops_agent_day, ops_candidate, ops_gate, ops_proposal, ops_demotion to grafana;
     end if;
 end $$;

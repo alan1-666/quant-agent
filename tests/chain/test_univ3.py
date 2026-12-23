@@ -2,13 +2,17 @@
 
 import json
 import random
+import threading
+import traceback
 from decimal import Decimal, getcontext
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import httpx
 import polars as pl
 import pytest
 
+from research.chain import bars
 from research.chain import univ3 as u
 from research.chain import v3math as m
 
@@ -221,6 +225,108 @@ def test_waits_for_the_daily_quota_instead_of_giving_up(monkeypatch):
     with httpx.Client(transport=httpx.MockTransport(lambda _: replies.pop(0))) as client:
         assert u.http_rpc(client, 0)("eth_blockNumber", []) == "0x1"
     assert slept == 20 * [7200] + [0]
+
+
+KEY = "k3y0123456789abcdef"
+
+
+@pytest.mark.parametrize(
+    "status, body",
+    [
+        (401, f"Must be authenticated! /v2/{KEY}"),
+        (403, "Forbidden"),
+        # 2026-12-24 从现在用的网关上录的：不带密钥时它回 429，不是 401
+        (429, '{"jsonrpc":"2.0","id":null,"error":{"code":-32005,"message":"Public access is temporarily limited, use an access key"}}'),
+    ],
+)  # fmt: skip
+def test_a_node_that_wants_a_key_stops_at_once_and_the_key_stays_hidden(status, body, monkeypatch):
+    calls = []
+    monkeypatch.setattr(u.time, "sleep", lambda _: pytest.fail("不该等"))
+
+    def handler(request):
+        calls.append(request)
+        return httpx.Response(status, text=body)
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        rpc = u.http_rpc(client, 0, f"https://node.example/v2/{KEY}?token={KEY}")
+        with pytest.raises(u.NodeRefused, match=f"node.example 不让用：HTTP {status}") as e:
+            rpc("eth_getLogs", [])
+    assert len(calls) == 1 and KEY not in str(e.value)
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        lambda: httpx.Response(400, text=f"bad path /v2/{KEY}"),
+        lambda: httpx.Response(503, text=f"upstream /v2/{KEY} down"),
+        lambda: httpx.Response(200, json={"id": 0, "error": {"message": f"no plan for {KEY}"}}),
+        lambda: (_ for _ in ()).throw(httpx.ConnectError(f"cannot reach /v2/{KEY}")),
+    ],
+)
+def test_no_error_carries_the_key(reply, monkeypatch):
+    monkeypatch.setattr(u.time, "sleep", lambda _: None)
+    with httpx.Client(transport=httpx.MockTransport(lambda _: reply())) as client:
+        with pytest.raises(RuntimeError, match="node.example") as e:
+            u.http_rpc(client, 0, f"https://node.example/v2/{KEY}")("eth_getLogs", [])
+    assert KEY not in "".join(traceback.format_exception(e.value)) and "***" in str(e.value)
+
+
+def test_node_file(tmp_path):
+    path = tmp_path / "node.json"
+
+    def put(text, mode=0o600):
+        path.write_text(text)
+        path.chmod(mode)
+
+    url = f"https://node.example/v2/{KEY}"
+    put(json.dumps({"nodes": [url]}))
+    assert u.node_url(path, "x") == url and u.node_url(None, "x") == "x"
+    for text, mode, why in [
+        (json.dumps({"nodes": [url]}), 0o640, "权限 600"),
+        (json.dumps({"nodes": [url, url]}), 0o600, "正好一个"),
+        (json.dumps({"nodes": []}), 0o600, "正好一个"),
+        (json.dumps([url]), 0o600, "正好一个"),
+        (f'{{"nodes": ["{url}"', 0o600, "正好一个"),
+        (json.dumps({"nodes": [f"http://node.example/{KEY}"]}), 0o600, "https"),
+    ]:
+        put(text, mode)
+        with pytest.raises(u.NodeRefused, match=why) as e:
+            u.node_url(path, "x")
+        assert KEY not in "".join(traceback.format_exception(e.value))
+    link = tmp_path / "link"
+    link.symlink_to(path)
+    for bad in (link, tmp_path / "没有"):
+        with pytest.raises(u.NodeRefused, match="打不开"):
+            u.node_url(bad, "x")
+
+
+@pytest.mark.parametrize("module, command", [(u, ["index", "--from-block", "0"]), (bars, ["gas"])])
+def test_the_command_exits_with_2_when_the_node_wants_a_key(module, command, tmp_path, capsys):
+    """真的起一个本机 HTTP 服务，走命令行。退出码 2 是告诉 systemd 不用再拉起。"""
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers["content-length"]))
+            self.send_response(403)
+            self.end_headers()
+
+        def log_message(self, *_):
+            pass
+
+    lake = tmp_path / "lake/uniswap_v3_arb" / u.NAME
+    lake.mkdir(parents=True)
+    row = dict.fromkeys(u.SCHEMA) | {"block": 1, "log_index": 0, "time_s": 60, "kind": "mint"}
+    pl.DataFrame([row], schema=u.SCHEMA).write_parquet(lake / "0.parquet")
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        node = tmp_path / "node.json"
+        node.write_text(json.dumps({"nodes": [f"http://127.0.0.1:{server.server_port}/v2/{KEY}"]}))
+        node.chmod(0o600)
+        with pytest.raises(SystemExit) as e:
+            module.main([*command, "--root", str(tmp_path), "--node-file", str(node)])
+        server.shutdown()
+    err = capsys.readouterr().err
+    assert e.value.code == 2 and "不让用" in err and KEY not in err
 
 
 def test_check_reports_missing_chunks(tmp_path):

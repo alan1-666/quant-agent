@@ -3,6 +3,8 @@
     python -m research.chain.univ3 index --from-block 280000000   # 拉到链头附近为止，中断了重跑就接着拉
     python -m research.chain.univ3 check                          # 离线自检。有问题退出码 3
 
+带密钥的节点用 --node-file 给，文件里写 {"nodes": ["https://…"]}，权限 600。节点不让用时退出码 2。
+
 目录（在 data/ 下，不进仓库）：
     data/lake/uniswap_v3_arb/WETHUSDC_500/<起始块>.parquet        每个文件正好 5 万个块
 
@@ -11,10 +13,15 @@
 """
 
 import argparse
+import json
+import os
+import re
+import stat
 import sys
 import time
 from collections import Counter
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -25,6 +32,7 @@ from research.chain import v3math
 
 # 官方公共节点（arb1.arbitrum.io）的日志里 blockTimestamp 恒为 0，不能用；这个网关给的是真实时间。
 # 事件内容和官方节点抽查过 4 段、1.5 万条，逐条相同。
+# 2026-12-24 实测：不带密钥时它回 429，说公共访问暂时受限、要用密钥。拿到密钥后写进节点文件。
 URL = "https://arbitrum.gateway.tenderly.co"
 POOL = "0xC6962004f452bE9203591991D15f6b388e09E8D0"  # token0 WETH，token1 USDC
 FEE = 500  # 0.05%
@@ -62,12 +70,52 @@ def quota_wait_s(headers: httpx.Headers) -> float:
     return min(max(wait, 60), 25 * 3600)
 
 
+class NodeRefused(Exception):
+    """节点用不了：要密钥、密钥不对，或者节点文件写错了。再试多少次都一样，要人来处理。退出码 2。"""
+
+
+def node_url(path: Path | None, default: str) -> str:
+    """节点地址，给了文件就用文件里的。地址里常带着密钥，所以不从命令行收，报错也不带文件内容。
+
+    格式和 trader 的节点文件一样，只是这里正好要一个。
+    """
+    if path is None:
+        return default
+    try:  # 打开以后再查，查的和读的一定是同一个文件。O_NONBLOCK 是怕指到一个管道，打开时就卡住
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError as e:
+        raise NodeRefused(f"节点文件 {path} 打不开：{e.strerror}") from None
+    with open(fd) as f:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
+            raise NodeRefused(f"{path} 必须是自己的普通文件，而且只有自己能读（权限 600）")
+        try:
+            [url] = json.load(f)["nodes"]
+        except (ValueError, KeyError, TypeError):
+            raise NodeRefused(f'{path} 要写成 {{"nodes": ["https://…"]}}，正好一个地址') from None
+    if not isinstance(url, str) or not url.startswith(("https://", "http://127.0.0.1:")):
+        raise NodeRefused(f"{path} 里的地址要用 https，否则密钥是明文传的")
+    return url
+
+
+def _hide(text: str, url: str) -> str:
+    """节点的报错里可能带着请求的地址。把域名后面的每一截都遮掉：密钥可能在路径里，也可能在参数里。"""
+    for part in re.split(r"[/?&=]", url.split("://", 1)[1])[1:]:
+        if len(part) >= 8:  # 短的是 v2、rpc 这类，不是密钥
+            text = text.replace(part, "***")
+    return text[:300]
+
+
 class TooManyLogs(Exception):
     """这一段的事件超过节点一次能给的数量，要拆小。"""
 
 
 def post(client: httpx.Client, url: str, calls: list[tuple[str, list]], pause_s: float) -> list:
-    """发一个或一批请求，按顺序返回各自的结果。限流、断网、节点报错都退避重试，只重发没成功的。"""
+    """发一个或一批请求，按顺序返回各自的结果。限流、断网、节点报错都退避重试，只重发没成功的。
+
+    节点说要密钥、或者密钥不对的，马上停。报错里只写域名，不写完整地址。
+    """
+    host = httpx.URL(url).host
     pending = [
         {"jsonrpc": "2.0", "id": i, "method": m, "params": params}
         for i, (m, params) in enumerate(calls)
@@ -82,30 +130,35 @@ def post(client: httpx.Client, url: str, calls: list[tuple[str, list]], pause_s:
                 print(f"今天的流量用完了，等 {wait / 3600:.1f} 小时后继续", flush=True)
                 time.sleep(wait)
                 continue
-            if r.status_code == 429 or r.status_code >= 500:
-                why = f"HTTP {r.status_code}"
+            if r.status_code != 200:
+                why = f"HTTP {r.status_code} {_hide(r.text, url)}"
+                # 有的网关不带密钥时回 429 而不是 401，要看正文才知道等下去没有用
+                if r.status_code in (401, 403) or "access key" in r.text.lower():
+                    raise NodeRefused(f"{host} 不让用：{why}。要换一个能用的密钥，写进节点文件")
+                if r.status_code != 429 and r.status_code < 500:
+                    raise RuntimeError(f"{host} 拒绝了请求：{why}")
             else:
-                body = r.raise_for_status().json()
+                body = r.json()
                 for x in body if isinstance(body, list) else [body]:
                     if "error" not in x:
                         results[x["id"]] = x["result"]
                         continue
-                    why = str(x["error"])
+                    why = _hide(str(x["error"]), url)
                     if any(text in why for text in TOO_MANY):
                         raise TooManyLogs(why)
         except httpx.TransportError as e:
-            why = repr(e)
+            why = _hide(repr(e), url)
         left = [q for q in pending if q["id"] not in results]
         failures = 0 if len(left) < len(pending) else failures + 1
         if failures == 8:
-            raise RuntimeError(f"{calls[0][0]} 重试 8 次仍然失败：{why}")
+            raise RuntimeError(f"{host} 的 {calls[0][0]} 重试 8 次仍然失败：{why}")
         time.sleep(min(5 * 2**failures, 300) if failures else pause_s)
         pending = left
     return [results[i] for i in range(len(calls))]
 
 
-def http_rpc(client: httpx.Client, pause_s: float = PAUSE_S) -> Rpc:
-    return lambda method, params: post(client, URL, [(method, params)], pause_s)[0]
+def http_rpc(client: httpx.Client, pause_s: float = PAUSE_S, url: str = URL) -> Rpc:
+    return lambda method, params: post(client, url, [(method, params)], pause_s)[0]
 
 
 # ---- 解码 ----
@@ -332,19 +385,31 @@ def check(lake: Path) -> Report:
     return report
 
 
+@contextmanager
+def needs_node() -> Iterator[None]:
+    """节点用不了时用退出码 2 退出，一句话说清楚。和别的出错分开：systemd 靠它不再反复拉起。"""
+    try:
+        yield
+    except NodeRefused as e:
+        print(e, file=sys.stderr)
+        sys.exit(2)
+
+
 def main(argv: list[str] | None = None) -> None:
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     p.add_argument("command", choices=["index", "check"])
     p.add_argument("--root", type=Path, default=Path("data"))
     p.add_argument("--from-block", type=int)
+    p.add_argument("--node-file", type=Path, help="带密钥的节点地址，不给就用公共网关")
     args = p.parse_args(argv)
     lake = args.root / "lake" / "uniswap_v3_arb" / NAME
     if args.command == "index":
         if args.from_block is None:
             p.error("index 要给 --from-block")
-        with httpx.Client(timeout=120) as client:
-            n = index(lake, http_rpc(client), args.from_block, lambda s: print(s, flush=True))
-        print(f"新拉 {n} 段")
+        with needs_node(), httpx.Client(timeout=120) as client:
+            rpc = http_rpc(client, url=node_url(args.node_file, URL))
+            n = index(lake, rpc, args.from_block, lambda s: print(s, flush=True))
+            print(f"新拉 {n} 段")
         return
     report = check(lake)
     swaps = sum(n for k, n in report.counts.items() if k not in ("mint", "burn"))

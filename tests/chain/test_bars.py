@@ -1,6 +1,7 @@
 import random
 from decimal import ROUND_HALF_UP, Decimal, localcontext
 
+import numpy as np
 import polars as pl
 import pytest
 
@@ -69,8 +70,8 @@ def test_bars_by_hand(tmp_path):
             0: [
                 change(1, t, "mint", 5, -10, 10),  # 还没有状态，不影响
                 swap(2, t + 30, 3000),  # 第一笔：1000 分钟不完整，不出 K 线
-                swap(3, t + 60, 3010),  # 正好在整分钟上，属于 1001
-                swap(4, t + 90, 2990, amount0=2 * 10**18),
+                swap(3, t + 60, 3010, amount0=10**18 + 3 * 10**13),  # 正好在整分钟上，属于 1001
+                swap(4, t + 90, 2990, amount0=2 * 10**18 + 3 * 10**13),  # 零头加起来才够进一位
                 swap(5, t + 119, 3005, liquidity=2000),
                 # 1002 没有任何事件
                 change(6, t + 180, "mint", 500, -10, 10),  # 1003：在区间内
@@ -88,13 +89,26 @@ def test_bars_by_hand(tmp_path):
     minute = 60_000_000_000
     want = [
         # 开     高     低     收    成交量 流动性 gas
-        (1001, 3000, 3010, 2990, 3005, 4.0, 2000.0, 11),
+        (1001, 3000, 3010, 2990, 3005, 4.0001, 2000.0, 11),
         (1002, 3005, 3005, 3005, 3005, 0.0, 2000.0, 11),
         (1003, 3005, 3005, 3005, 3005, 0.0, 2400.0, 12),
         (1004, 3005, 3030, 3005, 3030, 2.0, 2400.0, 14),
     ]
     rows = list(zip(*(a.tolist() for a in got.values()), strict=True))
     assert rows == [(m * minute, *(x * 10**4 for x in p), v, q, g) for m, *p, v, q, g in want]
+
+
+def test_volume_is_rounded_like_the_live_gateway():
+    """实盘的网关把一分钟的成交量四舍五入成 4 位小数的整数，策略看到的是它除以 10^4。两边要逐位相同。"""
+    unit = 10**14  # 最小的一格是 0.0001 WETH
+    assert [bars.volume(w) for w in (0, unit // 2 - 1, unit // 2, unit)] == [
+        0.0,
+        0.0,
+        0.0001,
+        0.0001,
+    ]
+    for raw in np.random.default_rng(0).integers(0, 10**10, 1000).tolist():
+        assert bars.volume(raw * unit + unit // 2 - 1) == raw / 10**4
 
 
 def test_refuses_incomplete_or_inconsistent_input(tmp_path):

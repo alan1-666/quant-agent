@@ -24,7 +24,8 @@ from research.data.colfile import write_dataset
 HEADER_URL = "https://arbitrum-one.public.blastapi.io"  # 能一批取很多旧块的区块头
 HEADER_BATCH, HEADER_PAUSE_S = 100, 1.5  # 实测持续只给每秒约 60 个
 PRICE_EXP = 4  # 1 WETH 值多少 USDC，保留 4 位小数；数量也是 4 位，加起来不超过 8
-WEI = 10**18
+QTY_EXP = 4
+LOT_WEI = 10 ** (18 - QTY_EXP)
 _SCALE = 10 ** (18 - 6 + PRICE_EXP)  # WETH 18 位小数，USDC 6 位
 
 GetHeaders = Callable[[list[int]], list[dict]]
@@ -35,16 +36,24 @@ def price_fixed(sqrt_price_x96: int) -> int:
     return (sqrt_price_x96 * sqrt_price_x96 * _SCALE + (1 << 191)) >> 192
 
 
+def volume(wei: int) -> float:
+    """成交量先四舍五入到 4 位小数，再变成浮点。实盘的网关就是这么取整的（uniswap_v3/src/feed.cpp），
+
+    这里多留几位的话，用到成交量的策略在回测和实盘里看到的就不是同一个数，对齐测试过不了。
+    """
+    return (2 * wei + LOT_WEI) // (2 * LOT_WEI) / 10**QTY_EXP
+
+
 # ---- gas 价 ----
 
 
-def http_headers(client: httpx.Client) -> GetHeaders:
+def http_headers(client: httpx.Client, url: str = HEADER_URL) -> GetHeaders:
     def get(blocks: list[int]) -> list[dict]:
         out = []
         for i in range(0, len(blocks), HEADER_BATCH):
             part = blocks[i : i + HEADER_BATCH]
             calls = [("eth_getBlockByNumber", [hex(b), False]) for b in part]
-            out += univ3.post(client, HEADER_URL, calls, HEADER_PAUSE_S)
+            out += univ3.post(client, url, calls, HEADER_PAUSE_S)
         return out
 
     return get
@@ -104,7 +113,7 @@ def build_bars(lake: Path, gas: Path) -> dict[str, np.ndarray]:
     state: univ3.State | None = None
     minute = -1  # 正在累计的分钟
     skip_first = True  # 第一笔交易所在的分钟不完整
-    o = h = lo = volume = fee = 0
+    o = h = lo = traded = fee = 0
     fees: dict[int, int] = {}
     for first in starts:
         for t, f in (
@@ -124,17 +133,17 @@ def build_bars(lake: Path, gas: Path) -> dict[str, np.ndarray]:
             while minute < now:
                 fee = fees.pop(minute, fee)
                 if not skip_first:
-                    values = (minute, o, h, lo, state[0], volume, state[1], fee)
+                    values = (minute, o, h, lo, state[0], traded, state[1], fee)
                     for column, v in zip(out.values(), values, strict=True):
                         column.append(v)
                 skip_first = False
                 minute += 1
                 o = h = lo = state[0]
-                volume = 0
+                traded = 0
             state = univ3.next_state(state, row)
             if row["kind"] == "swap":
                 h, lo = max(h, state[0]), min(lo, state[0])
-                volume += abs(int(row["amount0"]))
+                traded += abs(int(row["amount0"]))
 
     minutes = np.array(out["minute"], dtype=np.int64)
     check_minutes(minutes * 60_000, univ3.NAME)
@@ -145,7 +154,7 @@ def build_bars(lake: Path, gas: Path) -> dict[str, np.ndarray]:
     return {
         "open_time_ns": minutes * 60_000_000_000,
         **prices,
-        "volume": np.array([v / WEI for v in out["volume"]], dtype=np.float64),
+        "volume": np.array([volume(v) for v in out["volume"]], dtype=np.float64),
         # 流动性会超过 int64 的上限（实测到过 1.0e19），用浮点存，相对误差不超过 2^-53
         "liquidity": np.array([float(v) for v in out["liquidity"]], dtype=np.float64),
         "gas_price_wei": np.array(out["gas_price_wei"], dtype=np.int64),
@@ -156,7 +165,7 @@ def refdata_entry(instrument_id: int) -> dict:
     """成交模型要的参数。gas 实测一笔约 21 万，按 30 万算；单笔冲击上限 10 个基点。"""
     return {
         "id": instrument_id, "venue": "uniswap_v3_arb", "kind": "spot", "symbol": univ3.NAME,
-        "price_exp": PRICE_EXP, "qty_exp": 4, "tick": "0.0001", "lot": "0.0001", "min_notional": "1",
+        "price_exp": PRICE_EXP, "qty_exp": QTY_EXP, "tick": "0.0001", "lot": "0.0001", "min_notional": "1",
         "maker_fee": "0", "taker_fee": f"{univ3.FEE / 1e6:g}", "slippage": "0",
         "pool": {"base_decimals": 18, "quote_decimals": 6, "gas_units": 300_000, "max_impact": "0.001"},
     }  # fmt: skip
@@ -166,12 +175,14 @@ def main(argv: list[str] | None = None) -> None:
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     p.add_argument("command", choices=["gas", "convert", "refdata"])
     p.add_argument("--root", type=Path, default=Path("data"))
+    p.add_argument("--node-file", type=Path, help="gas 用的节点，不给就用公共节点。格式同 univ3")
     args = p.parse_args(argv)
     lake = args.root / "lake" / "uniswap_v3_arb" / univ3.NAME
     gas = args.root / "lake" / "uniswap_v3_arb" / f"{univ3.NAME}_gas"
     if args.command == "gas":
-        with httpx.Client(timeout=60) as client:
-            print(f"新取 {fetch_gas(lake, gas, http_headers(client))} 段")
+        with univ3.needs_node(), httpx.Client(timeout=60) as client:
+            get = http_headers(client, univ3.node_url(args.node_file, HEADER_URL))
+            print(f"新取 {fetch_gas(lake, gas, get)} 段")
         return
     if args.command == "refdata":
         ids = json.loads(Path("config/instruments.json").read_text())

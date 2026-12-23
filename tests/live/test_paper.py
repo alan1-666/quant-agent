@@ -1,10 +1,14 @@
 """门 5：跑满 14 天、偏差在阈值内。比对函数用假的，只核对这边传过去的时间段和判断。"""
 
 import json
+import math
+import re
 from datetime import UTC, date, datetime
 
+import numpy as np
 import pytest
 
+from research.data import colfile
 from research.gates import paper as gate
 from research.gates.__main__ import check_paper, start_paper
 from research.mcp_server.server import DAY_NS, Config
@@ -75,9 +79,62 @@ def test_days_that_do_not_count(cfg, conn, running, spoil):
     if spoil == "是进模拟盘之前的":
         conn.execute("update stage_change set created = '2029-12-28' where to_stage = 'PAPER'")
     out, asked = run(cfg, conn, running)
-    days = {"短一天": 13, "是进模拟盘之前的": 4, "是实盘的": 0}.get(spoil, 4)
+    days = {"短一天": 13, "是实盘的": 0}.get(spoil, 4)
     assert not out["passed"] and asked == [] and out["detail"]["days"] == days
     assert f"只有 {days} 天" in gate.describe(running, out)
+
+
+def test_the_reasons_say_what_is_really_wrong(cfg, conn, running):
+    """同一个策略号写成了实盘的，要单独说出来，也不能凑进模拟盘的分钟数。今天还没过完，不能说它没跑满。"""
+    for d in range(-31, 0):  # 从进模拟盘的 12-01 起
+        minutes(conn, d, 700 if d == -5 else 1440)
+    minutes(conn, -5, 740, first=700, mode="live")
+    minutes(conn, 0, 300)
+    out, _ = run(cfg, conn, running)
+    assert out["detail"]["failures"] == [
+        "连续跑满的只有 4 天，至少要 14 天",
+        "账户 101 上还有策略 1（live）的权益记录，登记库里这个账户该跑策略 1（paper）",
+        "有 1 天没跑满，最近的是 2029-12-27，1440 分钟里只有 700 分钟有权益记录",
+    ]
+
+
+def test_only_the_last_fourteen_days_are_compared(cfg, conn, running):
+    """刚进来时空仓，差出来的收益不能永远留在累计值里。"""
+    for d in range(-30, 0):
+        minutes(conn, d)
+    out, asked = run(cfg, conn, running)
+    assert out["passed"] and out["detail"]["days"] == 30 and asked == [(-14, 0)]
+    assert "连续跑满 30 天，比的是最近 14 天" in gate.describe(running, out)
+
+
+def fill(conn, seq, day):
+    conn.execute("insert into live_fill values (101, %s, 1, 'paper', 1, 1, %s, 1, 1, false, 1, 1, 0)", (seq, round((TODAY + day) * DAY_NS)))  # fmt: skip
+
+
+@pytest.mark.parametrize(
+    "entered, off, fills, says",
+    [
+        (-20, None, [-9.5], "从 2029-12-12 连续跑起，到 2029-12-22 12:00 才第一次成交.*2030-01-06 以后"),
+        (-20, None, [-15, -9.5], None),  # 比对之前就调过仓了，偏差是真的
+        (-20, -17, [-18, -9.5], "从 2029-12-16 连续跑起，到 2029-12-22 12:00"),  # 断过，断之前的不算
+        (-14.5, None, [-14.4, -13.9], None),  # 中午进来的，当天就建了仓。那天没跑满，但不是断过
+        (-20, None, [], None),
+    ],
+)  # fmt: skip
+def test_a_late_first_trade_is_pointed_out(cfg, conn, running, entered, off, fills, says):
+    """隔几天才换仓的策略，进来以后要等一阵两边仓位才一样。没过时要说出来，还要说几号再来。"""
+    at = datetime.fromtimestamp((TODAY + entered) * 86400, UTC)
+    conn.execute("update stage_change set created = %s where to_stage = 'PAPER'", (at,))
+    for d in range(math.floor(entered), 0):
+        if d != off:
+            missed = round(max(0, entered - d) * 1440)  # 进来那天，进来之前的几分钟
+            minutes(conn, d, 1440 - missed, first=missed)
+    for i, day in enumerate(fills):
+        fill(conn, i, day)
+    out, asked = run(cfg, conn, running, gate.Deviation(**GOOD.__dict__ | {"ok": False, "breaches": ["收益差"]}))  # fmt: skip
+    assert asked == [(-14, 0)] and out["detail"]["failures"][0] == "收益差"
+    rest = out["detail"]["failures"][1:]
+    assert re.search(says, rest[0]) if says else rest == []
 
 
 @pytest.mark.parametrize(
@@ -126,6 +183,66 @@ def test_one_candidate_that_cannot_be_checked_does_not_stop_the_rest(cfg, conn, 
     with pytest.raises(SystemExit, match=f"候选 {a}：没查成，RuntimeError：没法比"):
         check_paper(cfg, conn, [])
     assert f"候选 {b}：模拟盘连续跑满 0 天" in capsys.readouterr().out
+
+
+def test_a_backtest_shorter_than_the_paper_run_says_which_data_is_missing(cfg, conn, running):
+    """官方行情按月出，跑门 5 时当月的多半还没有。要说清楚差到哪天、怎么补，不能只说某一刻没有权益。"""
+
+    def short(cfg_, wasm, params, out):
+        end = NOW // DAY_NS * DAY_NS - 3 * DAY_NS
+        i64 = lambda *v: np.array(v, dtype="<i8")  # noqa: E731
+        colfile.write_dataset(out / "equity", {"time_ns": i64(end), "equity": i64(10**12)})
+        colfile.write_dataset(out / "fills", {k: i64(1) for k in ("ts_ns", "instrument_id", "side", "is_maker", "price", "qty", "fee")})  # fmt: skip
+        (out / "result.json").write_text(json.dumps({"equity": {"initial": "10000"}, "params": {"leverage_bp": 10_000}}))  # fmt: skip
+        return 0, ""
+
+    cfg.run_backtest = short
+    for d in range(-14, 0):
+        minutes(conn, d)
+    with pytest.raises(RuntimeError, match="行情只到 2029-12-29 00:00，模拟盘要比到 2030-01-01 00:00.*research.align.fetch"):  # fmt: skip
+        gate.run_paper_gate(cfg, conn, running, gate.aligned, NOW)
+
+
+@pytest.mark.parametrize(
+    "bars_from, tested, traded, ok",
+    [
+        (-30, [-13.9], [-14.5], False),  # 比对开始时模拟盘已经有仓位，回测还空着：在预热
+        (-30, [-14.1], [-14.5], True),
+        (-30, [-9.9], [-9.9], True),  # 两边都在等同一个换仓日
+        (-30, [-9.9], [-31, -9.9], True),  # 上一次在模拟盘时的成交，和这次无关
+        (-13.5, [], [], False),
+    ],
+)
+def test_history_too_short_to_warm_up_is_an_error(cfg, conn, running, bars_from, tested, traded, ok):  # fmt: skip
+    """拿还在预热的回测去比，会把好的模拟盘说成有偏差。这是数据没给够，不能记成没过。"""
+    ns = lambda days: np.array([round((TODAY + d) * DAY_NS) for d in days], dtype="<i8")  # noqa: E731
+
+    def backtest(cfg_, wasm, params, out):
+        n = len(tested)
+        at = np.arange(ns([bars_from])[0], TODAY * DAY_NS + 1, 60 * 10**9, dtype="<i8")
+        colfile.write_dataset(out / "equity", {"time_ns": at, "equity": np.full(len(at), 10**12, dtype="<i8")})  # fmt: skip
+        ones = dict.fromkeys(("instrument_id", "side", "price", "qty"), np.ones(n, dtype="<i8"))
+        zeros = dict.fromkeys(("is_maker", "fee"), np.zeros(n, dtype="<i8"))
+        colfile.write_dataset(out / "fills", {"ts_ns": ns(tested), **ones, **zeros})
+        (out / "result.json").write_text(json.dumps({"equity": {"initial": "10000"}, "params": {"leverage_bp": 10_000}}))  # fmt: skip
+        return 0, ""
+
+    cfg.run_backtest = backtest
+    cfg.refdata.write_text(json.dumps({"instruments": [{"id": 1, "price_exp": 2, "qty_exp": 3}]}))
+    conn.execute("update stage_change set created = '2029-12-12' where to_stage = 'PAPER'")
+    for d in range(-20, 0):
+        minutes(conn, d)
+    for i, day in enumerate(traded):
+        fill(conn, i, day)
+    if ok:
+        gate.run_paper_gate(cfg, conn, running, gate.aligned, NOW)
+        return
+    why = (
+        "到比对的起点 2029-12-18 00:00，同期回测还没开始交易.*--from 要从进模拟盘那天（2029-12-12）"
+    )
+    with pytest.raises(RuntimeError, match=why):
+        gate.run_paper_gate(cfg, conn, running, gate.aligned, NOW)
+    assert conn.execute("select from gate_result where gate = 5").fetchone() is None
 
 
 def test_only_for_strategies_in_paper(cfg, conn, running):

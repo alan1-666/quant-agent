@@ -82,7 +82,7 @@ def test_every_query_in_the_files_is_covered():
         "今天的预算用了多少", "今天花了 / 上限（美元）", "自检", "每天的费用（美元）", "agent 每天的步数和工具报错率",
         "每次运行", "每小时候选数", "候选停在哪里", "各道门的通过率，和平均花多少钱过一个", "提案",
     }  # fmt: skip
-    assert set(alerts()) == {"budget-80", "budget-100", "data-gap", "evolve-stopped", "unit-failed"}
+    assert set(alerts()) == {"budget-80", "budget-100", "data-gap", "evolve-stopped", "unit-failed", "strategy-demoted"}  # fmt: skip
 
 
 def test_empty_tables_do_not_break_any_panel(conn):
@@ -180,14 +180,8 @@ def test_candidates_gates_and_proposals(conn):
 GATES = "各道门的通过率，和平均花多少钱过一个"
 
 
-def allow_gate_5(conn) -> None:
-    """门 5 由模拟盘那一步写，放开这条约束的建表语句在它自己的改动里。"""
-    conn.execute("alter table gate_result drop constraint gate_result_gate_check")
-
-
 def test_a_failed_gate_voids_the_later_ones(conn):
     """重跑停在第一道没过的门，后面各道上次的行还在表里，不能再算成试过、通过。"""
-    allow_gate_5(conn)
     usage(conn, "openevolve", "1", "6", D1)
     c = candidate(conn, 1, D1, stage="ROBUST")
     for n in (1, 2, 3, 4):
@@ -201,13 +195,36 @@ def test_a_failed_gate_voids_the_later_ones(conn):
 
 def test_the_paper_gate_does_not_hide_the_earlier_ones(conn):
     """模拟盘跑满十几天才判门 5，那时数据更新过，环境和门 1 到 4 不一样。"""
-    allow_gate_5(conn)
     c = candidate(conn, 1, D1, stage="PAPER")
     for n in (1, 2, 3, 4):
         gate(conn, c, n, True, D1, env="d1", score=0.8)
     gate(conn, c, 5, False, D2, env="d2")
     assert [r[2:4] for r in run(conn, GATES)] == [(1, 1)] * 4 + [(1, 0)]
     assert [r[0] for r in run(conn, "候选停在哪里")] == ["模拟盘"]
+
+
+def test_the_loops_own_verdict_counts_until_the_gates_have_run(conn):
+    """循环里的候选大多到不了晋级门，停在哪里只有它自己的打分表知道。"""
+
+    def grade(cand, failure, at, env="e"):
+        conn.execute("insert into evolve_eval (candidate_id, env_sha256, score, raw, failure, ms, created) values (%s, %s, 0, null, %s, 1, %s)", (cand, env, failure, at))  # fmt: skip
+
+    def stops():
+        return {name: n for name, n, _ in run(conn, "候选停在哪里")}
+
+    for i, failure in enumerate(["trap", "fuel", "timeout", "no_score", None]):
+        grade(candidate(conn, i, D1), failure, D1)
+    assert stops() == {"运行出错": 1, "fuel 用完": 1, "超时": 1, "分数低": 1, "还没过门": 1}
+    grade(candidate(conn, 9, D1, reject="compile"), "compile", D1)
+    assert stops()["编译错"] == 1
+    twice = candidate(conn, 10, D1)
+    grade(twice, "timeout", D1, env="old")
+    grade(twice, None, D2, env="new")  # 换了环境重评，过了
+    assert stops()["超时"] == 1 and stops()["还没过门"] == 2
+    grade(twice, "trap", D2 + timedelta(hours=1), env="newer")
+    gate(conn, twice, 1, True, D2, score=0.8)  # 跑过晋级门的，只看晋级门
+    gate(conn, twice, 2, False, D2)
+    assert stops()["不稳健"] == 1 and stops()["运行出错"] == 1
 
 
 def firing(conn, uid: str) -> set[str]:
@@ -262,10 +279,27 @@ def test_check_alerts(conn):
     }  # fmt: skip
 
 
-def test_no_data_means_trouble_unless_the_loop_is_off():
-    """采集和预算查不到数就是出事了；进化循环没有那一行，是人停的。"""
+def test_a_strategy_falling_out_of_live_is_reported_for_a_day(conn):
+    now = datetime.now(UTC)
+    cand = candidate(conn, 1, D1, stage="DEDUP")
+    sid = store.start_paper(conn, cand, account_id=101, capital=10**12, leverage_bp=10_000, instruments=[1])  # fmt: skip
+    assert firing(conn, "strategy-demoted") == set()  # 第一次进模拟盘不是降级
+    conn.execute("update candidate set stage = 'LIVE_SMALL'")
+    store.set_stage(conn, cand, "PAPER", who="decay", why="回撤 12.0% 超过了 9.0%")
+    name = f"候选 {cand}，策略 {sid}"
+    assert firing(conn, "strategy-demoted") == {name}
+    sql = alerts()["strategy-demoted"]["data"][0]["model"]["rawSql"]
+    # 文字列都会变成告警的标签，通知里看得到。同一个策略一天里降两次也只能有一行：标签重复 Grafana 会报错
+    conn.execute("insert into stage_change (candidate_id, from_stage, to_stage, who, why) values (%s, 'LIVE', 'PAPER', 'decay', '又降了')", (cand,))  # fmt: skip
+    assert conn.execute(sql).fetchall() == [{"name": name, "why": "又降了", "value": 1}]
+    conn.execute("update stage_change set created = %s", (now - timedelta(hours=25),))
+    assert firing(conn, "strategy-demoted") == set()
+
+
+def test_no_data_means_trouble_unless_that_is_normal():
+    """采集和预算查不到数就是出事了；进化循环没有那一行，是人停的；没有策略被降级，本来就没有行。"""
     states = {uid: r["noDataState"] for uid, r in alerts().items()}
-    assert states.pop("evolve-stopped") == "OK"
+    assert {states.pop("evolve-stopped"), states.pop("strategy-demoted")} == {"OK"}
     assert set(states.values()) == {"Alerting"}
     assert {r["execErrState"] for r in alerts().values()} == {"Alerting"}
 
@@ -285,18 +319,24 @@ def test_views_are_out_of_the_models_reach():
     paths = [*(REPO / "research/mcp_server").rglob("*.py"), *(REPO / "research/evolve").rglob("*.py"), *(REPO / "agent/src").glob("*.ts"), *(REPO / "agent/skills").rglob("*.md")]  # fmt: skip
     assert paths
     views = re.findall(r"create view (\w+)", (REPO / "research/ledger/views.sql").read_text())
-    assert len(views) == 8
+    assert len(views) == 9
     assert [p.name for p in paths if any(v in p.read_text() for v in views)] == []
 
 
-def test_grafana_role_only_sees_the_views(conn):
-    """角色是整个数据库共用的，已经有同名的就只在事务里临时用一下，最后全部回滚。"""
+def test_grafana_role_reads_what_it_shows_and_nothing_else(conn):
+    """看板和告警用到的视图都要给它授权，漏一个，那块看板就空着、那条告警就因为查询出错一直响。
+
+    角色是整个数据库共用的，已经有同名的就只在事务里临时用一下，最后全部回滚。
+    """
     with conn.transaction(force_rollback=True):
         if not conn.execute("select from pg_roles where rolname = 'grafana'").fetchone():
             conn.execute("create role grafana")
         init(conn)
         conn.execute("set local role grafana")
-        conn.execute("select * from ops_gate")
+        for title in panels():
+            run(conn, title)
+        for uid in alerts():
+            firing(conn, uid)
         for sql in ("select * from candidate", "select * from gate_result", "delete from ops_check"):  # fmt: skip
             with pytest.raises(Exception, match="permission denied"), conn.transaction():
                 conn.execute(sql)
