@@ -23,6 +23,7 @@
 #include "context.hpp"
 #include "market.hpp"
 #include "quant/core/clock.hpp"
+#include "quant/venues/post.hpp"
 
 namespace quant::venues::hyperliquid {
 
@@ -134,10 +135,10 @@ public:
     void send(const core::GatewayCmd& cmd) override {
         for (std::size_t i = 0; i < config_.accounts.size(); ++i)
             if (config_.accounts[i].account_id == cmd.account_id)
-                return asio::post(io_, [this, i, cmd] { links_[i]->handle(cmd); });
+                return poster_(io_, [this, i, cmd] { links_[i]->handle(cmd); });
         throw std::invalid_argument("Hyperliquid 网关里没有账户 " + std::to_string(cmd.account_id));
     }
-    void post(std::function<void()> fn) override { asio::post(io_, std::move(fn)); }
+    void post(std::function<void()> fn) override { poster_(io_, std::move(fn)); }
     std::int64_t heartbeat_ns() const override { return heartbeat_; }
     void write_metrics(std::string& out) const override;
 
@@ -163,6 +164,7 @@ private:
 
     const Config config_;
     Metrics metrics_;
+    Poster poster_;
     asio::io_context io_{1};
     asio::ssl::context tls_;
     Context ctx_;

@@ -49,9 +49,12 @@ void PaperGateway::start(venues::EventSink& sink) {
 }
 
 void PaperGateway::send(const GatewayCmd& cmd) {
-    if (auto it = accounts_.find(cmd.account_id); it != accounts_.end()) {
-        Account* a = &it->second; // accounts_ 构造之后不再增减，地址一直有效
-        inner_->post([this, a, cmd] { handle(*a, cmd); });
+    if (accounts_.contains(cmd.account_id)) {
+        commands_.push(cmd);
+        inner_->post([this] {
+            if (GatewayCmd c; commands_.try_pop(c))
+                handle(accounts_.at(c.account_id), c);
+        });
         return;
     }
     if (!live_.contains(cmd.account_id))

@@ -158,11 +158,14 @@ void FakeGateway::poll() {
 void FakeGateway::send(const GatewayCmd& cmd) {
     if (!options_.accounts.contains(cmd.account_id))
         throw std::invalid_argument("假网关没有账户 " + std::to_string(cmd.account_id));
-    post([this, cmd] { handle(cmd); });
+    poster_(io_, [this, cmd] {
+        if (!stopped_)
+            handle(cmd);
+    });
 }
 
 void FakeGateway::post(std::function<void()> fn) {
-    asio::post(io_, [this, fn = std::move(fn)] {
+    poster_(io_, [this, fn = std::move(fn)] {
         if (!stopped_)
             fn();
     });

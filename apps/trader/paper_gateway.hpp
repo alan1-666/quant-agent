@@ -83,6 +83,8 @@ private:
     void load(Account& a);
     void save(const Account& a) const;
 
+    // 命令走队列，投递出去的函数只带一个指针：把命令装进函数里，每条都要向系统要一次内存
+    Queue<core::GatewayCmd, 1024> commands_{"core→paper"};
     std::unique_ptr<venues::Gateway> inner_;
     std::vector<core::Instrument> instruments_;
     std::set<std::uint32_t> live_;

@@ -354,7 +354,7 @@ void Trader::process(const FromStrategy& in) {
     for (const auto& c : engine_->commands()) {
         gateway_of(c.account_id).send(c);
         if (c.kind == GatewayCmd::Kind::New)
-            live_orders_[c.order.cl_id] = c.account_id;
+            live_orders_.push_back({c.order.cl_id, c.account_id});
     }
     if (!engine_->commands().empty()) {
         const std::int64_t sent = mono_now_ns();
@@ -367,15 +367,19 @@ void Trader::process(const FromStrategy& in) {
     if (in.mono_ns && !std::holds_alternative<TargetWeight>(in.msg))
         frame_to_core_.record(mono_now_ns() - in.mono_ns);
     if (!engine_->commands().empty() || !engine_->events().empty())
-        core_log_->output(engine_->output());
+        core_log_->output(*engine_);
     publish(in.msg);
+}
+
+void Trader::forget(std::uint64_t cl_id) {
+    std::erase_if(live_orders_, [&](const auto& o) { return o.cl_id == cl_id; });
 }
 
 void Trader::publish_fill(const Exec& e) {
     const OrderStatus s = e.report.status;
     if ((s == OrderStatus::Filled || s == OrderStatus::Canceled || s == OrderStatus::Rejected) &&
         e.report.reason != RejectReason::UnknownOrder)
-        live_orders_.erase(e.report.cl_id);
+        forget(e.report.cl_id);
     if (e.report.fill_qty > 0 || e.report.fee != 0)
         core_to_admin_.push(FillView{strategy_of_[e.account_id], e});
 }
@@ -391,7 +395,7 @@ void Trader::publish(const Msg& msg) {
     if (auto* e = std::get_if<Exec>(&msg)) {
         publish_fill(*e);
     } else if (auto* n = std::get_if<NotFound>(&msg)) {
-        live_orders_.erase(n->cl_id);
+        forget(n->cl_id);
     } else if (auto* f = std::get_if<Funding>(&msg); f && f->settled) {
         const Instrument* i = config_.instrument(f->instrument_id);
         for (const auto& a : desk.accounts())
@@ -513,7 +517,8 @@ void Trader::shut_down_orders() {
         if (venue == risk::CircuitState::Unavailable) {
             log("core", "场所断着，账户 " + std::to_string(c.account_id) +
                             " 的挂单撤不了，靠交易所的超时撤单和下次启动");
-            std::erase_if(live_orders_, [&](const auto& o) { return o.second == c.account_id; });
+            std::erase_if(live_orders_,
+                          [&](const auto& o) { return o.account_id == c.account_id; });
             continue;
         }
         gateway_of(c.account_id)

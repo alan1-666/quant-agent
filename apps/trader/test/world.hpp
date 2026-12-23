@@ -104,6 +104,25 @@ inline std::vector<std::uint8_t> constant_strategy(double weight, std::uint32_t 
     return wasmtime::wat2wasm(wat).unwrap();
 }
 
+// 1 分钟线。双数分钟给 weight，单数分钟给 -weight：每分钟都要换仓。
+inline std::vector<std::uint8_t> flip_strategy(double weight) {
+    char wat[4096];
+    std::snprintf(wat, sizeof wat, R"((module (memory (export "memory") 1)
+        (data (i32.const 0) "\02\00\00\00\01\00\00\00\01\00\00\00\01\00\00\00\00\00\00\00\01\00\00\00")
+        (data (i32.const 512) "\01\00\00\00\00\00\00\00\01\00\00\00\00\00\00\00")
+        (func (export "qs_spec") (result i32) i32.const 0)
+        (func (export "qs_input") (param i32) (result i32) i32.const 128)
+        (func (export "qs_panic_buf") (result i32) i32.const 64)
+        (func (export "qs_on_bar") (param i32) (result i32)
+            (f64.store (i32.const 528)
+                (select (f64.const %.17g) (f64.const %.17g)
+                        (i64.eqz (i64.and (i64.const 1)
+                            (i64.div_s (i64.load (i32.const 128)) (i64.const 60000000000))))))
+            i32.const 512)))",
+                  weight, -weight);
+    return wasmtime::wat2wasm(wat).unwrap();
+}
+
 // 1 分钟线。exit_at 收盘之前每分钟都给 weight，那一根给 0，之后不再开口：只在变化时才输出的策略。
 inline std::vector<std::uint8_t> exit_once_strategy(double weight, std::int64_t exit_at) {
     char wat[4096];
@@ -204,6 +223,8 @@ struct World {
     std::vector<FakeGateway*> fakes; // 每个场所一个，trader 活着的时候有效
     FakeGateway* fake = nullptr;     // 第一个
     std::function<void(FakeGateway&)> before_start;
+    // 在假网关外面再包一层
+    std::function<std::unique_ptr<venues::Gateway>(std::unique_ptr<FakeGateway>)> wrap;
     std::int64_t step_ns = 5 * kSecondNs;
 
     explicit World(std::int64_t start = kNoon, fs::path where = {})
@@ -315,7 +336,8 @@ struct World {
         trader = std::make_unique<Trader>(
             load(), clock(),
             [this](const VenueSettings& v, venues::MarketConfig m,
-                   const std::vector<LiveAccount>& live, Clock c) {
+                   const std::vector<LiveAccount>& live,
+                   Clock c) -> std::unique_ptr<venues::Gateway> {
                 FakeGateway::Options o{.poll_ns = 200'000, .accounts = {}, .clock = std::move(c)};
                 for (const auto& a : live)
                     o.accounts.insert(a.account_id);
@@ -323,6 +345,8 @@ struct World {
                 fakes.push_back(g.get());
                 if (before_start)
                     before_start(*g);
+                if (wrap)
+                    return wrap(std::move(g));
                 return g;
             });
         fake = fakes.at(0);

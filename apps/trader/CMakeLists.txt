@@ -28,3 +28,8 @@ target_include_directories(trader_live_test PRIVATE ${CMAKE_SOURCE_DIR}
 target_compile_definitions(trader_live_test PRIVATE
     QUANT_SEED_WASM="${CMAKE_SOURCE_DIR}/target/wasm32-unknown-unknown/release/strategy_module.wasm")
 add_dependencies(trader_live_test seed_wasm)
+
+# 换掉了全局 operator new 来数分配次数，所以单独一个程序。
+quant_test(trader_alloc_test test/alloc_test.cpp
+    LIBS quant_trader wasmtime Boost::beast OpenSSL::Crypto
+    ENV TSAN_OPTIONS=report_signal_unsafe=0)

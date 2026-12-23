@@ -25,6 +25,7 @@
 #include "quant/md/bar_sequence.hpp"
 #include "quant/md/staleness.hpp"
 #include "quant/net/endpoint.hpp"
+#include "quant/venues/post.hpp"
 #include "quant/venues/uniswap_v3/client.hpp"
 #include "quant/venues/uniswap_v3/feed.hpp"
 #include "rpc.hpp"
@@ -132,11 +133,14 @@ public:
                                     [](const auto& w) { return w->account_id; });
         if (it == accounts_.end())
             throw std::invalid_argument("网关里没有账户 " + std::to_string(cmd.account_id));
-        post([this, w = it->get(), cmd] { on_command(*w, cmd); });
+        poster_(io_, [this, w = it->get(), cmd] {
+            if (!stopping_)
+                on_command(*w, cmd);
+        });
     }
 
     void post(std::function<void()> fn) override {
-        asio::post(io_, [this, fn = std::move(fn)] {
+        poster_(io_, [this, fn = std::move(fn)] {
             if (!stopping_)
                 fn();
         });
@@ -429,6 +433,7 @@ private:
                                      .liq_price = 0});
     }
 
+    Poster poster_;
     asio::io_context io_{1};
     asio::executor_work_guard<asio::io_context::executor_type> guard_{io_.get_executor()};
     asio::ssl::context tls_;
