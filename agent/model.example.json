@@ -1,0 +1,26 @@
+{
+  "说明": "两份样例，挑一份的内容存成 agent/model.json。cost 是每百万 token 的美元价，四项都要写。模型名、价格、上下文长度于 2026-12-23 对照 https://platform.claude.com/docs/en/about-claude/pricing 和 /docs/en/models/overview 核实；价格会变，用之前再看一眼。apiKeyEnv 是环境变量的名字，Key 本身不要写进文件。maxTokens 是单次回复的上限（模型本身最多 128000）：回复断在半路、不知道真实用量时，按它估最多花了多少，所以别设得太大。",
+  "anthropic-messages": {
+    "provider": "anthropic",
+    "id": "claude-opus-5-6",
+    "api": "anthropic-messages",
+    "baseUrl": "https://api.anthropic.com",
+    "apiKeyEnv": "ANTHROPIC_API_KEY",
+    "cost": { "input": 4, "output": 20, "cacheRead": 0.2, "cacheWrite": 5 },
+    "contextWindow": 1000000,
+    "maxTokens": 32000,
+    "reasoning": true,
+    "thinkingLevelMap": { "off": null },
+    "compat": { "forceAdaptiveThinking": true, "supportsTemperature": false, "supportsMessageThreads": false }
+  },
+  "openai-completions": {
+    "provider": "anthropic-openai-compat",
+    "id": "claude-sonnet-5-6",
+    "api": "openai-completions",
+    "baseUrl": "https://api.anthropic.com/v1",
+    "apiKeyEnv": "ANTHROPIC_API_KEY",
+    "cost": { "input": 2, "output": 10, "cacheRead": 0.1, "cacheWrite": 2.5 },
+    "contextWindow": 1000000,
+    "maxTokens": 32000
+  }
+}

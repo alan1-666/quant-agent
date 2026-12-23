@@ -1,0 +1,721 @@
+diff --git a/packages/durable/CHANGELOG.md b/packages/durable/CHANGELOG.md
+index b678d96..199cabf 100644
+--- a/packages/durable/CHANGELOG.md
++++ b/packages/durable/CHANGELOG.md
+@@ -1,5 +1,14 @@
+ # Changelog
+ 
++## [1.10.0-m1]
++
++Local patch, not an upstream release.
++
++### Added
++
++- `beforeRequest` may return `{ sleep: { signals?, until? } }`: the generation sleeps before the request is sent, and every wake, registry change, and open asks the hooks again
++- `CompactionHooks` have `beforeRequest` and `afterResponse` too, so a gate also holds summarization requests and sees their usage
++
+ ## [1.10.0] - 2026-12-11
+ 
+ ### Added
+diff --git a/packages/durable/LICENSE b/packages/durable/LICENSE
+new file mode 100644
+index 0000000..84a048b
+--- /dev/null
++++ b/packages/durable/LICENSE
+@@ -0,0 +1,21 @@
++MIT License
++
++Copyright (c) 2026 Earendil Inc.
++
++Permission is hereby granted, free of charge, to any person obtaining a copy
++of this software and associated documentation files (the "Software"), to deal
++in the Software without restriction, including without limitation the rights
++to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++copies of the Software, and to permit persons to whom the Software is
++furnished to do so, subject to the following conditions:
++
++The above copyright notice and this permission notice shall be included in all
++copies or substantial portions of the Software.
++
++THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
++SOFTWARE.
+\ No newline at end of file
+diff --git a/packages/durable/README.md b/packages/durable/README.md
+index 8ac0d88..0108773 100644
+--- a/packages/durable/README.md
++++ b/packages/durable/README.md
+@@ -778,7 +778,7 @@ const Guard = defineExtension({
+ });
+ ```
+ 
+-- **Generation:** `beforeRequest` (replace the messages of one request), `beforeProviderRequest` (replace the provider request body of one request, e.g. to set a provider-specific field), `afterResponse`, `onYield` (continue the run with another user message, or tasks that decide whether the answer stands), `afterTools` (runs once a round's tools are done; may return tasks to run before the round ends), and `afterRun` (tasks to run before the run ends). Tasks are built with `hookTask()` (below).
++- **Generation:** `beforeRequest` (replace the messages of one request, or return `{ sleep: { signals?, until? } }` to wait before it is sent, as `beforeTool` does below; also asked by compactions), `beforeProviderRequest` (replace the provider request body of one request, e.g. to set a provider-specific field), `afterResponse`, `onYield` (continue the run with another user message, or tasks that decide whether the answer stands), `afterTools` (runs once a round's tools are done; may return tasks to run before the round ends), and `afterRun` (tasks to run before the run ends). Tasks are built with `hookTask()` (below).
+ - **Tools:** `beforeTool` (block, rewrite arguments, or make the call wait, below) and `afterTool` (replace the result). `afterTool` sees every result a tool task writes, also the error results the Harness writes itself (unavailable, invalid, blocked, interrupted, restart limit, aborted), told apart by their diagnostic code; past `settings.restartLimit` it no longer runs. On an abort it runs inside the abort handler, so a slow hook delays `abort()`.
+ 
+ To limit a hook to some conversations, select its extension only there, for example with `configure({ extensions: { add: [Guard] } })`.
+diff --git a/packages/durable/docs/spec.md b/packages/durable/docs/spec.md
+index 9e31b7f..66c9a50 100644
+--- a/packages/durable/docs/spec.md
++++ b/packages/durable/docs/spec.md
+@@ -3599,7 +3599,7 @@ consuming commit may rerun them. Abort errors always propagate.
+ 
+ | hook | composition | ordinary throw |
+ |---|---|---|
+-| `beforeRequest` | replacement chain | report, continue |
++| `beforeRequest` | message replacement chain; first sleep wins (generations and compactions) | report, continue |
+ | `beforeProviderRequest` | replacement chain | report, continue |
+ | `afterResponse` | all observers | report, continue |
+ | `onYield` | first result wins: a continuation or tasks | report, continue |
+@@ -3639,21 +3639,28 @@ interface HookApi extends DocumentReader {
+   ): Promise<Page<EntryRecord, Cursor>>;
+ }
+ 
+-interface GenerationHooks {
+-  /** Before every request attempt, including recovery; the result is used for that request only. */
++/** Hooks around one model request: of generations and of compactions. */
++interface RequestHooks {
++  /**
++   * Before every request attempt, including recovery; `messages` are used for that request only. The first `sleep`
++   * stops the chain and parks the task before anything is sent; every wake asks again.
++   */
+   beforeRequest(
+     request: { readonly messages: readonly Message[] },
+     api: HookApi,
+     context: Context,
+-  ): HookResult<{ readonly messages: readonly Message[] }>;
++  ): HookResult<{ readonly messages?: readonly Message[]; readonly sleep?: GateSleep }>;
++  /** Every terminal provider message, before classification. */
++  afterResponse(message: AssistantMessage, api: HookApi, context: Context): void | Promise<void>;
++}
++
++interface GenerationHooks extends RequestHooks {
+   /** After pi-ai builds the provider request body, before it is sent; replaces the body for that request only. */
+   beforeProviderRequest(
+     request: { readonly model: Model<Api>; readonly payload: unknown },
+     api: HookApi,
+     context: Context,
+   ): HookResult<{ readonly payload: unknown }>;
+-  /** Every terminal provider message, before classification. */
+-  afterResponse(message: AssistantMessage, api: HookApi, context: Context): void | Promise<void>;
+   /** A final answer; the first result wins: a continuation now, or tasks that decide whether it stands (section 8.3). */
+   onYield(
+     answer: AssistantMessage,
+@@ -3719,7 +3726,7 @@ interface ToolHooks {
+   ): HookResult<ToolExecutionResult>;
+ }
+ 
+-interface CompactionHooks {
++interface CompactionHooks extends RequestHooks {
+   /**
+    * After range selection, before summarizing; the first decision wins. `entries` are the active entries the summary
+    * replaces, the head marker first, and `messages` their model context, the summarizer's source; `firstKept` is the
+@@ -5581,7 +5588,10 @@ The run's inputs live in `pi.live.run`, not in the task input.
+   (section 4.1), so Storage gets them at the next commit that reads `pi.live`
+   or within `settings.progress.persistWithinMs`.
+   Before streaming, the `beforeRequest` chain may
+-  replace the messages for this request only. Once pi-ai has built the provider
++  replace the messages for this request only, or put the generation to sleep on
++  a deadline or signals: it sleeps in `request`, sends nothing, and every wake,
++  registry change, and open runs the phase again. A sleep the commit refuses
++  faults the generation. A compaction's `summarize` asks the same hooks. Once pi-ai has built the provider
+   request body, the `beforeProviderRequest` chain may replace it, again for this
+   request only; it runs each time pi-ai builds a body. After a close, recovery resends
+   the same committed messages with the same pinned model, thinking level, and
+diff --git a/packages/durable/docs/suspendable/spec.md b/packages/durable/docs/suspendable/spec.md
+index 85b05f4..9029e7c 100644
+--- a/packages/durable/docs/suspendable/spec.md
++++ b/packages/durable/docs/suspendable/spec.md
+@@ -957,7 +957,7 @@ Decided (owner, 2026-11-09): an `afterTools` task can end the run with
+ `{ terminate: true }` (section 6), as a round whose calls all asked to
+ `terminate` ends; `RunEndTask`/`runEndTask` (released in 1.5.0) are renamed
+ `HookTask`/`hookTask`, a task spawned by a hook; `run.yield` stays in `pi.live`; gating a model
+-request (`beforeRequest` sleeping) is deferred; code mode parking its VM is
++request (`beforeRequest` sleeping) was deferred, and is added by the M1 patch; code mode parking its VM is
+ separate work, earendil-works/pi#11981.
+ 
+ ## 13. Examples
+diff --git a/packages/durable/package.json b/packages/durable/package.json
+index d17589c..77d20d6 100644
+--- a/packages/durable/package.json
++++ b/packages/durable/package.json
+@@ -1,6 +1,6 @@
+ {
+ 	"name": "@earendil-works/pi-durable",
+-	"version": "1.10.0",
++	"version": "1.10.0-m1",
+ 	"description": "Durable conversation, task, and document runtime for Pi",
+ 	"type": "module",
+ 	"main": "./dist/index.js",
+diff --git a/packages/durable/src/harness/compaction.ts b/packages/durable/src/harness/compaction.ts
+index ba37975..a086146 100644
+--- a/packages/durable/src/harness/compaction.ts
++++ b/packages/durable/src/harness/compaction.ts
+@@ -27,6 +27,7 @@ import {
+ 	removeCompactionStatus,
+ } from "./live.ts";
+ import { ensureProviderSessionId } from "./provider.ts";
++import { askBeforeRequest } from "./request-gate.ts";
+ import { admitSubmission } from "./submissions.ts";
+ import type {
+ 	CompactionHooks,
+@@ -180,6 +181,8 @@ export const CompactionTask = defineTask<CompactionInput, CompactionCheckpoint,
+ 					timestamp: now,
+ 				},
+ 			];
++			const asked = await askBeforeRequest(runtime, task.state.checkpoint, messages, context);
++			if (asked === undefined) return;
+ 			const { deferred: _deferred, ...forwarded } = streamOptions;
+ 			const options: SimpleStreamOptions = {
+ 				...forwarded,
+@@ -190,9 +193,10 @@ export const CompactionTask = defineTask<CompactionInput, CompactionCheckpoint,
+ 				sessionId: await ensureProviderSessionId(runtime, context),
+ 				...(thinkingLevel === "off" ? {} : { reasoning: thinkingLevel }),
+ 			};
+-			const message = await runtime.models.completeSimple(model, { messages }, options);
++			const message = await runtime.models.completeSimple(model, { messages: [...asked] }, options);
+ 			// An abort mark or close: the abort invocation or the reopened task handles the committed state.
+ 			runtime.signal.throwIfAborted();
++			await runtime.hooks.each("afterResponse", (hook) => hook(message, runtime, context));
+ 			const summary = summaryText(message);
+ 			const policy = runtime.settings.retry;
+ 			const retry =
+diff --git a/packages/durable/src/harness/generation.ts b/packages/durable/src/harness/generation.ts
+index 1e43af9..f7e8ed2 100644
+--- a/packages/durable/src/harness/generation.ts
++++ b/packages/durable/src/harness/generation.ts
+@@ -47,6 +47,7 @@ import {
+ import { PartialChanges, type PartialMessage } from "./partial-changes.ts";
+ import { planSystemEntry, renderSections, replaySections } from "./prompt.ts";
+ import { ensureProviderSessionId } from "./provider.ts";
++import { askBeforeRequest } from "./request-gate.ts";
+ import { endedByCrashes } from "./scheduler.ts";
+ import { appendToolResult, harnessError, ToolTask, type ToolTaskResult } from "./tool.ts";
+ import type {
+@@ -308,11 +309,8 @@ export const GenerationTask = defineTask<GenerationInput, GenerationCheckpoint,
+ 			const model = runtime.models.getModel(ref.provider, ref.modelId);
+ 			if (model === undefined) return failNoModel(runtime, ref, context);
+ 			const view = await runtime.context(conversationId, context, { at: cutoff });
+-			let messages = view.messages;
+-			await runtime.hooks.each("beforeRequest", async (hook) => {
+-				const replaced = await hook({ messages }, runtime, context);
+-				if (replaced !== undefined) messages = replaced.messages;
+-			});
++			const messages = await askBeforeRequest(runtime, task.state.checkpoint, view.messages, context);
++			if (messages === undefined) return;
+ 			const options: SimpleStreamOptions = {
+ 				...streamOptions,
+ 				signal: runtime.signal,
+diff --git a/packages/durable/src/harness/harness.ts b/packages/durable/src/harness/harness.ts
+index b807696..414bf18 100644
+--- a/packages/durable/src/harness/harness.ts
++++ b/packages/durable/src/harness/harness.ts
+@@ -50,6 +50,7 @@ import { InboxDoc, withdrawAbortedInputs } from "./inbox.ts";
+ import { LIMITS_RESTARTS, LiveDoc, settleSchedulerOutcome } from "./live.ts";
+ import { ProviderDoc } from "./provider.ts";
+ import { BUILTIN_TASKS } from "./registry.ts";
++import { gatedRequest } from "./request-gate.ts";
+ import { type InvocationBinding, TaskScheduler } from "./scheduler.ts";
+ import { Submissions } from "./submissions.ts";
+ import { type TaskGraph, TaskGraphView, type TaskGraphWatch } from "./task-graph.ts";
+@@ -254,7 +255,7 @@ class HarnessImpl<Tool extends ToolRegistration> extends SessionImpl implements
+ 			report: this.#report,
+ 			limitsRestarts: (kind) => LIMITS_RESTARTS.has(kind),
+ 			keepsAbandoned: keepsChildren,
+-			gated: gatedCall,
++			gated: (record) => gatedCall(record) || gatedRequest(record),
+ 			settleOutcome: settleSchedulerOutcome,
+ 			withdrawInputs: withdrawAbortedInputs,
+ 			conversation: async (id, binding, callContext) => {
+diff --git a/packages/durable/src/harness/request-gate.ts b/packages/durable/src/harness/request-gate.ts
+new file mode 100644
+index 0000000..8e2a279
+--- /dev/null
++++ b/packages/durable/src/harness/request-gate.ts
+@@ -0,0 +1,54 @@
++// Gates before a model request: the `beforeRequest` hooks of a generation's or a compaction's attempt, which may replace
++// its messages or put the task to sleep before anything is sent, and which sleeping tasks are parked at them.
++import type { Context } from "@earendil-works/chord/context";
++import type { JsonValue } from "@earendil-works/chord/json";
++import type { Message } from "@earendil-works/pi-ai";
++import type { TaskRecord, TaskRuntime } from "../types.ts";
++import type { GateSleep, RequestHooks } from "./types.ts";
++
++/**
++ * Ask the `beforeRequest` hooks in extension order, and return the messages to send. The first `sleep` stops the chain:
++ * the task sleeps at `checkpoint`, the requesting phase's own, and `undefined` tells the phase to end without a request.
++ * Every wake runs that phase again from its top, so the hooks are asked again. A sleep the commit refuses (no `until` or
++ * signals, a used key, a bad deadline) throws, so the phase faults the task instead of sending the request.
++ */
++export async function askBeforeRequest<I, S, R, H extends RequestHooks>(
++	runtime: TaskRuntime<I, S, R, H>,
++	checkpoint: S,
++	messages: readonly Message[],
++	context: Context,
++): Promise<readonly Message[] | undefined> {
++	let current = messages;
++	let sleep: GateSleep | undefined;
++	await runtime.hooks.each("beforeRequest", async (hook) => {
++		if (sleep !== undefined) return;
++		const decision = await (hook as RequestHooks["beforeRequest"])({ messages: current }, runtime, context);
++		if (decision?.sleep !== undefined) sleep = decision.sleep;
++		else if (decision?.messages !== undefined) current = decision.messages;
++	});
++	if (sleep === undefined) return current;
++	const { until, signals } = sleep as GateSleep;
++	await runtime.commit(
++		() => ({
++			status: "sleeping",
++			checkpoint,
++			...(until === undefined ? {} : { until }),
++			...(signals === undefined ? {} : { signals }),
++		}),
++		context,
++	);
++	return undefined;
++}
++
++/**
++ * Whether a sleeping task is parked at its `beforeRequest` hooks: the registry, and every open, wake it, so the gates
++ * installed then decide, as for a tool call (`gatedCall()`). Retry backoffs and polls sleep in phases of their own.
++ */
++export function gatedRequest(record: TaskRecord<JsonValue, JsonValue, JsonValue>): boolean {
++	if (record.state.status !== "sleeping") return false;
++	const { phase } = record.state.checkpoint as { readonly phase: string };
++	return (
++		(record.kind === "pi.generation" && phase === "request") ||
++		(record.kind === "pi.compaction" && phase === "summarize")
++	);
++}
+diff --git a/packages/durable/src/harness/scheduler.ts b/packages/durable/src/harness/scheduler.ts
+index 7567b61..c97c4c7 100644
+--- a/packages/durable/src/harness/scheduler.ts
++++ b/packages/durable/src/harness/scheduler.ts
+@@ -254,7 +254,8 @@ export type TaskSchedulerOptions = {
+ 	readonly keepsAbandoned: (owner: AnyTaskRecord) => boolean;
+ 	/**
+ 	 * Whether a sleeping task is parked at gates its phase asks again on every wake (spec suspendable §5.2), as a tool
+-	 * call before its intent: a registry publication, open, and a sleep committed under an outdated snapshot wake it.
++	 * call before its intent or a model request before it is sent: a registry publication, open, and a sleep committed
++	 * under an outdated snapshot wake it.
+ 	 */
+ 	readonly gated: (record: AnyTaskRecord) => boolean;
+ 	/** Harness cleanup staged in the commit that makes an outcome the scheduler wrote itself terminal. */
+diff --git a/packages/durable/src/harness/types.ts b/packages/durable/src/harness/types.ts
+index f155138..ef8e677 100644
+--- a/packages/durable/src/harness/types.ts
++++ b/packages/durable/src/harness/types.ts
+@@ -1125,14 +1125,26 @@ export interface HookApi extends DocumentReader {
+ 
+ export type HookResult<T> = T | undefined | Promise<T | undefined>;
+ 
+-/** Hooks of the built-in generation task. */
+-export interface GenerationHooks {
+-	/** Before every request attempt, including recovery; the result is used for that request only. */
++/** Hooks around one model request, of the built-in tasks that send one: generations and compactions. */
++export interface RequestHooks {
++	/**
++	 * Before every request attempt, including recovery. `messages` replace the request's, for that request only. The
++	 * first `sleep` stops the chain and parks the task before anything is sent: every wake, every registry change, and
++	 * every open runs the requesting phase again, so a gate reads the key it waited on with `api.readSignal()` and passes
++	 * or sleeps on a new key. A sleep that breaks a rule faults the task. A throw is reported and the request is sent, so
++	 * a gate that must hold catches its own errors.
++	 */
+ 	beforeRequest(
+ 		request: { readonly messages: readonly Message[] },
+ 		api: HookApi,
+ 		context: Context,
+-	): HookResult<{ readonly messages: readonly Message[] }>;
++	): HookResult<{ readonly messages?: readonly Message[]; readonly sleep?: GateSleep }>;
++	/** Every terminal provider message, before classification. A compaction's is in no entry: this is where to see it. */
++	afterResponse(message: AssistantMessage, api: HookApi, context: Context): void | Promise<void>;
++}
++
++/** Hooks of the built-in generation task. */
++export interface GenerationHooks extends RequestHooks {
+ 	/**
+ 	 * After pi-ai builds the provider request body, before it is sent; the result replaces the body for that request only.
+ 	 * Runs again whenever pi-ai rebuilds the body, such as a retry within one attempt. The body is in the provider API's
+@@ -1143,8 +1155,6 @@ export interface GenerationHooks {
+ 		api: HookApi,
+ 		context: Context,
+ 	): HookResult<{ readonly payload: unknown }>;
+-	/** Every terminal provider message, before classification. */
+-	afterResponse(message: AssistantMessage, api: HookApi, context: Context): void | Promise<void>;
+ 	/**
+ 	 * A final answer; the first result wins. Kind `continue` appends a user message and continues the run. `tasks` decide
+ 	 * whether the answer stands (spec suspendable §6): the answer is appended, the run's inputs stay open
+@@ -1210,7 +1220,7 @@ export type ToolHookCall = ToolCall & {
+ 	readonly parent?: { readonly taskId: TaskId; readonly callId: string };
+ };
+ 
+-/** What a `beforeTool` hook sleeps for: a deadline, signals, or both. */
++/** What a `beforeTool` or `beforeRequest` hook sleeps for: a deadline, signals, or both. */
+ export type GateSleep = { readonly until?: number; readonly signals?: readonly SignalKey<unknown>[] };
+ 
+ /** Hooks of the built-in tool task, for model-issued and nested calls. */
+@@ -1251,7 +1261,7 @@ export interface ToolHooks {
+ }
+ 
+ /** Hooks of the built-in compaction task. */
+-export interface CompactionHooks {
++export interface CompactionHooks extends RequestHooks {
+ 	/**
+ 	 * After range selection, before summarizing; the first decision wins. `entries` are the active entries the summary
+ 	 * replaces, the head marker first, and `messages` their model context, the summarizer's source; `firstKept` is the
+diff --git a/packages/durable/src/index.ts b/packages/durable/src/index.ts
+index e100fa1..490ce71 100644
+--- a/packages/durable/src/index.ts
++++ b/packages/durable/src/index.ts
+@@ -118,6 +118,7 @@ export type {
+ 	Registry,
+ 	RegistryReader,
+ 	RegistrySnapshot,
++	RequestHooks,
+ 	RunSummary,
+ 	Settings,
+ 	SettledSubmissionRecord,
+diff --git a/packages/durable/test/harness-request-gates.test.ts b/packages/durable/test/harness-request-gates.test.ts
+new file mode 100644
+index 0000000..e7a61a8
+--- /dev/null
++++ b/packages/durable/test/harness-request-gates.test.ts
+@@ -0,0 +1,334 @@
++// Gates before a model request: `beforeRequest` sleeps, so nothing is sent until a later pass of the hooks lets the
++// request go. Covers wakes, crashes on either side of the sleep, opens, registry changes, aborts, and compactions.
++import { mkdtemp, rm } from "node:fs/promises";
++import { tmpdir } from "node:os";
++import { join } from "node:path";
++import { type AssistantMessage, fauxAssistantMessage, type Message } from "@earendil-works/pi-ai";
++import {
++	CompactionTask,
++	defineExtension,
++	defineSignal,
++	GenerationTask,
++	type Harness,
++	type HookApi,
++	hook,
++	LiveDoc,
++	MemoryStorage,
++	type RequestHooks,
++	ROOT_CONVERSATION_ID,
++	type Storage,
++	type TaskId,
++} from "@earendil-works/pi-durable";
++import { bool, obj } from "@earendil-works/pi-schema";
++import { afterEach, describe, expect, it } from "vitest";
++import { openNodeSqliteStorage } from "../src/storage/sqlite/node.ts";
++import { type ChatSetup, chatSetup, openChat, textOf, waitFor } from "./chat-support.ts";
++import { addHooks } from "./harness-support.ts";
++import { context } from "./session-support.ts";
++import { deferred } from "./task-support.ts";
++
++const Approval = defineSignal({ name: "test.approval", version: 1, schema: obj({ allow: bool() }) });
++
++const directories = new Set<string>();
++/** Storages of killed Harnesses, never closed by them: closed after each test. */
++const killed = new Set<Storage>();
++
++afterEach(async () => {
++	for (const storage of killed) await storage.close(context).catch(() => {});
++	killed.clear();
++	for (const directory of directories) await rm(directory, { recursive: true, force: true });
++	directories.clear();
++});
++
++async function sqlitePath(): Promise<string> {
++	const directory = await mkdtemp(join(tmpdir(), "pi-durable-request-gates-"));
++	directories.add(directory);
++	return join(directory, "session.sqlite");
++}
++
++/** A chat whose faux model records the text of the last message of every request it gets. */
++function counted(): { readonly setup: ChatSetup; readonly sent: (string | undefined)[] } {
++	const setup = chatSetup();
++	const sent: (string | undefined)[] = [];
++	setup.settings.retry = { enabled: true, maxRetries: 3, baseDelayMs: 1 };
++	setup.faux.setResponses(
++		Array.from({ length: 20 }, () => (request: { messages: readonly Message[] }) => {
++			sent.push(textOf(request.messages.at(-1)));
++			return fauxAssistantMessage("answer");
++		}),
++	);
++	return { setup, sent };
++}
++
++/** The gate: asleep on `key` until its approval came. `passes` counts how often it was asked. */
++function approval(passes: { count: number }, key = "k"): RequestHooks["beforeRequest"] {
++	return async (_request, api, ctx) => {
++		passes.count++;
++		return (await api.readSignal(Approval, key, ctx)) === undefined
++			? { sleep: { signals: [Approval.key(key)] } }
++			: undefined;
++	};
++}
++
++async function open(setup: ChatSetup, storage: Storage = new MemoryStorage()) {
++	const opened = await openChat(storage, setup);
++	opened.harness.resume();
++	return opened;
++}
++
++/** Open the SQLite chat at `path`; after `kill()` every storage call hangs, as if the process had died. */
++async function openKillable(path: string, setup: ChatSetup) {
++	const inner = await openNodeSqliteStorage(path);
++	let dead = false;
++	const storage = new Proxy(inner, {
++		get(target, property) {
++			const value = Reflect.get(target, property, target);
++			if (typeof value !== "function") return value;
++			return (...args: unknown[]) => (dead ? new Promise(() => {}) : value.apply(target, args));
++		},
++	});
++	const kill = (): void => {
++		dead = true;
++		killed.add(inner);
++	};
++	return { ...(await open(setup, storage)), kill };
++}
++
++async function runTask(harness: Harness): Promise<TaskId | undefined> {
++	return (await harness.snapshot(LiveDoc, ROOT_CONVERSATION_ID, context))?.run?.taskId;
++}
++
++/** The run's generation, once it sleeps at its gates with nothing left to run. */
++async function parked(harness: Harness): Promise<TaskId> {
++	let id: TaskId | undefined;
++	await waitFor(async () => {
++		id = await runTask(harness);
++		const state = id === undefined ? undefined : (await harness.getTask(id, context))?.state;
++		return state?.status === "sleeping" && state.signals !== undefined && !harness.wake().active;
++	});
++	return id!;
++}
++
++describe("a beforeRequest sleep", () => {
++	it("parks the generation before anything is sent, and sends one request once approved", async () => {
++		const { setup, sent } = counted();
++		const passes = { count: 0 };
++		addHooks(setup.registry, GenerationTask, { beforeRequest: approval(passes) });
++		const { harness, root } = await open(setup);
++		const submission = await root.submit({ type: "input", content: "go" }, context);
++		const id = await parked(harness);
++		expect((await harness.getTask(id, context))?.state).toMatchObject({
++			status: "sleeping",
++			checkpoint: { phase: "request", attempt: 1 },
++			signals: [Approval.key("k")],
++		});
++		expect(harness.wake().at).toBeUndefined();
++		expect(sent).toEqual([]);
++		expect(passes.count).toBe(1);
++		expect(await harness.signal(id, Approval, "k", { allow: true }, context)).toBe("delivered");
++		expect((await submission.wait(context)).status).toBe("done");
++		expect(sent).toEqual(["go"]);
++		expect(passes.count).toBe(2);
++		expect(setup.reports).toEqual([]);
++		await harness.close(context);
++	});
++
++	it("wakes at its deadline", async () => {
++		const { setup, sent } = counted();
++		let clock = 1_000_000;
++		setup.now = () => clock;
++		addHooks(setup.registry, GenerationTask, {
++			beforeRequest: async (_request, api) => (api.now() < 1_500_000 ? { sleep: { until: 1_500_000 } } : undefined),
++		});
++		const { harness, root } = await open(setup);
++		const submission = await root.submit({ type: "input", content: "go" }, context);
++		await waitFor(() => harness.wake().at === 1_500_000 && !harness.wake().active);
++		expect(sent).toEqual([]);
++		clock = 1_500_000;
++		harness.resume();
++		expect((await submission.wait(context)).status).toBe("done");
++		expect(sent).toEqual(["go"]);
++		await harness.close(context);
++	});
++
++	it("asks the hooks in extension order, stops at the first sleep, and still chains replaced messages", async () => {
++		const { setup, sent } = counted();
++		const asked: string[] = [];
++		const passes = { count: 0 };
++		const replaced = (label: string): Message[] => [{ role: "user", content: label, timestamp: 0 }];
++		addHooks(setup.registry, GenerationTask, {
++			beforeRequest: () => {
++				asked.push("first");
++				return { messages: replaced("from first") };
++			},
++		});
++		addHooks(setup.registry, GenerationTask, { beforeRequest: approval(passes) });
++		addHooks(setup.registry, GenerationTask, {
++			beforeRequest: ({ messages }) => {
++				asked.push(`last after ${textOf(messages[0])}`);
++				return { messages: replaced("from last") };
++			},
++		});
++		const { harness, root } = await open(setup);
++		const submission = await root.submit({ type: "input", content: "go" }, context);
++		const id = await parked(harness);
++		expect(asked).toEqual(["first"]);
++		await harness.signal(id, Approval, "k", { allow: true }, context);
++		await submission.wait(context);
++		expect(asked).toEqual(["first", "first", "last after from first"]);
++		expect(sent).toEqual(["from last"]);
++		await harness.close(context);
++	});
++
++	it("faults the run, without a request, when the sleep breaks a rule", async () => {
++		const rules: Record<string, RequestHooks["beforeRequest"]> = {
++			"without until or signals": () => ({ sleep: {} }),
++			// The gate ignores the approval that woke it, and waits on the same key again.
++			"already woke a wait": () => ({ sleep: { signals: [Approval.key("k")] } }),
++		};
++		for (const [reason, beforeRequest] of Object.entries(rules)) {
++			const { setup, sent } = counted();
++			addHooks(setup.registry, GenerationTask, { beforeRequest });
++			const { harness, root } = await open(setup);
++			const submission = await root.submit({ type: "input", content: "go" }, context);
++			if (reason === "already woke a wait") {
++				await harness.signal(await parked(harness), Approval, "k", { allow: true }, context);
++			}
++			expect(await submission.wait(context)).toMatchObject({
++				status: "unanswered",
++				reason: "faulted",
++				detail: expect.stringContaining(reason),
++			});
++			expect(sent).toEqual([]);
++			await harness.close(context);
++		}
++	});
++
++	it("ends with the run when it is aborted while parked", async () => {
++		const { setup, sent } = counted();
++		addHooks(setup.registry, GenerationTask, { beforeRequest: approval({ count: 0 }) });
++		const { harness, root } = await open(setup);
++		const submission = await root.submit({ type: "input", content: "go" }, context);
++		const id = await parked(harness);
++		await root.abort(context);
++		expect(await submission.wait(context)).toMatchObject({ status: "unanswered", reason: "aborted" });
++		expect(await harness.signal(id, Approval, "k", { allow: true }, context)).toBe("closed");
++		expect(sent).toEqual([]);
++		await harness.close(context);
++	});
++});
++
++describe("crashes, opens, and registry changes", () => {
++	it("survive a crash before the sleep is stored, while asleep, and after the approval, with one request in all", async () => {
++		const path = await sqlitePath();
++		const { setup, sent } = counted();
++		const passes = { count: 0 };
++		const deciding = deferred();
++		const gate = approval(passes);
++		addHooks(setup.registry, GenerationTask, {
++			beforeRequest: async (request, api: HookApi, ctx) => {
++				if (passes.count === 0) {
++					passes.count++;
++					deciding.resolve();
++					await new Promise(() => {}); // the process dies while the gate decides
++				}
++				return gate(request, api, ctx);
++			},
++		});
++
++		let opened = await openKillable(path, setup);
++		const { id } = await opened.root.submit({ type: "input", content: "go" }, context);
++		await deciding.promise;
++		opened.kill();
++
++		// The gate had not decided: it is asked again, and the generation parks. Nothing was sent.
++		opened = await openKillable(path, setup);
++		await parked(opened.harness);
++		expect(passes.count).toBe(2);
++		opened.kill();
++
++		// An open asks the gate again, as for a gated tool call: without the approval it sleeps on the same key.
++		opened = await openKillable(path, setup);
++		await waitFor(() => passes.count === 3);
++		const task = await parked(opened.harness);
++		expect(sent).toEqual([]);
++		expect(await opened.harness.signal(task, Approval, "k", { allow: true }, context)).toBe("delivered");
++		const submission = (await opened.harness.submission(id, context))!;
++		expect((await submission.wait(context)).status).toBe("done");
++		expect(sent).toEqual(["go"]);
++		opened.kill();
++
++		// The run is over: another open sends nothing more.
++		opened = await openKillable(path, setup);
++		await opened.harness.waitForIdle(context);
++		expect(sent).toEqual(["go"]);
++		await opened.harness.close(context);
++	});
++
++	it("keep an approval delivered right before a crash, and send its request once", async () => {
++		const path = await sqlitePath();
++		const { setup, sent } = counted();
++		addHooks(setup.registry, GenerationTask, { beforeRequest: approval({ count: 0 }) });
++		const first = await openKillable(path, setup);
++		const { id } = await first.root.submit({ type: "input", content: "go" }, context);
++		await parked(first.harness);
++		first.kill();
++
++		// Scheduling is not resumed: the approval is stored, and the process dies before anything runs.
++		const storage = await openNodeSqliteStorage(path);
++		const second = await openChat(storage, setup);
++		const task = (await runTask(second.harness))!;
++		expect(await second.harness.signal(task, Approval, "k", { allow: true }, context)).toBe("delivered");
++		expect(sent).toEqual([]);
++		await second.harness.close(context);
++
++		const third = await openKillable(path, setup);
++		expect((await (await third.harness.submission(id, context))!.wait(context)).status).toBe("done");
++		expect(sent).toEqual(["go"]);
++		await third.harness.close(context);
++	});
++
++	it("wake a parked generation, so the gates installed then decide", async () => {
++		const { setup, sent } = counted();
++		const gate = defineExtension({
++			name: "gate",
++			hooks: [hook(GenerationTask, { beforeRequest: approval({ count: 0 }) })],
++		});
++		setup.registry.install(gate);
++		const { harness, root } = await open(setup);
++		const submission = await root.submit({ type: "input", content: "go" }, context);
++		await parked(harness);
++		setup.registry.uninstall(gate);
++		expect((await submission.wait(context)).status).toBe("done");
++		expect(sent).toEqual(["go"]);
++		await harness.close(context);
++	});
++});
++
++describe("a compaction's request", () => {
++	it("is gated too, and its response is seen by afterResponse", async () => {
++		const { setup, sent } = counted();
++		const passes = { count: 0 };
++		const seen: AssistantMessage[] = [];
++		addHooks(setup.registry, CompactionTask, {
++			beforeRequest: approval(passes),
++			afterResponse: (message) => void seen.push(message),
++		});
++		setup.settings.compaction = { enabled: false, reserveTokens: 1000, keepRecentTokens: 1, backgroundTokens: 0 };
++		const { harness, root } = await open(setup);
++		for (const content of ["one", "two"]) {
++			await (await root.submit({ type: "input", content }, context)).wait(context);
++		}
++		expect(sent).toHaveLength(2);
++		const id = await root.compact(undefined, context);
++		await waitFor(async () => (await harness.getTask(id, context))?.state.status === "sleeping");
++		expect((await harness.getTask(id, context))?.state).toMatchObject({ checkpoint: { phase: "summarize" } });
++		expect(sent).toHaveLength(2);
++		await harness.signal(id, Approval, "k", { allow: true }, context);
++		expect((await harness.waitForTask(id, context)).state.outcome).toMatchObject({ status: "completed" });
++		expect(sent).toHaveLength(3);
++		expect(passes.count).toBe(2);
++		expect(seen).toHaveLength(1);
++		await harness.close(context);
++	});
++});
