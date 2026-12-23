@@ -14,7 +14,7 @@ from decimal import Decimal
 from pathlib import Path
 
 from research.approval import keys
-from research.mcp_server.server import DAY_NS, Config
+from research.mcp_server.server import DAY_NS, Config, _warnings
 from research.registry import store
 
 GATES = {1: "打分", 2: "稳健性", 3: "锁箱", 4: "去重", 5: "模拟盘"}
@@ -78,6 +78,19 @@ def gate_results(conn, candidate_id: int) -> dict[int, dict]:
     return {r["gate"]: r for r in rows}
 
 
+def demotions(conn, candidate_id: int) -> list[dict]:
+    return conn.execute(
+        "select created, who, why from stage_change where candidate_id = %s and from_stage = any(%s) and to_stage = 'PAPER' order by id",
+        (candidate_id, list(store.LIVE_STAGES)),
+    ).fetchall()
+
+
+def cautions(params: dict, result: dict) -> list[str]:
+    """这份回测哪里不能全信。和写策略的模型看到的是同一套提醒，做决定的人不能比它知道得少。"""
+    cheap = [n for k, n in (("fee_mult", "手续费"), ("slip_mult", "滑点")) if params[k] < 1]
+    return _warnings(params, result) + ([f"{'、'.join(cheap)}算少了，绩效偏高"] if cheap else [])
+
+
 def approve(
     cfg: Config, conn, candidate_id: int, *, stage: str, account_id: int, capital: int, leverage_bp: int, days: int,
     who: str, sign: Callable[[str], dict], ask: Callable[[str], str] = input, show: Callable[[str], None] = print,
@@ -102,6 +115,8 @@ def approve(
     gates = gate_results(conn, candidate_id)
     if missing := [f"门 {g}（{n}）" for g, n in GATES.items() if g not in gates or not gates[g]["passed"]]:  # fmt: skip
         raise Refused(f"没过或没跑：{'、'.join(missing)}")
+    if gates[5]["detail"].get("start_ns", 0) < store.entered_paper(conn, candidate_id):
+        raise Refused("门 5 的结果是上一次进模拟盘时的，不算数。降级回来以后要重新跑满，再跑一次门 5")  # fmt: skip
     show("本地重跑回测 ……")
     job = rerun(cfg, conn, candidate_id, wasm)
 
@@ -114,11 +129,18 @@ def approve(
     show("==== 晋级门 ====")
     for g, r in gates.items():
         show(f"门 {g}（{GATES[g]}）过，{r['created']:%Y-%m-%d}\n  {plain(json.dumps(r['detail'], ensure_ascii=False))}")  # fmt: skip
+    if fell := demotions(conn, candidate_id):
+        show("==== 从实盘降下来过 ====")
+        for r in fell:
+            show(f"{r['created']:%Y-%m-%d}，{plain(r['who'])}：{plain(r['why'])}")
     m, p = job["result"]["metrics"], job["params"]
     show(
         f"==== 回测（本地重跑，和登记库任务 {job['id']} 逐项一致）====\n"
-        f"{plain(str(p['from']))} 到 {plain(str(p['to']))}，收益 {m['total_return']:.1%}，夏普 {m['sharpe']:.2f}，最大回撤 {m['max_drawdown']:.1%}"
+        f"{plain(str(p['from']))} 到 {plain(str(p['to']))}，收益 {m['total_return']:.1%}，夏普 {m['sharpe']:.2f}，最大回撤 {m['max_drawdown']:.1%}\n"
+        f"全部参数 {plain(json.dumps(p, ensure_ascii=False))}"
     )
+    for w in cautions(p, job["result"]):
+        show(f"！！注意：{plain(w)}")
     show(
         f"==== 要批准的 ====\n候选 {candidate_id}，策略 {deployed['strategy_id']}，品种 {plain(str(deployed['instruments']))}\n"
         f"sha256 {sha}\n阶段 {now} → {stage}\n实盘账户 {account_id}，资金上限 {money}，杠杆上限 {leverage_bp / 10**4:g} 倍，有效 {days} 天"
@@ -131,5 +153,5 @@ def approve(
         sha256=sha, stage=stage, strategy_id=deployed["strategy_id"], account_id=account_id, max_capital=capital,
         max_leverage_bp=leverage_bp, issued_at_ns=issued, expires_at_ns=issued + days * DAY_NS,
     ))  # fmt: skip
-    store.record_approval(conn, candidate_id, **signed, who=who)
+    store.record_approval(conn, candidate_id, was=now, **signed, who=who)
     show("已签名并写进登记库。交易机下一次拉取时生效")

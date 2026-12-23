@@ -117,6 +117,9 @@ def _was_live(files: dict[str, bytes]) -> bool:
 def pull_one(conn, root: Path, d: dict, now_ns: int) -> str | None:
     """同步一个策略，返回做了什么；没有变化返回 None。"""
     sid, stage = d["strategy_id"], d["stage"]
+    # 策略号要拿来拼路径，而登记库可能在别人手里：写成 ../demotions 的话，会把本机的降级记录挪走，旧签名就复活了
+    if type(sid) is not int or not 0 < sid < 2**31:
+        raise ValueError("策略号不是正整数，没有动任何文件")
     folder = root / "strategies.d" / str(sid)
     old = _local(folder)
     stays_live = stage in store.LIVE_STAGES
@@ -148,7 +151,10 @@ def pull_one(conn, root: Path, d: dict, now_ns: int) -> str | None:
 
 def pull(conn, root: Path, now_ns: int) -> tuple[list[str], list[str]]:
     """同步所有策略。返回（做了的事，出错的）。一个出错不影响别的；登记库里没有的本地策略只报错，不删。"""
-    for sub in ("strategies.d", "demotions"):
+    # 先建 demotions，所以有 strategies.d 就一定有过它。丢了不能补个空的：那等于说「没降过级」，旧签名会复活
+    if (root / "strategies.d").exists() and not (root / "demotions").is_dir():
+        return [], [f"{root / 'demotions'} 不见了，降级记录丢了。由人重建，并给每个实盘过的策略补一条现在的记录（办法见 docs/notes/approval.md）"]  # fmt: skip
+    for sub in ("demotions", "strategies.d"):
         (root / sub).mkdir(parents=True, exist_ok=True)
     lines, errors, known = [], [], set()
     for d in store.deployments(conn):
@@ -158,8 +164,8 @@ def pull(conn, root: Path, now_ns: int) -> tuple[list[str], list[str]]:
         try:
             if did := pull_one(conn, root, d, now_ns):
                 lines.append(f"策略 {d['strategy_id']}：{did}")
-        except (ValueError, OSError) as e:
-            errors.append(f"策略 {d['strategy_id']}：{e}")
+        except Exception as e:  # 库里的内容什么样都可能，一行坏的不能挡住别的策略降级
+            errors.append(f"策略 {d['strategy_id']!r:.100}：{type(e).__name__}：{e}")
     for f in sorted((root / "strategies.d").iterdir()):
         if f.name not in known and not f.name.startswith(".tmp-"):
             errors.append(f"{f.name}：本地有、登记库里没有，没有动它")

@@ -4,6 +4,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 from datetime import date
 
 import pytest
@@ -16,7 +17,8 @@ from research.mcp_server.server import DAY_NS, Config
 from research.registry import store
 
 NOW = 1_800_000_000_000_000_000
-RESULT = {"metrics": {"total_return": 0.1, "sharpe": 1.5, "max_drawdown": -0.2}, "years": [{"period": "2025", "return": 0.1}]}  # fmt: skip
+RESULT = {"metrics": {"total_return": 0.1, "sharpe": 1.5, "max_drawdown": -0.2}, "years": [{"period": "2025", "return": 0.1}],
+          "range": {"first_ns": 1735689600 * 10**9, "last_ns": 1767225600 * 10**9}, "trading": {"risk_rejects": 0}}  # fmt: skip
 PARAMS = {"from": "2025-01-01", "to": "2026-01-01", "fee_mult": 1.0, "slip_mult": 1.0, "algo": "passive"}  # fmt: skip
 
 
@@ -74,7 +76,7 @@ class World:
         self.cfg = Config(database_url="", lockbox_start=date(2026, 6, 1), data_dir=tmp_path, refdata=tmp_path / "r", run_backtest=self.run)  # fmt: skip
 
     def run(self, cfg, wasm, params, out):
-        assert params == PARAMS and wasm.read_bytes() == store.wasm(self.conn, self.cid)
+        assert wasm.read_bytes() == store.wasm(self.conn, self.cid)
         (out / "result.json").write_text(json.dumps(self.local))
         return self.code, "策略 panic"
 
@@ -109,7 +111,7 @@ def world(conn, paper, tmp_path):
 def pass_gate(conn, cid, gate, ok):
     conn.execute(
         "insert into gate_result (candidate_id, gate, env_sha256, passed, detail) values (%s, %s, %s, %s, %s)",
-        (cid, gate, f"{ok}", ok, json.dumps({"score": gate})),
+        (cid, gate, f"{ok}", ok, json.dumps({"score": gate, "start_ns": time.time_ns()})),
     )
 
 
@@ -127,6 +129,7 @@ def test_approval_covers_exactly_what_was_shown(world):
     }  # fmt: skip
     text = "\n".join(world.shown)
     assert "fn a() {}" in text and "赌的是动量<U+001B>[2J" in text and "\x1b" not in text
+    assert "！！" not in text and "降下来过" not in text and '"fee_mult": 1.0' in text
     assert "门 5（模拟盘）过" in text and d["wasm_sha256"] in text and "资金上限 500，" in text
 
 
@@ -156,6 +159,48 @@ def test_gates_must_all_have_passed(world):
     world.refused("门 5（模拟盘）")
     world.conn.execute("delete from gate_result where gate in (3, 5)")
     world.refused("门 3（锁箱）、门 5（模拟盘）")
+
+
+def test_after_a_demotion_the_old_paper_result_does_not_count(world):
+    world.approve()
+    store.set_stage(world.conn, world.cid, "PAPER", who="decay", why="回撤\x1b太大")
+    with pytest.raises(Refused, match="上一次进模拟盘"):
+        world.approve()
+    assert store.get(world.conn, world.cid)["stage"] == "PAPER"
+    world.conn.execute("delete from gate_result where gate = 5")
+    pass_gate(world.conn, world.cid, 5, True)  # 重新跑满了
+    world.shown.clear()
+    world.approve()
+    text = "\n".join(world.shown)  # 降级过这件事，签的人要看得到
+    assert "从实盘降下来过" in text and "decay：回撤<U+001B>太大" in text
+    world.approve()  # 在实盘里续签，门 5 的结果还是这一轮的，算数
+
+
+def test_a_demotion_while_the_human_is_reading_is_not_overturned(world):
+    """屏幕上是 LIVE_SMALL → LIVE_SMALL。看源码的工夫里降级了，这份签名不能把它推回去。"""
+    world.approve()
+
+    def ask(prompt):
+        store.set_stage(world.conn, world.cid, "PAPER", who="decay", why="回撤太大")
+        return World.ask(world, prompt)
+
+    world.ask = ask
+    with pytest.raises(ValueError, match="看的时候是 LIVE_SMALL，现在是 PAPER"):
+        world.approve()
+    assert store.get(world.conn, world.cid)["stage"] == "PAPER"
+    assert world.conn.execute("select count(*) as n from approval").fetchone()["n"] == 1
+
+
+def test_the_human_sees_why_a_backtest_is_not_to_be_trusted(world):
+    params = PARAMS | {"fee_mult": 0.0, "to": "2026-06-01"}
+    world.local = RESULT | {"trading": {"risk_rejects": 12}, "missing_minutes": {"X\x1b": 9}}
+    world.code = 3
+    world.conn.execute("update backtest set params = %s, result = %s", (json.dumps(params), json.dumps(world.local | {"risk_blocked": True})))  # fmt: skip
+    world.approve()
+    text = "\n".join(world.shown)
+    assert '"fee_mult": 0.0' in text and "！！注意：手续费算少了" in text and "滑点算少" not in text
+    assert "风控拦下 12 次" in text and "绩效不可信" in text
+    assert "实际只有 2025-01-01 到 2026-01-01" in text and "X<U+001B> 在这段时间里缺 9 分钟" in text
 
 
 @pytest.mark.parametrize(

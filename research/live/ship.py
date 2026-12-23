@@ -21,6 +21,8 @@ from research.registry import store
 BATCH = 1000
 LINE_MAX = 1 << 20
 MODES = ("paper", "live")
+# 类型都对、库却不收：数字超范围、文字里有 NUL、单独的代理字符（编不成 UTF-8）。断线不算，那不是行的问题
+REFUSED = (psycopg.DataError, psycopg.IntegrityError, UnicodeEncodeError)
 # 列名 → 类型。和 schema.sql 一一对应，多一个少一个都算坏行。
 TABLES = {
     "fill": ("live_fill", {
@@ -78,12 +80,11 @@ def ship_lines(conn, lines: list[bytes]) -> None:
             break
     try:
         insert(conn, rows)
-    except (psycopg.DataError, psycopg.IntegrityError):
-        # 类型都对、库却不收（数字超范围、文字里有 NUL）：一行行来，找出是哪一行
+    except REFUSED:  # 一行行来，找出是哪一行
         for i, row in enumerate(rows):
             try:
                 insert(conn, [row])
-            except (psycopg.DataError, psycopg.IntegrityError) as e:
+            except REFUSED as e:
                 raise BadLine(i, str(e).splitlines()[0]) from None
     if bad:
         raise bad
@@ -124,14 +125,32 @@ def ship_file(conn, path: Path, state: dict, save) -> None:
                 raise ValueError(f"{path.name} 第 {offset} 字节起的那一行灌不进去：{bad}")
 
 
+def load_state(path: Path) -> dict:
+    """每个文件灌到哪了。进度坏了就从头再灌：主键挡住重复，只是慢一点，不能因为它停住入库。"""
+    if not path.exists():
+        return {}
+    try:
+        state = json.loads(path.read_bytes())
+        if all(type(s["inode"]) is int and type(s["offset"]) is int and s["offset"] >= 0 for s in state.values()):  # fmt: skip
+            return state
+        why = "字段不对"
+    except (ValueError, RecursionError, AttributeError, KeyError, TypeError) as e:
+        why = repr(e)
+    print(f"{path.name} 坏了（{why}），所有文件从头再灌一遍", file=sys.stderr)
+    return {}
+
+
 def ship(conn, folder: Path) -> list[str]:
     """灌一遍，返回出错的文件和原因。"""
     state_file = folder / "ship.state.json"
-    state = json.loads(state_file.read_text()) if state_file.exists() else {}
+    state = load_state(state_file)
 
     def save() -> None:
         tmp = state_file.with_suffix(".tmp")
-        tmp.write_text(json.dumps(state))
+        with open(tmp, "w") as f:
+            f.write(json.dumps(state))
+            f.flush()
+            os.fsync(f.fileno())  # 先落盘再改名，否则断电后可能留下一个空文件
         tmp.replace(state_file)
 
     files, errors = sorted(folder.glob("*.jsonl")), []

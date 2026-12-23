@@ -173,8 +173,20 @@ def start_paper(
     return row["strategy_id"]
 
 
-def record_approval(conn, candidate_id: int, *, payload: str, signature: str, key_id: str, who: str) -> None:  # fmt: skip
-    """存下签好的批准，同时改阶段。目标阶段和现在一样就是续签，只多存一份批准。"""
+def entered_paper(conn, candidate_id: int) -> int:
+    """最近一次进模拟盘的时间，UTC 纳秒。没进过是 0。门 5 只认这以后的数据，批准时也按它核对。"""
+    return conn.execute(
+        "select coalesce((extract(epoch from max(created)) * 1000000)::bigint * 1000, 0) as ns from stage_change "
+        "where candidate_id = %s and to_stage = 'PAPER'",
+        (candidate_id,),
+    ).fetchone()["ns"]
+
+
+def record_approval(conn, candidate_id: int, *, was: str, payload: str, signature: str, key_id: str, who: str) -> None:  # fmt: skip
+    """存下签好的批准，同时改阶段。目标阶段和现在一样就是续签，只多存一份批准。
+
+    was 是签的人在屏幕上看到的阶段。看源码、输口令的工夫里可能刚好被衰减监控降级，那就不能再按原来的批。
+    """
     p = json.loads(payload)
     with conn.transaction():
         conn.execute("lock table approval in share row exclusive mode")  # 下面先查再插，挡住并发
@@ -186,6 +198,9 @@ def record_approval(conn, candidate_id: int, *, payload: str, signature: str, ke
         ).fetchone()
         if taken:
             raise ValueError(f"账户 {p['account_id']} 正给候选 {taken['id']} 用，一个账户只能给一个策略")  # fmt: skip
+        now = conn.execute("select stage from candidate where id = %s for update", (candidate_id,)).fetchone()  # fmt: skip
+        if now is None or now["stage"] != was:
+            raise ValueError(f"候选 {candidate_id} 的阶段在签的过程中变了：看的时候是 {was}，现在是 {now and now['stage']}。查清楚再重新批")  # fmt: skip
         _move(conn, candidate_id, p["stage"], who, "人工批准", HUMAN)
         conn.execute(
             "insert into approval (candidate_id, stage, payload, signature, key_id) values (%s, %s, %s, %s, %s)",

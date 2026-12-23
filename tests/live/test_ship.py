@@ -1,6 +1,8 @@
 """trader 的结果文件 → 库。"""
 
 import json
+import os
+from pathlib import Path
 
 import pytest
 
@@ -73,6 +75,8 @@ def test_a_crash_between_commit_and_progress_does_not_duplicate(conn, tmp_path, 
         (json.dumps(FILL | {"price": 2**63}), "out of range"),
         (json.dumps(FILL | {"cl_id": 10**20}), "overflow"),
         (json.dumps(EVENT | {"kind": "a\x00"}), "NUL"),
+        (json.dumps(EVENT | {"kind": "\ud800"}), "surrogates not allowed"),  # 单独的代理字符
+        (json.dumps(EVENT | {"detail": {"why": "\ud800"}}), "invalid input syntax"),
         ("[" * 100_000, "不是合法的 JSON"),
         ("x" * (LINE_MAX + 10), "不是合法的 JSON"),
     ],
@@ -113,3 +117,29 @@ def test_a_torn_tail_in_an_old_file_is_reported(conn, tmp_path):
     (tmp_path / "20-000001.jsonl").write_text(lines(EVENT))
     errors = ship(conn, tmp_path)
     assert count(conn) == [1, 0, 1] and "10-000001.jsonl：末尾有 9 字节的半行" in errors[0]
+
+
+@pytest.mark.parametrize(
+    "state", ["", "{", "[]", "\xff", '{"10-000001.jsonl": {}}', '{"10-000001.jsonl": {"inode": 1, "offset": -9}}']
+)  # fmt: skip
+def test_a_corrupt_progress_file_does_not_stop_shipping(conn, tmp_path, capsys, state):
+    (tmp_path / "10-000001.jsonl").write_text(lines(FILL, EVENT))
+    assert ship(conn, tmp_path) == []
+    (tmp_path / "ship.state.json").write_text(state, encoding="latin-1")
+    assert ship(conn, tmp_path) == [] and count(conn) == [1, 0, 1]
+    assert "ship.state.json 坏了" in capsys.readouterr().err  # 不是悄悄重来
+    assert ship(conn, tmp_path) == [] and capsys.readouterr().err == ""
+
+
+def test_progress_is_on_disk_before_it_gets_its_name(conn, tmp_path, monkeypatch):
+    """断电没法真试，只核对顺序：先落盘，再改名。"""
+    from research.live import ship as module
+
+    done, sync, replace = [], os.fsync, Path.replace
+    monkeypatch.setattr(
+        module.os, "fsync", lambda fd: (sync(fd), done.append(os.fstat(fd).st_size))
+    )
+    monkeypatch.setattr(Path, "replace", lambda a, b: (done.append("改名"), replace(a, b))[1])
+    (tmp_path / "10-000001.jsonl").write_text(lines(FILL))
+    assert ship(conn, tmp_path) == []
+    assert done == [(tmp_path / "ship.state.json").stat().st_size, "改名"]

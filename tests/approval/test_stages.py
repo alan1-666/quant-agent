@@ -20,7 +20,9 @@ def stage(conn, cid):
 
 def sign(conn, cid, to="LIVE_SMALL", account=7, **more):
     payload = json.dumps({"stage": to, "account_id": account, **more})
-    store.record_approval(conn, cid, payload=payload, signature="00", key_id="k", who="子")
+    store.record_approval(
+        conn, cid, payload=payload, signature="00", key_id="k", who="子", was=stage(conn, cid)
+    )
 
 
 def test_programs_can_only_move_within_the_gates_into_paper_and_down(conn, paper):

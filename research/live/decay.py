@@ -71,8 +71,8 @@ def current_terms(conn, d: dict) -> tuple[int, dict]:
     return rows[n - 1]["ns"], terms[0]
 
 
-def live_daily(conn, d: dict, now_ns: int) -> tuple[np.ndarray, int] | None:
-    """实盘每天的盈亏和其中完整的天数。刚批准、还没有数据的返回 None；该有数据却没有的报错。"""
+def live_daily(conn, d: dict, now_ns: int) -> tuple[np.ndarray, int, int]:
+    """实盘每天的盈亏、其中完整的天数、最后一条权益的时间。还没有数据时盈亏是空的，时间是这套条件开始的时候。"""
     since, terms = current_terms(conn, d)
     # 零点整的那条算前一天的收盘，和回测的口径一样
     rows = conn.execute(
@@ -83,20 +83,44 @@ def live_daily(conn, d: dict, now_ns: int) -> tuple[np.ndarray, int] | None:
         {"day": DAY_NS, "id": d["strategy_id"], "account": terms["account_id"], "since": since, "now": now_ns},
     ).fetchall()  # fmt: skip
     last = rows[-1]["ts_ns"] if rows else since
-    if now_ns - last > DAY_NS:
-        raise ValueError(f"策略 {d['strategy_id']} 已经 {(now_ns - last) / DAY_NS:.1f} 天没有实盘权益，监控看不见它")  # fmt: skip
     # 第一条是起点，从它那天开始算；它自己正好在零点的话，不能当成前一天的收盘
     first_day = rows[0]["first_ts"] // DAY_NS if rows else 0
     rows = [r for r in rows if r["day"] >= first_day]
     if not rows:
-        return None
+        return np.empty(0), 0, last
     pnl = np.zeros(rows[-1]["day"] - first_day + 1, dtype="<i8")  # 中间缺的天记 0，盈亏落在下一天
     prev = rows[0]["first"]
     for r in rows:
         pnl[r["day"] - first_day] = r["equity"] - prev
         prev = r["equity"]
-    full = min(len(pnl), (now_ns - 1) // DAY_NS - first_day)
-    return pnl / (terms["max_capital"] * terms["max_leverage_bp"] / 10_000), full
+    # 停了一天以上的，最后那天多半没记完，只有记到零点才算完整
+    today = last // DAY_NS if now_ns - last > DAY_NS else (now_ns - 1) // DAY_NS
+    full = min(len(pnl), today - first_day)
+    return pnl / (terms["max_capital"] * terms["max_leverage_bp"] / 10_000), full, last
+
+
+def check_one(cfg: Config, conn, d: dict, event: tuple[int, int], now_ns: int) -> str:
+    """查一个策略，该降就降，返回一句话。event 是要写事件时用的（boot, seq）。"""
+    pnl, full, last = live_daily(conn, d, now_ns)
+    text, silent = "还没有实盘数据", now_ns - last > DAY_NS
+    if len(pnl):
+        tested = backtest(cfg, store.wasm(conn, d["candidate_id"]), *train_range(cfg)).daily
+        result = judge(pnl, full, tested[np.flatnonzero(tested)[0] :])  # 攒 K 线那段没有仓位，不算
+        if result["failures"]:
+            why = "；".join(result["failures"])
+            with conn.transaction():
+                store.set_stage(conn, d["candidate_id"], "PAPER", who="decay", why=why)
+                conn.execute(
+                    "insert into live_event (boot, seq, ts_ns, kind, scope, detail) values (%s, %s, %s, 'demoted', %s, %s)",
+                    (*event, now_ns, f"strategy:{d['strategy_id']}", Jsonb(result)),
+                )
+            text = f"降回模拟盘。{why}"
+        else:
+            text = f"正常，{result['days']} 天，回撤 {result['drawdown']:.1%}"
+    # 放在最后：已有的数据就能说明它不行的，先降下来，再说看不见
+    if silent:
+        raise ValueError(f"已经 {(now_ns - last) / DAY_NS:.1f} 天没有实盘权益，监控看不见它。只看之前的数据：{text}")  # fmt: skip
+    return text
 
 
 def check(cfg: Config, conn, now_ns: int) -> tuple[list[str], list[str]]:
@@ -105,26 +129,9 @@ def check(cfg: Config, conn, now_ns: int) -> tuple[list[str], list[str]]:
     for seq, d in enumerate(d for d in store.deployments(conn) if d["stage"] in store.LIVE_STAGES):
         name = f"策略 {d['strategy_id']}（候选 {d['candidate_id']}，{d['stage']}）"
         try:
-            got = live_daily(conn, d, now_ns)
-            if got is None:
-                lines.append(f"{name}：还没有实盘数据")
-                continue
-            tested = backtest(cfg, store.wasm(conn, d["candidate_id"]), *train_range(cfg)).daily
-            result = judge(*got, tested[np.flatnonzero(tested)[0] :])  # 攒 K 线那段没有仓位，不算
-        except Exception as e:
-            errors.append(f"{name}：没查成，{type(e).__name__}：{e}")
-            continue
-        if not result["failures"]:
-            lines.append(f"{name}：正常，{result['days']} 天，回撤 {result['drawdown']:.1%}")
-            continue
-        why = "；".join(result["failures"])
-        with conn.transaction():
-            store.set_stage(conn, d["candidate_id"], "PAPER", who="decay", why=why)
-            conn.execute(
-                "insert into live_event (boot, seq, ts_ns, kind, scope, detail) values (%s, %s, %s, 'demoted', %s, %s)",
-                (now_ns, seq, now_ns, f"strategy:{d['strategy_id']}", Jsonb(result)),
-            )
-        lines.append(f"{name}：降回模拟盘。{why}")
+            lines.append(f"{name}：{check_one(cfg, conn, d, (now_ns, seq), now_ns)}")
+        except Exception as e:  # 包括降级本身出错，比如跑回测的时候人刚好把它下线了
+            errors.append(f"{name}：{type(e).__name__}：{e}")
     return lines, errors
 
 
