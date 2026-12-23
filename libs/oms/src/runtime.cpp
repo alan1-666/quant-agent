@@ -1,0 +1,553 @@
+#include "quant/oms/runtime.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <set>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <variant>
+
+namespace quant::oms {
+
+using namespace core;
+using risk::CircuitState;
+using risk::Reason;
+using risk::Scope;
+
+namespace {
+AccountConfig checked(AccountConfig c) {
+    std::string who = "账户 " + std::to_string(c.oms.account_id) + "：";
+    // 0 在订单号里是「没有策略号」，和别的策略放在一个进程里会撞号
+    if (c.oms.strategy_id == 0)
+        throw std::invalid_argument(who + "策略号必须大于 0");
+    if (c.oms.venue == Venue::None || c.instruments.empty())
+        throw std::invalid_argument(who + "没有场所或品种");
+    std::set<std::uint32_t> ids;
+    for (const auto& i : c.instruments) {
+        if (venue_from(i.venue) != c.oms.venue)
+            throw std::invalid_argument(who + i.symbol + " 不是这个场所的品种");
+        if (i.id == 0 || !ids.insert(i.id).second)
+            throw std::invalid_argument(who + i.symbol + " 的品种号是 0 或者重复");
+    }
+    for (std::int64_t ns : {c.bar_ns, c.snapshot_every_ns, c.snapshot_confirm_ns, c.step_timeout_ns,
+                            c.cancel_quiet_ns, c.oms.limits.stale_after_ns})
+        if (ns <= 0)
+            throw std::invalid_argument(who + "各项时间都必须大于 0");
+    if (c.cancel_quiet_ns >= c.step_timeout_ns)
+        throw std::invalid_argument(who + "撤单后的安静时间要小于每一步的超时");
+    risk::validate(c.risk);
+    c.oms.clamp_to_reduce = true;
+    return c;
+}
+} // namespace
+
+AccountRuntime::AccountRuntime(AccountConfig config, risk::Circuits& circuits,
+                               risk::OrderWindow& venue_orders)
+    : config_(checked(std::move(config))), circuits_(circuits),
+      oms_(config_.instruments, config_.oms, &circuits, &venue_orders), marks_(config_.marks) {
+    for (const auto& i : config_.instruments) {
+        Book b;
+        b.info = i;
+        books_.push_back(std::move(b));
+    }
+}
+
+AccountRuntime::Book* AccountRuntime::book(std::uint32_t id) {
+    auto it =
+        std::find_if(books_.begin(), books_.end(), [&](const Book& b) { return b.info.id == id; });
+    return it == books_.end() ? nullptr : &*it;
+}
+
+void AccountRuntime::command(GatewayCmd::Kind kind, const OrderRequest& order,
+                             std::vector<GatewayCmd>& out) {
+    out.push_back(
+        {.sent_ns = now_, .kind = kind, .account_id = config_.oms.account_id, .order = order});
+}
+
+void AccountRuntime::flush(std::vector<GatewayCmd>& out) {
+    for (const auto& c : cmds_) {
+        switch (c.kind) {
+        case Command::Kind::New:
+            book(c.order.instrument_id)->last_activity_ns = now_;
+            command(GatewayCmd::Kind::New, c.order, out);
+            break;
+        case Command::Kind::Cancel:
+            command(GatewayCmd::Kind::Cancel, c.order, out);
+            break;
+        case Command::Kind::Query:
+            command(GatewayCmd::Kind::Query, c.order, out);
+            break;
+        }
+    }
+    cmds_.clear();
+}
+
+// ---- 重启恢复 ----
+
+void AccountRuntime::start(std::int64_t now, std::vector<GatewayCmd>& out) {
+    advance(now);
+    started_ = true;
+    phase_ = Phase::Reconciling;
+    circuits_.set_automatic(Scope::Account, config_.oms.account_id, CircuitState::Halted,
+                            Reason::Recovering, now_);
+    begin_cancel(out);
+}
+
+void AccountRuntime::begin_cancel(std::vector<GatewayCmd>& out) {
+    cancelling_ = true;
+    step_ns_ = now_;
+    snapshot_.reset();
+    command(GatewayCmd::Kind::CancelAll, {}, out);
+}
+
+void AccountRuntime::request_snapshot(std::vector<GatewayCmd>& out) {
+    snapshot_asked_ns_ = now_;
+    snapshot_waiting_ = true;
+    next_snapshot_ns_ = now_ + config_.snapshot_every_ns;
+    command(GatewayCmd::Kind::Snapshot, {}, out);
+}
+
+// 撤单没有「全部撤完」的回执（本来就没有挂单时一条回报也不会来），所以用「安静了一段时间」当完成。
+// 拉快照期间又来了回报，说明还有单在动，快照可能是动之前的，从撤单重来。
+void AccountRuntime::recover(std::vector<GatewayCmd>& out) {
+    if (cancelling_) {
+        if (now_ - std::max(step_ns_, last_exec_ns_) >= config_.cancel_quiet_ns) {
+            cancelling_ = false;
+            step_ns_ = now_;
+            request_snapshot(out);
+        } else if (now_ - step_ns_ >= config_.step_timeout_ns) {
+            ++counters_.recovery_retries;
+            begin_cancel(out);
+        }
+    } else if (last_exec_ns_ >= step_ns_ || now_ - step_ns_ >= config_.step_timeout_ns) {
+        ++counters_.recovery_retries;
+        begin_cancel(out);
+    }
+}
+
+// ---- 行情 ----
+
+void AccountRuntime::push_market(const Book& b) {
+    // 盘口和标记价格取更旧的那个时间：任何一条流断了都算陈旧
+    oms_.on_market(b.info.id, b.bid, b.ask, b.mark, std::min(b.bbo_ns, b.mark_ns));
+}
+
+void AccountRuntime::on_mark(Book& b, std::int64_t mark, std::int64_t ts) {
+    // 两次快照之间，权益跟着标记价格走。价格乘数量是精确的，不会越加越偏
+    if (b.mark > 0)
+        equity_ +=
+            notional(mark - b.mark, b.info.price_exp, oms_.position(b.info.id), b.info.qty_exp);
+    b.mark = mark;
+    b.mark_ns = ts;
+}
+
+void AccountRuntime::on_bbo(const Bbo& m) {
+    Book* b = book(m.instrument_id);
+    if (!b)
+        return;
+    b->bid = m.bid;
+    b->ask = m.ask;
+    b->bbo_ns = m.recv_ts;
+    // 现货没有标记价格，用盘口的中间价
+    if (b->info.kind == Kind::Spot && m.bid > 0 && m.ask > 0)
+        on_mark(*b, m.bid + (m.ask - m.bid) / 2, m.recv_ts);
+    push_market(*b);
+    oms_.on_equity(equity_);
+}
+
+// ---- 回报 ----
+
+void AccountRuntime::on_exec(const Exec& m, std::vector<GatewayCmd>& out) {
+    const ExecReport& r = m.report;
+    if (phase_ == Phase::Reconciling) {
+        // 上一个进程留下的单。持仓以之后的快照为准，这里只记「还有动静」
+        last_exec_ns_ = now_;
+        return;
+    }
+    Book* b = book(r.instrument_id);
+    std::int64_t before = oms_.position(r.instrument_id);
+    std::uint64_t rejected = oms_.counters().venue_rejects;
+    oms_.on_report(r, now_, cmds_);
+    flush(out);
+    std::int64_t change = oms_.position(r.instrument_id) - before;
+
+    bool fill = r.status == OrderStatus::Filled || r.status == OrderStatus::PartiallyFilled;
+    if (change != 0) {
+        equity_ +=
+            notional(b->mark - r.fill_price, b->info.price_exp, change, b->info.qty_exp) - r.fee;
+        oms_.on_equity(equity_);
+    } else if (fill) {
+        // 有成交，但不是我们活着的单：可能是重复回报，也可能漏了东西。马上对一次账
+        next_snapshot_ns_ = now_;
+    }
+    if (b)
+        b->last_activity_ns = now_;
+
+    // 只挂单的单因为会立刻成交而被拒，是盘口动得快，不算异常
+    if (oms_.counters().venue_rejects > rejected) {
+        if (r.reason != RejectReason::WouldCross)
+            ++venue_rejects_;
+    } else if (r.status != OrderStatus::Rejected) {
+        venue_rejects_ = 0;
+    }
+}
+
+// ---- 目标 ----
+
+void AccountRuntime::on_target(const TargetWeight& t) {
+    const Book* b = book(t.instrument_id);
+    bool valid = b && t.n > 0 && t.n <= books_.size() && std::isfinite(t.weight) &&
+                 std::abs(t.weight) <= 1.0 && (b->info.kind == Kind::Perp || t.weight >= 0.0);
+    if (t.index == 0 || !assembling_ || t.bar_close_ns != assembling_->bar_close_ns) {
+        if (assembling_ && !assembling_->bad)
+            ++counters_.bad_targets; // 上一组没收齐
+        assembling_ =
+            TargetGroup{.bar_close_ns = t.bar_close_ns, .n = t.n, .bad = false, .items = {}};
+    }
+    TargetGroup& g = *assembling_;
+    if (g.bad)
+        return;
+    bool repeated = std::any_of(g.items.begin(), g.items.end(), [&](const TargetWeight& x) {
+        return x.instrument_id == t.instrument_id;
+    });
+    if (!valid || repeated || t.index != g.items.size() || t.n != g.n) {
+        // 一条不对，整组不要：只执行一半的目标比不执行更糟。每组只计一次
+        ++counters_.bad_targets;
+        g.bad = true;
+        return;
+    }
+    g.items.push_back(t);
+    if (g.items.size() < g.n)
+        return;
+    TargetGroup done = std::move(g);
+    assembling_.reset();
+    if (now_ - done.bar_close_ns > config_.bar_ns || done.bar_close_ns < last_bar_ns_) {
+        ++counters_.late_targets;
+        return;
+    }
+    last_bar_ns_ = done.bar_close_ns;
+    pending_ = std::move(done); // 还没执行的上一组直接被替换
+}
+
+// 收齐的目标在这里才交给 Oms。恢复没做完，或者有品种还没有行情（Oms 没法换算数量），就先放着，
+// 放过一根 K 线的周期就作废。
+void AccountRuntime::apply_target() {
+    if (!pending_ || phase_ == Phase::Reconciling)
+        return;
+    if (now_ - pending_->bar_close_ns > config_.bar_ns) {
+        ++counters_.late_targets;
+        pending_.reset();
+        return;
+    }
+    for (const auto& t : pending_->items)
+        if (!book(t.instrument_id)->ready())
+            return;
+    if (phase_ == Phase::WaitingTarget) {
+        phase_ = Phase::Active;
+        circuits_.set_automatic(Scope::Account, config_.oms.account_id, CircuitState::Active,
+                                Reason::Recovering, now_);
+    }
+    for (const auto& t : pending_->items)
+        oms_.on_target(t.instrument_id, t.weight, now_, cmds_);
+    pending_.reset();
+}
+
+// ---- 快照和对账 ----
+
+void AccountRuntime::on_snapshot(const Snapshot& s) {
+    std::set<std::uint32_t> seen;
+    for (const auto& p : s.positions)
+        if (!seen.insert(p.instrument_id).second) {
+            // 双向持仓模式下同一个品种会有两条，加起来不等于我们理解的持仓
+            ++counters_.bad_snapshots;
+            return;
+        }
+    // 恢复时撤单还没安静下来，这份快照可能是撤单之前的
+    if (phase_ == Phase::Reconciling && (cancelling_ || last_exec_ns_ >= step_ns_))
+        return;
+
+    snapshot_waiting_ = false;
+    equity_ = s.account.equity;
+    maint_margin_ = s.account.maint_margin;
+    foreign_position_ = 0;
+    for (auto& b : books_)
+        b.snap_position = b.liq_price = 0;
+    for (const auto& p : s.positions) {
+        if (Book* b = book(p.instrument_id)) {
+            b->snap_position = p.position;
+            b->liq_price = p.liq_price;
+        } else if (p.position != 0) {
+            // 账户是策略独占的，我们也从不下这个品种的单，所以不存在「在途」，一次就算数
+            foreign_position_ = p.position;
+            foreign_instrument_ = p.instrument_id;
+        }
+    }
+    if (phase_ == Phase::Reconciling) {
+        for (auto& b : books_) {
+            oms_.adopt(b.info.id, b.snap_position);
+            b.suspect_diff = b.diff = 0;
+        }
+        venue_rejects_ = 0;
+        phase_ = Phase::WaitingTarget;
+        circuits_.set_automatic(Scope::Account, config_.oms.account_id, CircuitState::ReduceOnly,
+                                Reason::Recovering, now_);
+    } else {
+        reconcile();
+    }
+    oms_.on_equity(equity_);
+}
+
+// 快照（REST）和成交回报（推送）走两条路，到的先后不定，所以直接相减会误报。判定分两层：
+//   1. 只在「安静」的时候比：这个品种没有活着的单，而且从要快照到现在没有任何动静。
+//      成交总是发生在一张活着的单上，它的回报没到之前这张单在我们这里一直是活的，
+//      所以快照里多出来的在途成交，都会被这一条挡掉。
+//   2. 连续两次能比的快照，差额相同且不为 0，才算数。挡的是交易所那边的快照本身慢半拍：
+//      刚成交完，REST 返回的还是旧持仓，下一次就对了。
+// 不安静的那次既不算确认，也不清掉上一次的怀疑。
+void AccountRuntime::reconcile() {
+    bool skipped = false;
+    for (auto& b : books_) {
+        if (oms_.live_order_state(b.info.id) || b.last_activity_ns >= snapshot_asked_ns_) {
+            skipped = true;
+            continue;
+        }
+        std::int64_t diff = b.snap_position - oms_.position(b.info.id);
+        if (diff == 0)
+            b.diff = 0;
+        else if (b.diff != 0 || diff == b.suspect_diff)
+            b.diff = diff;
+        else
+            next_snapshot_ns_ = now_ + config_.snapshot_confirm_ns; // 第一次发现，尽快再看一次
+        b.suspect_diff = diff;
+    }
+    counters_.reconcile_skipped_in_a_row = skipped ? counters_.reconcile_skipped_in_a_row + 1 : 0;
+}
+
+// ---- 实时风控 ----
+
+void AccountRuntime::evaluate(std::int64_t now) {
+    advance(now);
+    if (phase_ == Phase::Reconciling)
+        return; // 权益和持仓都还没有
+    marks_.update(now_, equity_);
+    risk::Facts f;
+    f.equity = equity_;
+    f.marks = marks_;
+    f.maint_margin = maint_margin_;
+    f.trapped = trapped_;
+    f.venue_rejects = venue_rejects_;
+    auto unknown = oms_.oldest_unknown(now_);
+    f.unknown_age_ns = unknown.age_ns;
+    f.unknown_instrument = unknown.instrument_id;
+    f.reconcile_diff = foreign_position_;
+    f.diff_instrument = foreign_position_ ? foreign_instrument_ : 0;
+    for (const auto& b : books_) {
+        std::int64_t position = oms_.position(b.info.id);
+        if (b.diff != 0 && f.reconcile_diff == 0) {
+            f.reconcile_diff = b.diff;
+            f.diff_instrument = b.info.id;
+        }
+        // 强平价是按快照里的持仓算的，方向变了就不能再用，等下一次快照
+        bool same_side = (position > 0) == (b.snap_position > 0);
+        if (position == 0 || b.snap_position == 0 || !same_side || b.liq_price <= 0 || b.mark <= 0)
+            continue;
+        // 已经越过强平价时距离是 0
+        std::int64_t d =
+            risk::ratio(position > 0 ? b.mark - b.liq_price : b.liq_price - b.mark, b.mark);
+        if (d < f.liq_distance) {
+            f.liq_distance = d;
+            f.liq_instrument = b.info.id;
+        }
+    }
+    triggers_.clear();
+    risk::evaluate(config_.risk, f, triggers_);
+    for (const auto& t : triggers_) {
+        std::uint32_t id = t.scope == Scope::Strategy ? config_.oms.strategy_id
+                           : t.scope == Scope::Account
+                               ? config_.oms.account_id
+                               : static_cast<std::uint32_t>(config_.oms.venue);
+        circuits_.escalate(id, t, now_);
+        // 计数清零：否则人工恢复之后会立刻再降，而降级期间发不出单，计数永远没有机会归零
+        if (t.reason == Reason::VenueRejects)
+            venue_rejects_ = 0;
+    }
+}
+
+void AccountRuntime::settle(std::vector<GatewayCmd>& out) {
+    if (!started_)
+        return;
+    if (phase_ == Phase::Reconciling) {
+        recover(out);
+        return;
+    }
+    evaluate(now_); // 先看风控再动手
+    apply_target();
+    oms_.on_timer(now_, cmds_);
+    flush(out);
+    if (snapshot_waiting_ && now_ - snapshot_asked_ns_ >= config_.step_timeout_ns) {
+        ++counters_.snapshot_timeouts;
+        request_snapshot(out);
+    } else if (now_ >= next_snapshot_ns_) {
+        request_snapshot(out);
+    }
+}
+
+// ---- 入口 ----
+
+void AccountRuntime::on(const Msg& msg, std::vector<GatewayCmd>& out) {
+    const std::uint32_t account = config_.oms.account_id, strategy = config_.oms.strategy_id;
+    if (auto* bbo = std::get_if<Bbo>(&msg)) {
+        advance(bbo->recv_ts);
+        on_bbo(*bbo);
+        return; // 行情只更新数字，动作等 Tick
+    }
+    if (auto* funding = std::get_if<Funding>(&msg)) {
+        advance(funding->recv_ts);
+        if (Book* b = book(funding->instrument_id); b && funding->mark > 0) {
+            on_mark(*b, funding->mark, funding->recv_ts);
+            push_market(*b);
+            oms_.on_equity(equity_);
+        }
+        return;
+    }
+    if (auto* status = std::get_if<MdStatus>(&msg)) {
+        if (status->venue != config_.oms.venue)
+            return;
+        advance(status->recv_ts);
+        oms_.on_md_status(status->instrument_id, status->state);
+        if (status->instrument_id == 0) {
+            bool down = status->state == MdStatus::State::Unavailable;
+            if (venue_down_ && !down)
+                next_snapshot_ns_ = now_; // 断线期间可能漏了成交，马上对一次账
+            venue_down_ = down;
+        }
+    } else if (auto* exec = std::get_if<Exec>(&msg)) {
+        if (exec->account_id != account)
+            return;
+        advance(exec->recv_ts);
+        evaluate(now_); // 成交之后 Oms 可能紧接着下一张单，先把风控算到最新
+        on_exec(*exec, out);
+    } else if (auto* missing = std::get_if<NotFound>(&msg)) {
+        if (missing->account_id != account || phase_ == Phase::Reconciling)
+            return;
+        advance(missing->recv_ts);
+        evaluate(now_);
+        oms_.on_not_found(missing->cl_id, now_, cmds_);
+        flush(out);
+    } else if (auto* head = std::get_if<AccountState>(&msg)) {
+        if (head->account_id != account)
+            return;
+        advance(head->recv_ts);
+        if (snapshot_)
+            ++counters_.bad_snapshots; // 上一份没收齐
+        snapshot_ = Snapshot{*head, {}};
+    } else if (auto* pos = std::get_if<PositionState>(&msg)) {
+        if (pos->account_id != account)
+            return;
+        advance(pos->recv_ts);
+        if (!snapshot_ || pos->snapshot_id != snapshot_->account.snapshot_id) {
+            ++counters_.bad_snapshots;
+            snapshot_.reset();
+            return;
+        }
+        snapshot_->positions.push_back(*pos);
+    } else if (auto* target = std::get_if<TargetWeight>(&msg)) {
+        if (target->strategy_id != strategy)
+            return;
+        on_target(*target); // 没带到达时间，用最近一条消息的时间
+    } else if (auto* st = std::get_if<StrategyStatus>(&msg)) {
+        if (st->strategy_id != strategy)
+            return;
+        advance(st->ts);
+        // 出错的状态一直留到重新加载成功：没重新加载就人工恢复，会马上再降
+        if (st->state == StrategyStatus::State::Trapped)
+            trapped_ = true;
+        else if (st->state == StrategyStatus::State::Loaded)
+            trapped_ = false;
+    } else if (auto* tick = std::get_if<Tick>(&msg)) {
+        advance(tick->now_ns);
+    } else if (auto* cmd = std::get_if<AdminCmd>(&msg)) {
+        advance(cmd->ts); // 熔断状态已经由 Desk 改好，这里只是马上照着执行
+    } else {
+        return;
+    }
+    if (snapshot_ && snapshot_->positions.size() >= snapshot_->account.n_positions) {
+        Snapshot s = std::move(*snapshot_);
+        snapshot_.reset();
+        on_snapshot(s);
+    }
+    settle(out);
+}
+
+// ---- Desk ----
+
+Desk::Desk(std::vector<AccountConfig> accounts) {
+    std::set<std::uint32_t> account_ids, strategy_ids;
+    std::unordered_map<Venue, std::int64_t> lengths;
+    for (const auto& a : accounts) {
+        if (!account_ids.insert(a.oms.account_id).second ||
+            !strategy_ids.insert(a.oms.strategy_id).second)
+            throw std::invalid_argument("账户号或策略号重复：每个策略独占一个账户");
+        // 同一家场所的几个账户窗口长度不同时取最长的，只会数多、不会数少
+        auto& length = lengths[a.oms.venue];
+        length = std::max(length, a.oms.rate_window_ns);
+    }
+    for (const auto& [venue, length] : lengths)
+        windows_[venue] = std::make_unique<risk::OrderWindow>(length);
+    for (auto& a : accounts) {
+        auto& window = *windows_.at(a.oms.venue);
+        accounts_.push_back(std::make_unique<AccountRuntime>(std::move(a), circuits_, window));
+    }
+}
+
+void Desk::start(std::int64_t now, std::vector<GatewayCmd>& out) {
+    for (auto& a : accounts_)
+        a->start(now, out);
+}
+
+AccountRuntime& Desk::account(std::uint32_t id) {
+    for (auto& a : accounts_)
+        if (a->config().oms.account_id == id)
+            return *a;
+    throw std::out_of_range("没有账户 " + std::to_string(id));
+}
+
+bool Desk::has(Scope scope, std::uint32_t id) const {
+    return std::any_of(accounts_.begin(), accounts_.end(), [&](const auto& a) {
+        const Config& c = a->config().oms;
+        switch (scope) {
+        case Scope::All:
+            return id == 0;
+        case Scope::Venue:
+            return id == static_cast<std::uint32_t>(c.venue);
+        case Scope::Account:
+            return id == c.account_id;
+        case Scope::Strategy:
+            return id == c.strategy_id;
+        }
+        return false;
+    });
+}
+
+void Desk::on(const Msg& msg, std::vector<GatewayCmd>& out) {
+    if (auto* cmd = std::get_if<AdminCmd>(&msg)) {
+        if (!has(cmd->scope, cmd->scope_id)) {
+            ++bad_admin_cmds_;
+            return;
+        }
+        circuits_.on_admin(*cmd);
+        // 恢复之后，原因还成立的要先降回去，再让任何账户动手。否则恢复一家场所时，
+        // 第一个账户会赶在第二个账户把场所重新降级之前发出加仓单
+        for (auto& a : accounts_)
+            a->evaluate(cmd->ts);
+    } else if (auto* status = std::get_if<MdStatus>(&msg)) {
+        if (has(Scope::Venue, static_cast<std::uint32_t>(status->venue)))
+            circuits_.on_md_status(*status);
+    }
+    // ponytail: 每条消息都问一遍每个账户。账户上百个以后，按品种和账户建索引。
+    for (auto& a : accounts_)
+        a->on(msg, out);
+}
+
+} // namespace quant::oms

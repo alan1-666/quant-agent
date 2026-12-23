@@ -2,13 +2,23 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <stdexcept>
+#include <string>
+#include <utility>
 
 namespace quant::oms {
 
 using namespace core;
 using risk::CircuitState;
+using MdState = MdStatus::State;
 
-Oms::Oms(std::span<const Instrument> instruments, Config config) : config_(std::move(config)) {
+Oms::Oms(std::span<const Instrument> instruments, Config config, risk::Circuits* circuits,
+         risk::OrderWindow* venue_orders)
+    : config_(std::move(config)), shared_circuits_(circuits), own_orders_(config_.rate_window_ns),
+      venue_orders_(venue_orders) {
+    if (config_.strategy_id > 0xffff)
+        throw std::invalid_argument("策略号 " + std::to_string(config_.strategy_id) +
+                                    " 超过 65535，编不进订单号");
     for (const auto& i : instruments) {
         validate(i);
         Leg l;
@@ -63,6 +73,26 @@ void Oms::on_market(std::uint32_t id, std::int64_t bid, std::int64_t ask, std::i
     }
 }
 
+void Oms::on_md_status(std::uint32_t id, MdState state) {
+    if (id == 0)
+        venue_md_ = state;
+    else if (Leg* l = leg(id))
+        l->md = state;
+}
+
+// 订单号，64 位：
+//   策略号是 0：启动秒数 << 32 | 序号。
+//   策略号非 0：(启动秒数 + 序号的高 16 位) << 32 | 策略号 << 16 | 序号的低 16 位。
+// 序号用满 16 位后往秒数里进位，所以不会用完。只要平均每秒下单不到 65536 张，
+// 进位后的秒数就不会超过现在，下一次重启取到的秒数一定更大，不会撞号。
+std::uint64_t Oms::next_id() {
+    std::uint64_t seq = ++seq_, sec = config_.start_sec;
+    if (config_.strategy_id == 0)
+        return sec << 32 | seq;
+    return (sec + (seq >> 16)) << 32 | static_cast<std::uint64_t>(config_.strategy_id) << 16 |
+           (seq & 0xffff);
+}
+
 void Oms::on_target(std::uint32_t id, double weight, std::int64_t now_ns,
                     std::vector<Command>& out) {
     Leg* l = leg(id);
@@ -83,7 +113,7 @@ void Oms::on_target(std::uint32_t id, double weight, std::int64_t now_ns,
     std::int64_t unit =
         ref * pow10(kMoneyExp - l->info.price_exp - l->info.qty_exp); // 一个最小数量单位值多少钱
     std::int64_t qty = trunc_to_step(target_value / unit, l->info.lot);
-    if (state_ == CircuitState::Flatten)
+    if (state() == CircuitState::Flatten)
         qty = 0;
     if (!l->has_target || qty != l->target_qty) {
         l->target_qty = qty;
@@ -103,23 +133,46 @@ void Oms::cancel(Leg& l, std::int64_t now_ns, std::vector<Command>& out) {
 }
 
 void Oms::pump(Leg& l, std::int64_t now_ns, std::vector<Command>& out) {
-    std::int64_t delta = l.target_qty - l.position;
+    const CircuitState circuit = state();
+    // 场所或品种不可用：什么都不发。挂着的单留在交易所，恢复之后再处理。
+    if (circuit == CircuitState::Unavailable || md_state(l) == MdState::Unavailable)
+        return;
+    if (circuit != CircuitState::Flatten) {
+        l.flattening = false;
+    } else if (!l.flattening || l.target_qty != 0) {
+        l.flattening = true;
+        l.target_qty = 0;
+        l.has_target = true;
+        l.executing = false;
+        l.next_try_ns = 0;
+    }
+
+    std::int64_t goal = l.target_qty;
+    bool stale = md_state(l) == MdState::Stale;
+    bool reduce_only = circuit == CircuitState::ReduceOnly || stale ||
+                       now_ns - l.market_ts_ns > config_.limits.stale_after_ns;
+    if (config_.clamp_to_reduce && reduce_only)
+        goal = std::clamp(goal, std::min<std::int64_t>(l.position, 0),
+                          std::max<std::int64_t>(l.position, 0));
+    std::int64_t delta = goal - l.position;
 
     if (l.live) {
         const Live& o = *l.live;
         if (o.state != State::New && o.state != State::PartiallyFilled)
             return; // 在等回报
-        // 挂着的单还合不合适：方向和剩余数量要和现在的差额一致，没超时，状态允许
+        // 挂着的单还合不合适：方向和剩余数量要和现在的差额一致，没超时，状态允许。
+        // 按单笔上限切小过的单，剩余数量本来就比差额少，不能因此撤掉
         std::int64_t remaining = o.order.qty - o.filled;
-        bool wanted =
-            l.has_target && (o.order.side == Side::Buy ? delta == remaining : delta == -remaining);
+        std::int64_t need = trunc_to_step(std::llabs(delta), l.info.lot);
+        bool wanted = l.has_target && (o.order.side == Side::Buy) == (delta > 0) &&
+                      (o.sliced ? remaining <= need : remaining == need);
         bool expired = now_ns - o.placed_ns >= config_.requote_ns || now_ns >= l.deadline_ns;
-        if (!wanted || expired || state_ >= CircuitState::Halted)
+        if (!wanted || expired || circuit >= CircuitState::Halted)
             cancel(l, now_ns, out);
         return;
     }
 
-    if (!l.has_target || state_ == CircuitState::Halted || now_ns < l.next_try_ns)
+    if (!l.has_target || circuit == CircuitState::Halted || now_ns < l.next_try_ns)
         return;
     if (l.bid <= 0 || l.ask <= 0)
         return;
@@ -127,7 +180,11 @@ void Oms::pump(Leg& l, std::int64_t now_ns, std::vector<Command>& out) {
     std::int64_t qty = trunc_to_step(std::llabs(delta), l.info.lot);
     std::int64_t mid = (l.bid + l.ask) / 2;
     Money value = qty == 0 ? 0 : notional(mid, l.info.price_exp, qty, l.info.qty_exp);
-    if (qty == 0 || value < std::max(config_.rebalance_threshold, l.info.min_notional)) {
+    // 熔断平仓不看再平衡阈值：能平的都平掉。小于最小名义的交易所不收，只能留着
+    Money least = circuit == CircuitState::Flatten
+                      ? l.info.min_notional
+                      : std::max(config_.rebalance_threshold, l.info.min_notional);
+    if (qty == 0 || value < least) {
         l.executing = false; // 已经到位（或者差得太少，不值得动）
         return;
     }
@@ -139,9 +196,9 @@ void Oms::pump(Leg& l, std::int64_t now_ns, std::vector<Command>& out) {
     bool buy = delta > 0;
     // 现货是 AMM 的池子，没有挂单这回事，一律直接兑换
     bool passive = config_.algo == Algo::PassiveThenCross && l.info.kind == Kind::Perp &&
-                   now_ns < l.deadline_ns && state_ != CircuitState::Flatten;
+                   now_ns < l.deadline_ns && circuit != CircuitState::Flatten;
     OrderRequest order;
-    order.cl_id = (static_cast<std::uint64_t>(config_.start_sec) << 32) | ++seq_;
+    order.cl_id = next_id();
     order.instrument_id = l.info.id;
     order.side = buy ? Side::Buy : Side::Sell;
     order.qty = qty;
@@ -171,19 +228,19 @@ void Oms::pump(Leg& l, std::int64_t now_ns, std::vector<Command>& out) {
         order.qty = std::min(order.qty, trunc_to_step(cap, l.info.lot));
     }
 
-    while (!recent_orders_.empty() && now_ns - recent_orders_.front() >= config_.rate_window_ns)
-        recent_orders_.pop_front();
     risk::Context ctx;
     ctx.instrument = &l.info;
     ctx.now_ns = now_ns;
-    ctx.state = state_;
+    ctx.state = circuit;
     ctx.mark_price = l.mark;
     ctx.market_ts_ns = l.market_ts_ns;
+    ctx.stale = stale;
     ctx.position = l.position;
     ctx.strategy_gross_other = ctx.account_gross_other = gross_except(l);
     ctx.equity = equity_;
-    ctx.strategy_orders_in_window = ctx.venue_orders_in_window =
-        static_cast<int>(recent_orders_.size());
+    ctx.strategy_orders_in_window = own_orders_.count(now_ns);
+    ctx.venue_orders_in_window =
+        venue_orders_ ? venue_orders_->count(now_ns) : ctx.strategy_orders_in_window;
     // 上限小到连一个最小下单量都放不下：按「单笔超限」拒绝，不能发出数量为 0 的单
     auto verdict =
         order.qty > 0 ? risk::check(config_.limits, ctx, order) : risk::Verdict::OrderTooLarge;
@@ -195,15 +252,23 @@ void Oms::pump(Leg& l, std::int64_t now_ns, std::vector<Command>& out) {
         l.next_try_ns = now_ns + config_.retry_ns;
         // 连续被拒：策略切到只许减仓。已经不是 Active 时不重复计。
         // 行情断了不算：那是数据的问题，不是策略在乱下单，行情恢复后应当能接着交易。
-        if (verdict != risk::Verdict::StaleMarketData && state_ == CircuitState::Active &&
+        if (verdict != risk::Verdict::StaleMarketData && circuit == CircuitState::Active &&
             ++consecutive_rejects_ >= config_.limits.max_consecutive_rejects)
-            state_ = CircuitState::ReduceOnly;
+            // 计数清零：人工恢复之后重新数满才会再降
+            circuits().escalate(config_.strategy_id,
+                                {risk::Scope::Strategy, CircuitState::ReduceOnly,
+                                 risk::Reason::RiskRejects, std::exchange(consecutive_rejects_, 0),
+                                 config_.limits.max_consecutive_rejects},
+                                now_ns);
         return;
     }
     consecutive_rejects_ = 0;
-    recent_orders_.push_back(now_ns);
+    own_orders_.add(now_ns);
+    if (venue_orders_)
+        venue_orders_->add(now_ns);
     ++counters_.orders;
-    l.live = Live{order, State::PendingNew, 0, now_ns, now_ns};
+    l.live = Live{
+        .order = order, .sliced = order.qty < qty, .placed_ns = now_ns, .last_event_ns = now_ns};
     out.push_back({Command::Kind::New, order});
 }
 
@@ -264,9 +329,14 @@ void Oms::on_report(const ExecReport& r, std::int64_t now_ns, std::vector<Comman
 void Oms::on_not_found(std::uint64_t cl_id, std::int64_t now_ns, std::vector<Command>& out) {
     for (auto& l : legs_)
         if (l.live && l.live->order.cl_id == cl_id) {
-            // 我们以为发出去的单交易所没有：本地状态已经不可信，切到只许减仓，等人来看
+            // 我们以为发出去的单交易所没有：这家场所的状态已经不可信，整个场所切到只许减仓，等人来看
             if (l.live->state == State::Unknown)
-                state_ = risk::strictest(state_, CircuitState::ReduceOnly);
+                circuits().escalate(static_cast<std::uint32_t>(config_.venue),
+                                    {.scope = risk::Scope::Venue,
+                                     .state = CircuitState::ReduceOnly,
+                                     .reason = risk::Reason::OrderNotFound,
+                                     .instrument_id = l.info.id},
+                                    now_ns);
             return apply(l, Event::NotFound, now_ns, out);
         }
     ++counters_.unexpected_reports;
@@ -277,32 +347,58 @@ void Oms::on_closed_out(std::uint32_t id) {
         *l = Leg{.info = std::move(l->info), .live = std::nullopt};
 }
 
+void Oms::adopt(std::uint32_t id, std::int64_t position) {
+    Leg* l = leg(id);
+    if (!l)
+        throw std::invalid_argument("要接管的持仓不在品种表里：" + std::to_string(id));
+    l->position = position;
+    l->live.reset();
+    l->target_qty = 0;
+    l->has_target = l->executing = false;
+    l->next_try_ns = 0;
+}
+
 void Oms::on_timer(std::int64_t now_ns, std::vector<Command>& out) {
+    bool venue_down = state() == CircuitState::Unavailable;
     for (auto& l : legs_) {
-        if (l.live && now_ns - l.live->last_event_ns >= config_.report_timeout_ns &&
-            next(l.live->state, Event::Timeout)) {
-            l.live->state = State::Unknown;
-            l.live->last_event_ns = now_ns;
-            ++counters_.timeouts;
-            out.push_back({Command::Kind::Query, l.live->order});
+        if (venue_down || md_state(l) == MdState::Unavailable) {
+            // 查单也没有意义。查不到的时间从恢复之后重新算，免得一次断线就留下要人工恢复的熔断
+            if (l.live && l.live->state == State::Unknown)
+                l.live->unknown_ns = now_ns;
+            continue;
+        }
+        if (l.live && now_ns - l.live->last_event_ns >= config_.report_timeout_ns) {
+            bool first = next(l.live->state, Event::Timeout).has_value();
+            if (first) {
+                l.live->state = State::Unknown;
+                l.live->unknown_ns = now_ns;
+                ++counters_.timeouts;
+            }
+            // 查单的回答也可能丢，所以还没查到就隔一个超时再查一次
+            if (first || l.live->state == State::Unknown) {
+                l.live->last_event_ns = now_ns;
+                out.push_back({Command::Kind::Query, l.live->order});
+            }
         }
         pump(l, now_ns, out);
     }
 }
 
+Oms::Unknown Oms::oldest_unknown(std::int64_t now_ns) const {
+    Unknown u;
+    for (const auto& l : legs_)
+        if (l.live && l.live->state == State::Unknown && now_ns - l.live->unknown_ns >= u.age_ns)
+            u = {l.info.id, now_ns - l.live->unknown_ns};
+    return u;
+}
+
 void Oms::escalate(CircuitState state, std::int64_t now_ns, std::vector<Command>& out) {
-    state_ = risk::strictest(state_, state);
-    if (state_ < CircuitState::Halted)
-        return;
-    for (auto& l : legs_) {
-        if (state_ == CircuitState::Flatten) {
-            l.target_qty = 0;
-            l.has_target = true;
-            l.executing = false;
-            l.next_try_ns = 0;
-        }
-        pump(l, now_ns, out); // 有挂单就撤；Flatten 且没有挂单就直接发平仓单
-    }
+    circuits().escalate(
+        config_.strategy_id,
+        {.scope = risk::Scope::Strategy, .state = state, .reason = risk::Reason::Manual}, now_ns);
+    if (this->state() >= CircuitState::Halted)
+        for (auto& l : legs_)
+            pump(l, now_ns, out); // 有挂单就撤；Flatten 且没有挂单就直接发平仓单
 }
 
 } // namespace quant::oms
