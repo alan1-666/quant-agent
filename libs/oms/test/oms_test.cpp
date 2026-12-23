@@ -352,6 +352,22 @@ TEST(Reject, VenueRejectIsNotRetriedAtTheSameInstant) {
     EXPECT_EQ(f.only().kind, Command::Kind::New);
 }
 
+// 行情断了照样不许加仓，但不算策略在乱下单：行情回来之后要能接着交易。
+TEST(Reject, StaleMarketDataNeverForcesReduceOnly) {
+    Fixture f;
+    f.oms.on_target(1, 0.5, 20 * kMin, f.out); // 上一次行情在 0 分，过期时间是 10 分钟
+    for (int m = 21; m < 40; ++m)
+        f.oms.on_timer(m * kMin, f.out);
+    EXPECT_TRUE(f.take().empty());
+    EXPECT_EQ(f.oms.counters().last_risk_verdict, Verdict::StaleMarketData);
+    EXPECT_GT(f.oms.counters().risk_rejects, 3u);
+    EXPECT_EQ(f.oms.state(), CircuitState::Active);
+
+    f.oms.on_market(1, 499'999, 500'001, 500'000, 40 * kMin);
+    f.oms.on_timer(40 * kMin, f.out);
+    EXPECT_EQ(f.only().kind, Command::Kind::New);
+}
+
 TEST(Reject, RiskRejectsAreCountedAndEventuallyForceReduceOnly) {
     auto cfg = config();
     cfg.limits.instruments[1].max_order_qty = 0; // 连一个最小下单量都不许：没法切小，只能拒绝

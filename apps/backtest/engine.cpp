@@ -29,7 +29,9 @@ struct Feed {
     std::span<const std::int64_t> t, o, h, l, c, ft, fr;
     std::span<const double> v, liquidity; // 流动性和 gas 价只有池子有
     std::span<const std::int64_t> gas;
-    std::size_t begin = 0, end = 0; // 这次回测用到的行
+    std::size_t next = 0, end = 0; // 下一根还没用的行；用到哪一行为止
+    std::int64_t close = 0;        // 最近一根的收盘价，0 表示还没有
+    bool present = false;          // 当前这一分钟有没有数据
     std::size_t next_funding = 0;
     std::int64_t last_rate = 0;
 
@@ -75,20 +77,25 @@ Result run(const Params& p) {
     bool pool = !instruments.empty() && instruments.front().kind == Kind::Spot;
     if (pool && p.leverage_bp > 10'000)
         throw std::invalid_argument("现货没有杠杆，--leverage 不能大于 1");
-    for (auto& f : feeds) {
-        f.begin = static_cast<std::size_t>(std::lower_bound(f.t.begin(), f.t.end(), p.from_ns) -
-                                           f.t.begin());
-        f.end = static_cast<std::size_t>(std::lower_bound(f.t.begin(), f.t.end(), p.to_ns) -
-                                         f.t.begin());
-        if (f.begin >= f.end)
+
+    // 只跑所有品种都已上市、都还有数据的那一段。中间缺的分钟在主循环里处理。
+    auto row = [](std::span<const std::int64_t> t, std::int64_t at) {
+        return static_cast<std::size_t>(std::lower_bound(t.begin(), t.end(), at) - t.begin());
+    };
+    std::int64_t start = p.from_ns, stop = p.to_ns;
+    for (const auto& f : feeds) {
+        std::size_t first = row(f.t, p.from_ns), end = row(f.t, p.to_ns);
+        if (first >= end)
             throw std::runtime_error(f.info.symbol + "：指定的时间范围内没有数据");
-        // ponytail: 要求各品种在这段时间里每一分钟都有数据、完全对齐。
-        // 做多品种、上市时间不同的组合时，要改成按时间归并。
-        const Feed& a = feeds.front();
-        if (f.end - f.begin != a.end - a.begin || f.t[f.begin] != a.t[a.begin])
-            throw std::runtime_error(f.info.symbol + " 和 " + a.info.symbol + " 的数据没有对齐");
-        f.next_funding = static_cast<std::size_t>(
-            std::lower_bound(f.ft.begin(), f.ft.end(), f.t[f.begin]) - f.ft.begin());
+        start = std::max(start, f.t[first]);
+        stop = std::min(stop, f.t[end - 1] + kMinuteNs);
+    }
+    if (start >= stop)
+        throw std::runtime_error("这几个品种没有共同的时间段");
+    for (auto& f : feeds) {
+        f.next = row(f.t, start);
+        f.end = row(f.t, stop);
+        f.next_funding = row(f.ft, start);
     }
 
     sim::Sim sim(
@@ -119,7 +126,8 @@ Result run(const Params& p) {
     r.initial = p.capital;
     std::vector<oms::Command> cmds;
     std::vector<ExecReport> reports;
-    std::vector<wasm::layout::BarInput> inputs(feeds.size());
+    std::vector<wasm::layout::BarInput> inputs;
+    inputs.reserve(feeds.size());
 
     // 把订单管理的命令交给成交模型，把回报送回去，直到两边都没有新东西。
     auto settle = [&](std::int64_t now) {
@@ -149,25 +157,38 @@ Result run(const Params& p) {
         }
     };
 
-    std::size_t n = feeds.front().end - feeds.front().begin;
-    r.times_ns.reserve(n);
-    r.equity.reserve(n);
-    r.first_ns = feeds.front().t[feeds.front().begin];
-    for (std::size_t k = 0; k < n; ++k) {
-        std::int64_t open_time = feeds.front().t[feeds.front().begin + k];
+    auto minutes = static_cast<std::size_t>((stop - start) / kMinuteNs);
+    for (const auto& f : feeds)
+        if (std::size_t have = f.end - f.next; have < minutes)
+            r.missing_minutes[f.info.symbol] = minutes - have;
+    r.times_ns.reserve(minutes);
+    r.equity.reserve(minutes);
+    for (;;) {
+        // 下一个有数据的分钟。某个品种这一分钟没有数据，就当它停牌：
+        // 不撮合、不喂给策略，订单留着，权益按最近的收盘价算。
+        std::int64_t open_time = INT64_MAX;
+        for (const auto& f : feeds)
+            if (f.next < f.end)
+                open_time = std::min(open_time, f.t[f.next]);
+        if (open_time == INT64_MAX)
+            break;
         std::int64_t now = open_time + kMinuteNs; // 这一分钟收盘的时刻
 
         // 1. 这根 K 线撮合上一分钟留下的订单
         for (auto& f : feeds) {
-            std::size_t i = f.begin + k;
+            f.present = f.next < f.end && f.t[f.next] == open_time;
+            if (!f.present)
+                continue;
+            std::size_t i = f.next++;
             sim::Bar bar{f.t[i], f.o[i], f.h[i], f.l[i], f.c[i]};
             if (pool) {
                 // 成交模型用上一分钟收盘的状态成交，靠的就是这个性质
-                if (k > 0 && f.o[i] != f.c[i - 1])
+                if (f.close != 0 && f.o[i] != f.close)
                     throw std::runtime_error(f.info.symbol + "：池子的开盘价不等于上一分钟收盘价");
                 bar.liquidity = f.liquidity[i];
                 bar.gas_price_wei = f.gas[i];
             }
+            f.close = f.c[i];
             sim.on_bar(f.info.id, bar, reports);
         }
         settle(now);
@@ -176,32 +197,29 @@ Result run(const Params& p) {
         for (auto& f : feeds)
             for (; f.next_funding < f.ft.size() && f.ft[f.next_funding] <= now; ++f.next_funding) {
                 f.last_rate = f.fr[f.next_funding];
-                // ponytail: 标记价格用这一分钟的收盘价近似。要精确就接币安的标记价格 K 线。
-                sim.on_funding(f.info.id, f.last_rate, f.c[f.begin + k]);
+                // ponytail: 标记价格用最近一根的收盘价近似。要精确就接币安的标记价格 K 线。
+                sim.on_funding(f.info.id, f.last_rate, f.close);
             }
 
         // 3. 行情和权益交给订单管理
-        for (auto& f : feeds) {
+        for (const auto& f : feeds) {
+            if (!f.present)
+                continue;
             auto q = sim.bbo(f.info.id);
-            oms.on_market(f.info.id, q.bid, q.ask, f.c[f.begin + k], now);
+            oms.on_market(f.info.id, q.bid, q.ask, f.close, now);
         }
         oms.on_equity(sim.equity());
 
         // 4. 策略看到这根已收盘的线，给出目标
-        for (std::size_t j = 0; j < feeds.size(); ++j) {
-            const Feed& f = feeds[j];
-            std::size_t i = f.begin + k;
+        inputs.clear();
+        for (const auto& f : feeds) {
+            if (!f.present)
+                continue;
+            std::size_t i = f.next - 1;
             int pe = f.info.price_exp;
-            inputs[j] = {f.info.id,
-                         0,
-                         f.t[i],
-                         to_double(f.o[i], pe),
-                         to_double(f.h[i], pe),
-                         to_double(f.l[i], pe),
-                         to_double(f.c[i], pe),
-                         f.v[i],
-                         to_double(f.last_rate, kMoneyExp),
-                         oms.position_weight(f.info.id)};
+            inputs.push_back({f.info.id, 0, f.t[i], to_double(f.o[i], pe), to_double(f.h[i], pe),
+                              to_double(f.l[i], pe), to_double(f.c[i], pe), f.v[i],
+                              to_double(f.last_rate, kMoneyExp), oms.position_weight(f.info.id)});
         }
         for (const auto& target : strategy.on_bar(now, inputs)) {
             if (pool && target.weight < 0)
@@ -216,7 +234,8 @@ Result run(const Params& p) {
         r.equity.push_back(sim.equity());
     }
 
-    r.bars = n;
+    r.first_ns = start;
+    r.bars = r.times_ns.size();
     r.last_ns = r.times_ns.back();
     r.final_equity = r.equity.back();
     r.fees = sim.fees_paid();
@@ -325,6 +344,8 @@ void write(const Result& r, const Params& p, const std::filesystem::path& out) {
     };
     for (const auto& [symbol, source] : r.price_proxy)
         doc["price_proxy"][symbol] = source;
+    for (const auto& [symbol, minutes] : r.missing_minutes)
+        doc["missing_minutes"][symbol] = minutes;
     if (r.pool)
         doc["pool"] = {
             {"gas", money(r.gas)}, {"reverts", r.reverts}, {"impact_rejects", r.impact_rejects}};

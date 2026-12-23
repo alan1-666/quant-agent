@@ -320,3 +320,29 @@ TEST(Run, RejectsInvalidTargets) {
     nan.output = le32({1, 0, 7, 0}) + "\\00\\00\\00\\00\\00\\00\\f8\\7f";
     EXPECT_CONTAINS(run_error(nan), "不在 [-1, 1] 内");
 }
+
+// 几个品种共用一份资金。没设的品种沿用上一次的目标，也要算进总数。
+TEST(Run, RejectsTargetsThatAddUpToMoreThanTheCapital) {
+    const std::string half = "\\00\\00\\00\\00\\00\\00\\e0\\3f";       // 0.5
+    const std::string minus_most = "\\00\\00\\00\\00\\00\\00\\e8\\bf"; // -0.75
+    Toy both;
+    both.spec = le32({1, 1, 1, 2, 7, 8});
+    both.output = le32({2, 0, 7, 0}) + half + le32({8, 0}) + minus_most;
+    EXPECT_CONTAINS(run_error(both), "加起来是 1.25");
+
+    // 第一次只设品种 7，第二次只设品种 8：各自都合法，合起来超了
+    Toy apart = both;
+    apart.output = le32({1, 0, 7, 0}) + half + le32({1, 0, 8, 0}) +
+                   minus_most; // 第二份输出紧跟在后面，地址 536
+    apart.on_bar_body = "(i32.store (i32.const 1000) (i32.add (i32.load (i32.const 1000)) "
+                        "(i32.const 1))) (select (i32.const 512) (i32.const 536) "
+                        "(i32.eq (i32.load (i32.const 1000)) (i32.const 1)))";
+    StrategyModule m(apart.build());
+    auto b = bar(7, 0, 1.0);
+    EXPECT_EQ(m.on_bar(kMinute, {&b, 1})[0].weight, 0.5);
+    EXPECT_THROW(m.on_bar(2 * kMinute, {&b, 1}), StrategyError);
+
+    Toy full = both; // 正好 1 可以
+    full.output = le32({2, 0, 7, 0}) + half + le32({8, 0}) + half;
+    EXPECT_EQ(run_error(full), "");
+}

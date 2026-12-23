@@ -7,6 +7,7 @@
 
 #include <gtest/gtest.h>
 #include <unistd.h>
+#include <wasmtime.hh>
 
 #include "quant/core/colfile.hpp"
 
@@ -193,6 +194,153 @@ TEST(Engine, FailsClearlyOnBadInputs) {
     std::ofstream(w.root / "empty.json") << R"({"instruments":[]})";
     p.refdata = w.root / "empty.json";
     EXPECT_THROW(run(p), std::runtime_error); // 策略要的品种 refdata 里没有
+}
+
+// ---- 几个品种，数据对不齐 ----
+
+namespace {
+
+constexpr int kListed = 3 * 24 * 60;                       // 第二个品种晚 3 天上市
+constexpr int kDelisted = 19 * 24 * 60;                    // 早 1 天结束
+constexpr int kHole = (10 * 24 + 15) * 60, kHoleLen = 120; // 中间缺 2 小时，里面有一次资金费
+
+// 两个品种，每 30 分钟在 {0.5, -0.5} 和 {-0.25, 0.5} 之间切换一次目标。
+std::vector<std::uint8_t> flip_flop() {
+    return wasmtime::wat2wasm(R"((module (memory (export "memory") 1)
+      (data (i32.const 0) "\01\00\00\00\01\00\00\00\01\00\00\00\02\00\00\00\01\00\00\00\02\00\00\00")
+      (data (i32.const 512) "\02\00\00\00\00\00\00\00\01\00\00\00\00\00\00\00\00\00\00\00\00\00\e0\3f\02\00\00\00\00\00\00\00\00\00\00\00\00\00\e0\bf")
+      (data (i32.const 600) "\02\00\00\00\00\00\00\00\01\00\00\00\00\00\00\00\00\00\00\00\00\00\d0\bf\02\00\00\00\00\00\00\00\00\00\00\00\00\00\e0\3f")
+      (func (export "qs_spec") (result i32) i32.const 0)
+      (func (export "qs_input") (param i32) (result i32) i32.const 128)
+      (func (export "qs_panic_buf") (result i32) i32.const 64)
+      (func (export "qs_on_bar") (param i32) (result i32)
+        (i32.store (i32.const 1000) (i32.add (i32.load (i32.const 1000)) (i32.const 1)))
+        (select (i32.const 512) (i32.const 600)
+          (i32.and (i32.div_u (i32.load (i32.const 1000)) (i32.const 30)) (i32.const 1))))))")
+        .unwrap();
+}
+
+struct PairWorld : World {
+    std::vector<std::int64_t> t2, c2;
+
+    PairWorld() {
+        std::vector<std::int64_t> o, h, l, ft, fr;
+        std::vector<double> v;
+        std::mt19937_64 rng(20261223);
+        std::int64_t price = 30'000'000;                  // 3000.0000
+        for (int i = kListed; i <= kDelisted; i += 480) { // 结束那一刻也有一次
+            ft.push_back(kStart + i * kMin);
+            fr.push_back(i % 960 == 0 ? 10'000 : -5'000);
+        }
+        for (int i = kListed; i < kDelisted; ++i) {
+            if (i >= kHole && i < kHole + kHoleLen) {
+                price += 25'000; // 缺数据的两小时里涨了 10%
+                continue;
+            }
+            std::int64_t open = price;
+            price += static_cast<std::int64_t>(rng() % 20'001) - 10'000;
+            t2.push_back(kStart + i * kMin);
+            o.push_back(open);
+            c2.push_back(price);
+            h.push_back(std::max(open, price) + 3'000);
+            l.push_back(std::min(open, price) - 3'000);
+            v.push_back(1.0);
+        }
+        DatasetWriter bars(root / "col/hyperliquid/ETH/bars");
+        bars.add("open_time_ns", std::span<const std::int64_t>(t2));
+        bars.add("open", std::span<const std::int64_t>(o));
+        bars.add("high", std::span<const std::int64_t>(h));
+        bars.add("low", std::span<const std::int64_t>(l));
+        bars.add("close", std::span<const std::int64_t>(c2));
+        bars.add("volume", std::span<const double>(v));
+        bars.finish();
+        DatasetWriter funding(root / "col/hyperliquid/ETH/funding");
+        funding.add("funding_time_ns", std::span<const std::int64_t>(ft));
+        funding.add("rate", std::span<const std::int64_t>(fr));
+        funding.finish();
+        auto text = slurp(root / "refdata.json");
+        text.replace(text.rfind("]}"), 0,
+                     R"(,{"id":2,"venue":"hyperliquid","kind":"perp","symbol":"ETH","price_exp":4,
+            "qty_exp":4,"tick":"0.0001","lot":"0.0001","min_notional":"10","maker_fee":"0.00015",
+            "taker_fee":"0.00045","slippage":"0.0002"})");
+        std::ofstream(root / "refdata.json", std::ios::trunc) << text;
+        auto wasm = flip_flop();
+        std::ofstream(root / "pair.wasm", std::ios::binary)
+            .write(reinterpret_cast<const char*>(wasm.data()),
+                   static_cast<std::streamsize>(wasm.size()));
+    }
+    Params params() const {
+        auto p = World::params();
+        p.strategy = root / "pair.wasm";
+        return p;
+    }
+};
+
+} // namespace
+
+TEST(Engine, RunsOnlyTheSharedPeriodAndTreatsAHoleAsATradingHalt) {
+    PairWorld w;
+    auto r = run(w.params());
+    EXPECT_EQ(r.first_ns, kStart + kListed * kMin);
+    EXPECT_EQ(r.last_ns, kStart + kDelisted * kMin);
+    EXPECT_EQ(r.bars, static_cast<std::size_t>(kDelisted - kListed)); // 缺的那段，另一个品种照跑
+    ASSERT_EQ(r.missing_minutes.size(), 1u);
+    EXPECT_EQ(r.missing_minutes.at("ETH"), static_cast<std::size_t>(kHoleLen));
+
+    std::int64_t hole = kStart + kHole * kMin, back = hole + kHoleLen * kMin;
+    std::size_t first_in_hole = 0, second_after = 0;
+    for (const auto& f : r.fills) {
+        bool inside = f.ts_ns > hole && f.ts_ns < back;
+        first_in_hole += inside && f.instrument_id == 1;
+        second_after += f.ts_ns > back && f.instrument_id == 2;
+        EXPECT_FALSE(inside && f.instrument_id == 2);
+    }
+    EXPECT_GT(first_in_hole, 0u);
+    EXPECT_GT(second_after, 50u); // 数据回来以后接着交易
+    ASSERT_EQ(r.reject_reasons.size(), 1u);
+    EXPECT_EQ(r.reject_reasons[0].first, "stale_market_data");
+    EXPECT_TRUE(r.ended_active);
+
+    write(r, w.params(), w.root / "out");
+    EXPECT_NE(slurp(w.root / "out/result.json").find("\"missing_minutes\""), std::string::npos);
+}
+
+// 两个品种共用一个现金账户，仍然能从成交明细一分不差地重算出来。资金费也独立重算：
+// 缺数据那两小时里的一次，按缺口前最后的收盘价结。
+TEST(Engine, TwoInstrumentAccountsCanBeRebuiltFromTheFills) {
+    PairWorld w;
+    auto r = run(w.params());
+    Money cash = r.initial, funding = 0;
+    for (std::uint32_t id : {1u, 2u}) {
+        int pe = id == 1 ? 2 : 4, qe = id == 1 ? 3 : 4;
+        auto close_before = [&](std::int64_t at) { // 在 at 或之前收盘的最后一根
+            if (id == 1)
+                return w.close[static_cast<std::size_t>((at - kStart) / kMin - 1)];
+            auto it = std::upper_bound(w.t2.begin(), w.t2.end(), at - kMin);
+            return w.c2[static_cast<std::size_t>(it - w.t2.begin()) - 1];
+        };
+        // 挂单成交记在那一分钟的收盘时刻，先于同一时刻的资金费；吃单成交记在开盘时刻，晚于它
+        auto position_before = [&](std::int64_t at) {
+            std::int64_t q = 0;
+            for (const auto& f : r.fills)
+                if (f.instrument_id == id && (f.ts_ns < at || (f.ts_ns == at && f.is_maker)))
+                    q += f.side == Side::Buy ? f.qty : -f.qty;
+            return q;
+        };
+        for (const auto& f : r.fills)
+            if (f.instrument_id == id) {
+                Money value = notional(f.price, pe, f.qty, qe);
+                cash += (f.side == Side::Buy ? -value : value) - f.fee;
+            }
+        for (int i = kListed + 480; i <= kDelisted; i += 480) {
+            std::int64_t at = kStart + i * kMin;
+            Money value = notional(close_before(at), pe, position_before(at), qe);
+            funding += mul_div_round(value, i % 960 == 0 ? 10'000 : -5'000, kMoneyOne);
+        }
+        cash += notional(close_before(r.last_ns), pe, position_before(INT64_MAX), qe);
+    }
+    EXPECT_EQ(funding, r.funding);
+    EXPECT_EQ(cash - funding, r.final_equity);
 }
 
 // ---- 池子 ----

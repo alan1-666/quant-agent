@@ -354,13 +354,15 @@ def test_warnings_say_what_the_result_cannot_support(cfg):
         "range": {"first_ns": T0 + 30 * DAY_NS, "last_ns": T0 + YEAR},
         "trading": {"risk_rejects": 2},
         "pool": {"impact_rejects": 5},
+        "missing_minutes": {"BTCUSDT": 120},
         "price_proxy": {"BTC": "binance_um/BTCUSDT"},
     }
     cfg.run_backtest = FakeRunner(code=3, result=late)
     s = Session(cfg)
     cid = s.ok("submit_candidate", source=SEED)["id"]
-    short, blocked, proxy = s.ok("start_backtest", candidate_id=cid, **RANGE)["warnings"]
+    short, missing, blocked, proxy = s.ok("start_backtest", candidate_id=cid, **RANGE)["warnings"]
     assert "2025-01-31" in short
+    assert "BTCUSDT" in missing and "120 分钟" in missing
     assert "2 次" in blocked and "5 次" in blocked
     assert "binance_um/BTCUSDT" in proxy
 

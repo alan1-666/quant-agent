@@ -194,7 +194,8 @@ void Oms::pump(Leg& l, std::int64_t now_ns, std::vector<Command>& out) {
         ++counters_.risk_rejects_by_verdict[static_cast<std::size_t>(verdict)];
         l.next_try_ns = now_ns + config_.retry_ns;
         // 连续被拒：策略切到只许减仓。已经不是 Active 时不重复计。
-        if (state_ == CircuitState::Active &&
+        // 行情断了不算：那是数据的问题，不是策略在乱下单，行情恢复后应当能接着交易。
+        if (verdict != risk::Verdict::StaleMarketData && state_ == CircuitState::Active &&
             ++consecutive_rejects_ >= config_.limits.max_consecutive_rejects)
             state_ = CircuitState::ReduceOnly;
         return;

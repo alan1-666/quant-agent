@@ -164,6 +164,10 @@ def _warnings(params: dict, result: dict) -> list[str]:
             f"要求回测 {start:%Y-%m-%d} 到 {end:%Y-%m-%d}，实际只有 {first:%Y-%m-%d} 到 {last:%Y-%m-%d} 的数据。"
             "和别的回测比较时，两边要用同一段日期"
         )
+    for symbol, minutes in result.get("missing_minutes", {}).items():
+        out.append(
+            f"{symbol} 在这段时间里缺 {minutes} 分钟的数据。缺的时候它不成交、按最近的收盘价计价，策略也可能少被调用几次"
+        )
     if result["risk_blocked"]:
         pool = result.get("pool", {})
         out.append(
@@ -257,7 +261,7 @@ def create_server(cfg: Config) -> MCPServer:
     def list_datasets() -> list[Dataset]:
         """有哪些场所的哪些品种、哪段时间可以回测，以及各自的费率。日期是 UTC，date_from 含、date_to 不含。
         kind 是 perp（永续，可以做空，有资金费）或 spot（链上池子，不能做空，没有资金费）。
-        一个策略只能用一个场所的品种；换场所就把源码里的品种编号换成那个场所的，另交一份。"""
+        一个策略可以同时用几个永续品种，现货不能和永续混用；要换场所就把源码里的品种编号换成那个场所的，另交一份。"""
         info = {i["id"]: i for i in json.loads(cfg.refdata.read_text())["instruments"]}
         out = []
         listed = [(v, s, i) for v, ids in cfg.instruments.items() for s, i in ids.items()]

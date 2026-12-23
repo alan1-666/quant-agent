@@ -37,6 +37,7 @@ impl Context<'_> {
     }
 
     /// 已收盘的 K 线，`get(0)` 是最新的。保证至少有 `warmup_bars` 根。
+    /// 不同品种的 `get(i)` 是同一个窗口；某个品种缺了一个窗口，其他品种的那一根也不会出现。
     pub fn bars(&self, id: InstrumentId) -> &BarSeries {
         &self.slot(id).series
     }
@@ -65,6 +66,7 @@ pub struct Targets {
 
 impl Targets {
     /// 目标仓位占本策略资金的比例。1 是满仓做多，−1 是满仓做空，0 是空仓。
+    /// 几个品种共用同一份资金：所有品种目标的绝对值加起来不能超过 1，超过了这次运行会失败。
     /// 超出 [-1, 1] 的会被截到边界；NaN 和无穷大会 panic。同一个品种设多次，以最后一次为准。
     pub fn set(&mut self, id: InstrumentId, weight: f64) {
         assert!(

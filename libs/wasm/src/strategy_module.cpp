@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <numeric>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -52,6 +53,7 @@ struct StrategyModule::Impl {
     Spec spec;
     std::vector<std::uint8_t> input;
     std::vector<Target> targets;
+    std::vector<double> standing; // 每个声明的品种当前生效的目标的绝对值
     std::uint64_t fuel_used = 0;
     bool dead = false;
 
@@ -167,6 +169,7 @@ StrategyModule::StrategyModule(std::span<const std::uint8_t> wasm, Limits limits
     s.spec.bar_minutes = header.bar_minutes;
     s.spec.warmup_bars = header.warmup_bars;
     s.spec.instruments.resize(header.n_instruments);
+    s.standing.resize(header.n_instruments);
     std::memcpy(s.spec.instruments.data(), ids.data(), ids.size());
     auto sorted = s.spec.instruments;
     std::sort(sorted.begin(), sorted.end());
@@ -231,7 +234,14 @@ StrategyModule::on_bar(std::int64_t now_ns, std::span<const layout::BarInput> ba
             throw StrategyError("品种 " + std::to_string(t.instrument_id) +
                                 " 的目标仓位不在 [-1, 1] 内：" + std::to_string(t.weight));
         s.targets.push_back({t.instrument_id, t.weight});
+        s.standing[static_cast<std::size_t>(std::find(ids.begin(), ids.end(), t.instrument_id) -
+                                            ids.begin())] = std::fabs(t.weight);
     }
+    // 几个品种共用一份资金。没设的品种沿用上一次的目标，所以要拿当前生效的全部目标来加。
+    double gross = std::accumulate(s.standing.begin(), s.standing.end(), 0.0);
+    if (gross > 1.0 + 1e-9) // 余量只为浮点误差，例如三个 1/3
+        throw StrategyError("所有品种目标仓位的绝对值加起来是 " + std::to_string(gross) +
+                            "，超过了 1");
     s.dead = false;
     return s.targets;
 }

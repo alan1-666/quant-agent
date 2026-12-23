@@ -34,6 +34,7 @@ pub struct Host<S: Strategy> {
     output: Vec<u8>,
     slots: Vec<Slot>,
     aggregators: Vec<Aggregator>,
+    closed: Vec<Option<Bar>>, // 这一分钟各品种收盘的 K 线，每次调用重新填
     targets: Targets,
 }
 
@@ -86,6 +87,7 @@ impl<S: Strategy> Host<S> {
             .iter()
             .map(|_| Aggregator::new(spec.bar_minutes))
             .collect();
+        let closed = vec![None; spec.instruments.len()];
         Self {
             strategy,
             spec,
@@ -94,6 +96,7 @@ impl<S: Strategy> Host<S> {
             output: Vec::new(),
             slots,
             aggregators,
+            closed,
             targets: Targets::default(),
         }
     }
@@ -126,7 +129,7 @@ impl<S: Strategy> Host<S> {
             "输入长度 {len} 和 K 线数 {n_bars} 对不上"
         );
 
-        let mut closed = false;
+        self.closed.fill(None);
         for i in 0..n_bars {
             let at = INPUT_HEADER + i * BAR_INPUT;
             let id = abi::u32_at(input, at);
@@ -144,9 +147,20 @@ impl<S: Strategy> Host<S> {
             };
             self.slots[index].funding_rate = abi::f64_at(input, at + 56);
             self.slots[index].position_weight = abi::f64_at(input, at + 64);
-            if let Some(bar) = self.aggregators[index].push(minute) {
-                self.slots[index].series.push(bar);
-                closed = true;
+            self.closed[index] = self.aggregators[index].push(minute);
+        }
+
+        // 每个品种都有这个窗口的 K 线才收下，缺一个就都不要。
+        // 这样 bars(a).get(i) 和 bars(b).get(i) 永远是同一个窗口，按下标比较不会错位。
+        let window = self.closed[0].map(|b| b.open_time_ns);
+        let closed = window.is_some()
+            && self
+                .closed
+                .iter()
+                .all(|b| b.map(|b| b.open_time_ns) == window);
+        if closed {
+            for (slot, bar) in self.slots.iter_mut().zip(&self.closed) {
+                slot.series.push(bar.expect("上面核对过都有"));
             }
         }
 
@@ -279,22 +293,38 @@ mod tests {
     }
 
     #[test]
-    fn weights_are_clamped_and_one_instrument_can_lag_behind() {
+    fn weights_are_clamped() {
         let mut host = Host::<Toy>::new();
+        let mut out = vec![];
         for m in 0..4 {
-            step(
+            out = step(
                 &mut host,
                 m,
                 0,
                 &[bar(1, m, 99.0, 0.0, 0.0), bar(2, m, 1.0, 0.9, 0.0)],
             );
         }
-        // 这一分钟只有品种 1 的数据：照常工作，品种 2 沿用上次的资金费率
-        step(&mut host, 4, 0, &[bar(1, 4, 99.0, 0.0, 0.0)]);
-        assert_eq!(
-            step(&mut host, 5, 0, &[bar(1, 5, 99.0, 0.0, 0.0)]),
-            vec![(1, 1.0), (2, 1.0)]
-        );
+        assert_eq!(out, vec![(1, 1.0), (2, 1.0)]);
+    }
+
+    #[test]
+    fn a_window_missing_for_one_instrument_is_dropped_for_all() {
+        let mut host = Host::<Toy>::new();
+        for m in 0..8 {
+            let one = bar(1, m, m as f64, 0.0, 0.0);
+            let two = bar(2, m, m as f64, 0.0, 0.0);
+            if m == 5 {
+                step(&mut host, m, 0, &[one]); // 品种 2 缺了第 3 个窗口的最后一分钟
+                assert_eq!(host.strategy.calls, 1); // 不调用策略
+            } else {
+                step(&mut host, m, 0, &[one, two]);
+            }
+        }
+        assert_eq!(host.strategy.calls, 2);
+        for slot in &host.slots {
+            // 两边都是第 4 个和第 2 个窗口，没有错位
+            assert_eq!(slot.series.closes().collect::<Vec<_>>(), vec![7.0, 3.0]);
+        }
     }
 
     #[test]
