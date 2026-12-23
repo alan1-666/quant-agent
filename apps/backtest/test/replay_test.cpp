@@ -8,6 +8,7 @@
 #include <iterator>
 #include <map>
 #include <random>
+#include <tuple>
 
 #include <gtest/gtest.h>
 #include <unistd.h>

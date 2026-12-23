@@ -1,5 +1,6 @@
 #include "quant/wasm/input_log.hpp"
 
+#include <algorithm>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
