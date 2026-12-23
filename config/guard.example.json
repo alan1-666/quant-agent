@@ -3,7 +3,7 @@
   "port": 8089,
   "trader_port": 8088,
   "interval_seconds": 5,
-  "refdata": "/opt/quant/data/refdata.json",
+  "refdata": "/etc/quant/refdata.json",
   "accounts": [
     {
       "account_id": 101,

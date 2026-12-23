@@ -82,7 +82,7 @@ def test_every_query_in_the_files_is_covered():
         "今天的预算用了多少", "今天花了 / 上限（美元）", "自检", "每天的费用（美元）", "agent 每天的步数和工具报错率",
         "每次运行", "每小时候选数", "候选停在哪里", "各道门的通过率，和平均花多少钱过一个", "提案",
     }  # fmt: skip
-    assert set(alerts()) == {"budget-80", "budget-100", "data-gap", "evolve-stopped", "unit-failed", "strategy-demoted"}  # fmt: skip
+    assert set(alerts()) == {"budget-80", "budget-100", "data-gap", "evolve-stopped", "unit-failed", "strategy-demoted", "trade-host-silent"}  # fmt: skip
 
 
 def test_empty_tables_do_not_break_any_panel(conn):
@@ -296,10 +296,21 @@ def test_a_strategy_falling_out_of_live_is_reported_for_a_day(conn):
     assert firing(conn, "strategy-demoted") == set()
 
 
+def test_a_silent_trade_host_is_reported_until_it_counts_as_retired(conn):
+    """交易机整台没了，它自己的告警也跟着没了，只有这一条看得出来。每个账户单独看。"""
+    assert firing(conn, "trade-host-silent") == set()  # 还没有交易机
+    now = datetime.now(UTC).timestamp()
+    for account, minutes in ((101, 1), (101, 300), (102, 12), (103, 25 * 60)):
+        conn.execute("insert into live_equity values (%s, %s, 'paper', 1, 1, 0, 0)", (account, int((now - minutes * 60) * 1e9)))  # fmt: skip
+    assert firing(conn, "trade-host-silent") == {"账户 102"}
+
+
 def test_no_data_means_trouble_unless_that_is_normal():
-    """采集和预算查不到数就是出事了；进化循环没有那一行，是人停的；没有策略被降级，本来就没有行。"""
+    """采集和预算查不到数就是出事了；进化循环没有那一行，是人停的；没有策略被降级、没有账户在跑，本来就没有行。"""
     states = {uid: r["noDataState"] for uid, r in alerts().items()}
-    assert {states.pop("evolve-stopped"), states.pop("strategy-demoted")} == {"OK"}
+    assert {states.pop(u) for u in ("evolve-stopped", "strategy-demoted", "trade-host-silent")} == {
+        "OK"
+    }
     assert set(states.values()) == {"Alerting"}
     assert {r["execErrState"] for r in alerts().values()} == {"Alerting"}
 

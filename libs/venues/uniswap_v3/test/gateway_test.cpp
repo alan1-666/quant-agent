@@ -73,6 +73,7 @@ protected:
     Address one = evm::PrivateKey::from_hex(kKey1).address(),
             two = evm::PrivateKey::from_hex(kKey2).address();
     asio::steady_timer miner{io};
+    bool mining = false;
     std::int64_t from_ns = 0;
 
     void SetUp() override {
@@ -122,9 +123,10 @@ protected:
         return "http://127.0.0.1:" + std::to_string(s.endpoint().port);
     }
     void mine_soon() {
+        mining = true;
         miner.expires_after(5ms);
         miner.async_wait([this](boost::system::error_code ec) {
-            if (ec)
+            if (ec || !mining) // 到点了、已经在排队的回调，cancel 拦不住
                 return;
             chain.mine();
             mine_soon();
@@ -422,6 +424,7 @@ TEST_F(GatewayTest, HaltedChainIsUnavailable) {
     config.max_head_lag_s = 2;
     start();
     ASSERT_TRUE(venue_is(MdStatus::State::Ok));
+    mining = false;
     miner.cancel();
     ASSERT_TRUE(venue_is(MdStatus::State::Unavailable));
     send(GatewayCmd::Kind::New, 1, order(28));

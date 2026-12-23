@@ -7,7 +7,7 @@ on:
     paths: ['libs/**', 'apps/**', 'bench/**', 'fuzz/**', 'config/**', 'CMakeLists.txt', 'CMakePresets.json', '.clang-format', 'sdk/**', 'strategies/**', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'scripts/build_strategy.sh', 'scripts/check_wasm.py', '.github/workflows/cpp.yml']
 jobs:
   cpp:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04 # 要和交易机一样：交易机直接用这里编好的程序
     strategy:
       fail-fast: false
       matrix:
@@ -21,6 +21,15 @@ jobs:
       - run: cmake --preset ${{ matrix.preset }}
       - run: cmake --build --preset ${{ matrix.preset }}
       - run: ctest --preset ${{ matrix.preset }}
+      # deploy/trader/deploy.sh 从这里取程序：跑在交易机上的，就是上面测过的那一份
+      - if: matrix.preset == 'release'
+        run: mkdir -p out && cp build/release/apps/trader/trader build/release/apps/risk_guard/risk_guard out/
+      - if: matrix.preset == 'release'
+        uses: actions/upload-artifact@v4
+        with:
+          name: trade-binaries
+          path: out
+          if-no-files-found: error
 
   format:
     runs-on: ubuntu-latest

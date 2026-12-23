@@ -384,6 +384,69 @@
               }
             }
           ]
+        },
+        {
+          "uid": "trade-host-silent",
+          "title": "交易机没消息了",
+          "condition": "B",
+          "for": "5m",
+          "noDataState": "OK",
+          "execErrState": "Alerting",
+          "annotations": {
+            "summary": "某个账户超过 10 分钟没有新的权益入库。交易机上每分钟都会写。先连上交易机跑 qctl.sh status：连不上就是机器或网络出事，去交易所网页看持仓；连得上就看 quant-ship 的日志，多半是数据库连不上。交易机整台没了时，它自己的告警也没了，只有这一条能告诉你。停掉的账户安静满一天，这条会自己消。"
+          },
+          "labels": {
+            "from": "research"
+          },
+          "data": [
+            {
+              "refId": "A",
+              "datasourceUid": "quant-pg",
+              "relativeTimeRange": {
+                "from": 600,
+                "to": 0
+              },
+              "model": {
+                "refId": "A",
+                "datasource": {
+                  "type": "grafana-postgresql-datasource",
+                  "uid": "quant-pg"
+                },
+                "format": "table",
+                "rawQuery": true,
+                "editorMode": "code",
+                "rawSql": "select '账户 ' || account_id as name, (extract(epoch from now()) / 60 - max(ts_ns) / 60000000000)::int as value from live_equity group by account_id having max(ts_ns) > (extract(epoch from now()) - 86400) * 1000000000"
+              }
+            },
+            {
+              "refId": "B",
+              "datasourceUid": "__expr__",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "model": {
+                "refId": "B",
+                "datasource": {
+                  "type": "__expr__",
+                  "uid": "__expr__"
+                },
+                "type": "threshold",
+                "expression": "A",
+                "conditions": [
+                  {
+                    "type": "query",
+                    "evaluator": {
+                      "type": "gt",
+                      "params": [
+                        10
+                      ]
+                    }
+                  }
+                ]
+              }
+            }
+          ]
         }
       ]
     }

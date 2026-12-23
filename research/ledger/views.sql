@@ -146,6 +146,6 @@ do $$
 begin
     if exists (select from pg_roles where rolname = 'grafana') then
         execute format('grant usage on schema %I to grafana', current_schema());
-        grant select on ops_check, ops_budget, ops_cost_day, ops_run, ops_agent_day, ops_candidate, ops_gate, ops_proposal, ops_demotion to grafana;
+        grant select on live_equity, ops_check, ops_budget, ops_cost_day, ops_run, ops_agent_day, ops_candidate, ops_gate, ops_proposal, ops_demotion to grafana;
     end if;
 end $$;

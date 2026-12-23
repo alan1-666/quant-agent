@@ -15,6 +15,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <ranges>
 #include <span>
 #include <stdexcept>
 #include <utility>
@@ -77,8 +78,9 @@ public:
             (state_ == State::AwaitingUpdate && s.last_update_id <= last_id_))
             return state_;
         book_.clear();
-        set_all(core::Side::Buy, s.bids);
-        set_all(core::Side::Sell, s.asks);
+        // 快照从最优档往外排。倒着装，有序数组每次都是往末尾加，不用把前面装好的往后挪
+        set_all(core::Side::Buy, s.bids | std::views::reverse);
+        set_all(core::Side::Sell, s.asks | std::views::reverse);
         last_id_ = s.last_update_id;
         state_ = State::AwaitingUpdate;
         while (!pending_.empty()) {
@@ -134,8 +136,8 @@ private:
         return true;
     }
 
-    void set_all(core::Side side, std::span<const Level> levels) {
-        for (const auto& l : levels) {
+    void set_all(core::Side side, const auto& levels) {
+        for (const Level& l : levels) {
             if (l.price <= 0 || l.qty < 0)
                 throw std::invalid_argument("盘口里有不合法的价格或数量");
             book_.set(side, l.price, l.qty);

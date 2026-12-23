@@ -1,14 +1,14 @@
 name: engine
-# 要真的回测程序和交易进程的 Python 测试：进化循环、对齐、策略参考实现、结果入库。python.yml 里没有编 C++，这些会跳过。
+# 要真的回测程序和交易进程的 Python 测试：进化循环、对齐、策略参考实现、结果入库、部署脚本和告警。python.yml 里没有编 C++，这些会跳过。
 # 行情不在仓库里，要真行情的在这里也跑不了。
 on:
   push:
-    paths: ['apps/**', 'libs/**', 'CMakeLists.txt', 'CMakePresets.json', 'research/**', 'agent/evals/**', 'agent/skills/**', 'config/**', 'tests/**', 'pyproject.toml', 'uv.lock', 'sdk/**', 'strategies/**', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'scripts/build_strategy.sh', 'scripts/check_wasm.py', '.github/workflows/engine.yml']
+    paths: ['apps/**', 'deploy/**', 'libs/**', 'CMakeLists.txt', 'CMakePresets.json', 'research/**', 'agent/evals/**', 'agent/skills/**', 'config/**', 'tests/**', 'pyproject.toml', 'uv.lock', 'sdk/**', 'strategies/**', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'scripts/build_strategy.sh', 'scripts/check_wasm.py', '.github/workflows/engine.yml']
   pull_request:
-    paths: ['apps/**', 'libs/**', 'CMakeLists.txt', 'CMakePresets.json', 'research/**', 'agent/evals/**', 'agent/skills/**', 'config/**', 'tests/**', 'pyproject.toml', 'uv.lock', 'sdk/**', 'strategies/**', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'scripts/build_strategy.sh', 'scripts/check_wasm.py', '.github/workflows/engine.yml']
+    paths: ['apps/**', 'deploy/**', 'libs/**', 'CMakeLists.txt', 'CMakePresets.json', 'research/**', 'agent/evals/**', 'agent/skills/**', 'config/**', 'tests/**', 'pyproject.toml', 'uv.lock', 'sdk/**', 'strategies/**', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'scripts/build_strategy.sh', 'scripts/check_wasm.py', '.github/workflows/engine.yml']
 jobs:
   engine:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04 # 部署脚本和 systemd 单元是照交易机的系统写的
     timeout-minutes: 60
     services:
       postgres:
@@ -24,12 +24,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
-      - run: sudo apt-get update -q && sudo apt-get install -y -q ninja-build clang libssl-dev
+      - run: sudo apt-get update -q && sudo apt-get install -y -q ninja-build clang libssl-dev prometheus shellcheck # prometheus 里带着 promtool
       - run: uv sync --locked --group evolve
       - run: cargo fetch --locked --target wasm32-unknown-unknown
       - run: cmake --preset release -DQUANT_BENCH=OFF
       - run: cmake --build --preset release --target backtest trader trader_test seed_wasm
-      - run: uv run --locked --group evolve pytest -rs tests/evolve tests/align tests/evals tests/live | tee pytest.log
+      - run: uv run --locked --group evolve pytest -rs tests/evolve tests/align tests/evals tests/live tests/deploy | tee pytest.log
         shell: bash # 写明 bash 才会带上 pipefail，否则测试失败被 tee 盖住
       # 除了缺行情，不许因为别的跳过：少装一样东西，这个任务就白跑了，看上去还是绿的。
       # 要 npm ci 的那三条本身也要行情，装了也跑不了
