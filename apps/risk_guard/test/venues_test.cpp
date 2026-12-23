@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <csignal>
+#include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <functional>
@@ -776,6 +777,8 @@ TEST_F(UniswapVenue, RecoversAfterTheDiskWasFull) {
     const bool finished = run_until(io, [&] { return done->has_value(); });
     ASSERT_EQ(::setrlimit(RLIMIT_FSIZE, &old), 0);
     std::signal(SIGXFSZ, old_handler);
+    // 日志要是正写进文件，刚才也写失败了。Mac 上 stderr 出过一次错就不再写，后面的测试看不到日志
+    std::clearerr(stderr);
     ASSERT_TRUE(finished);
     EXPECT_EQ(app::read_all(path).find(R"("type":"end")"), std::string::npos);
 
