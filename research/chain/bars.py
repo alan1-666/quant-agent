@@ -38,13 +38,13 @@ def price_fixed(sqrt_price_x96: int) -> int:
 # ---- gas 价 ----
 
 
-def http_headers(client: httpx.Client) -> GetHeaders:
+def http_headers(client: httpx.Client, url: str = HEADER_URL) -> GetHeaders:
     def get(blocks: list[int]) -> list[dict]:
         out = []
         for i in range(0, len(blocks), HEADER_BATCH):
             part = blocks[i : i + HEADER_BATCH]
             calls = [("eth_getBlockByNumber", [hex(b), False]) for b in part]
-            out += univ3.post(client, HEADER_URL, calls, HEADER_PAUSE_S)
+            out += univ3.post(client, url, calls, HEADER_PAUSE_S)
         return out
 
     return get
@@ -166,12 +166,14 @@ def main(argv: list[str] | None = None) -> None:
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     p.add_argument("command", choices=["gas", "convert", "refdata"])
     p.add_argument("--root", type=Path, default=Path("data"))
+    p.add_argument("--node-file", type=Path, help="gas 用的节点，不给就用公共节点。格式同 univ3")
     args = p.parse_args(argv)
     lake = args.root / "lake" / "uniswap_v3_arb" / univ3.NAME
     gas = args.root / "lake" / "uniswap_v3_arb" / f"{univ3.NAME}_gas"
     if args.command == "gas":
-        with httpx.Client(timeout=60) as client:
-            print(f"新取 {fetch_gas(lake, gas, http_headers(client))} 段")
+        with univ3.needs_node(), httpx.Client(timeout=60) as client:
+            get = http_headers(client, univ3.node_url(args.node_file, HEADER_URL))
+            print(f"新取 {fetch_gas(lake, gas, get)} 段")
         return
     if args.command == "refdata":
         ids = json.loads(Path("config/instruments.json").read_text())
