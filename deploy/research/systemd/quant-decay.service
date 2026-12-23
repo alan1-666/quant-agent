@@ -1,0 +1,17 @@
+[Unit]
+Description=检查已上线的策略有没有衰减
+After=quant-db-tunnel.service
+
+[Service]
+Type=oneshot
+User=quant
+WorkingDirectory=/opt/quant/app
+EnvironmentFile=/opt/quant-build/src/deploy/research/agent.env
+EnvironmentFile=/etc/quant/research.env
+ExecStart=/opt/quant/venv/bin/python -m research.live.decay
+TimeoutStartSec=1h
+# 不能加 NoNewPrivileges（以及会连带打开它的选项）：隔离编译要用 sudo
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/opt/quant/runs

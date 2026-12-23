@@ -31,3 +31,9 @@ def test_build_does_not_pass_the_callers_environment(monkeypatch):
     monkeypatch.setenv("QUANT_DATABASE_URL", "postgresql://secret")
     res = build.build(SEED + '\npub const LEAK: &str = env!("QUANT_DATABASE_URL");\n')
     assert res.reject_kind == "compile" and "secret" not in res.detail
+
+
+def test_missing_entry_is_the_strategys_fault():
+    """源码自己编得过，但外壳要的 Entry 没有：是源码的问题，不能当成环境坏了抛异常。"""
+    res = build.build("#![forbid(unsafe_code)]\npub fn f() {}\n")
+    assert res.reject_kind == "compile" and "Entry" in res.detail

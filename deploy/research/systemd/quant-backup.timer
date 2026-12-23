@@ -1,0 +1,9 @@
+[Unit]
+Description=每天备份一次登记库
+
+[Timer]
+OnCalendar=*-*-* 03:10:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,9 @@
+[Unit]
+Description=每小时导一次 agent 会话
+
+[Timer]
+OnCalendar=*:40
+Persistent=true
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,9 @@
+# 看板只从文件来，网页上改了不保存。要改就改仓库里的 JSON 再部署。
+apiVersion: 1
+providers:
+  - name: research
+    folder: 研究机
+    type: file
+    allowUiUpdates: false
+    options:
+      path: /etc/grafana/quant/dashboards

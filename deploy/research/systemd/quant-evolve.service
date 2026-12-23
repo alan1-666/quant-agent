@@ -1,0 +1,25 @@
+[Unit]
+Description=进化循环
+After=network-online.target quant-db-tunnel.service
+Wants=network-online.target
+# 6 小时里失败 5 次就不再拉起，变成 failed，由自检告警。不设上限的话会一直重启、一直看不出问题
+StartLimitIntervalSec=6h
+StartLimitBurst=5
+
+[Service]
+User=quant
+WorkingDirectory=/opt/quant/app
+EnvironmentFile=/opt/quant-build/src/deploy/research/agent.env
+EnvironmentFile=/etc/quant/research.env
+ExecStart=/opt/quant/venv/bin/python -m research.evolve run
+Restart=on-failure
+RestartSec=5min
+# 不能加 NoNewPrivileges（以及会连带打开它的选项）：隔离编译要用 sudo
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+# target：评估器在仓库的 target/evolve 下给每个同时在跑的评估占一个目录
+ReadWritePaths=/opt/quant/runs /opt/quant/target
+
+[Install]
+WantedBy=multi-user.target

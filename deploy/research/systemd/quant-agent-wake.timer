@@ -1,0 +1,9 @@
+[Unit]
+Description=每小时看一次有没有可以接着跑的 agent
+
+[Timer]
+OnCalendar=*:05
+Persistent=true
+
+[Install]
+WantedBy=timers.target
