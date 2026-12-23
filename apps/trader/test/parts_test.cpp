@@ -11,6 +11,7 @@
 #include <thread>
 #include <utility>
 
+#include "check.hpp"
 #include "paper_gateway.hpp"
 #include "recorder.hpp"
 #include "results.hpp"
@@ -36,15 +37,115 @@ template <class F> void throws_with(const std::string& why, F f) {
 
 // ---- 配置 ----
 
+// 三家场所的品种表，给样例配置用。
+json three_venues() {
+    json out = json::array();
+    auto add = [&](int id, const char* venue, const char* kind, int price_exp, int qty_exp) {
+        out.push_back({{"id", id},
+                       {"venue", venue},
+                       {"kind", kind},
+                       {"symbol", id == 1   ? "BTCUSDT"
+                                  : id == 5 ? "ETH"
+                                            : "WETHUSDC_500"},
+                       {"price_exp", price_exp},
+                       {"qty_exp", qty_exp},
+                       {"tick", format_fixed(1, price_exp)},
+                       {"lot", format_fixed(1, qty_exp)},
+                       {"min_notional", "10"},
+                       {"maker_fee", "0.0002"},
+                       {"taker_fee", "0.0005"},
+                       {"slippage", "0.0002"}});
+    };
+    add(1, "binance_um", "perp", 2, 3);
+    add(5, "hyperliquid", "perp", 2, 4);
+    add(3, "uniswap_v3_arb", "spot", 4, 4);
+    out.back()["pool"] = {{"base_decimals", 18},
+                          {"quote_decimals", 6},
+                          {"gas_units", 300'000},
+                          {"max_impact", "0.001"}};
+    return {{"instruments", out}};
+}
+
+// 仓库里的样例，路径换到临时目录里。
+void use_example(World& w, const char* name) {
+    w.config = json::parse(read_all(std::string(QUANT_REPO "/config/") + name));
+    put(w.root / "refdata.json", three_venues().dump());
+    w.config["refdata"] = w.root / "refdata.json";
+    for (const char* d : {"strategies", "state", "record", "results"})
+        w.config[d + std::string("_dir")] = w.root / d;
+}
+
 TEST(TraderConfig, ExampleLoads) {
     World w;
-    json example = json::parse(read_all(QUANT_REPO "/config/trader.example.json"));
-    example["refdata"] = w.root / "refdata.json";
-    w.config = example;
+    use_example(w, "trader.example.json");
     const Config c = w.load();
-    ASSERT_EQ(c.accounts.size(), 1u);
-    EXPECT_EQ(c.accounts.at(101).mode, approval::Mode::Paper); // 样例里不许有实盘
-    EXPECT_EQ(c.accounts.at(101).paper_cash, 10'000 * kMoneyOne);
+    ASSERT_EQ(c.venues.size(), 3u);
+    ASSERT_EQ(c.accounts.size(), 3u);
+    for (const auto& [id, a] : c.accounts) { // 样例里不许有实盘
+        EXPECT_EQ(a.mode, approval::Mode::Paper) << id;
+        EXPECT_EQ(a.paper_cash, 10'000 * kMoneyOne) << id;
+    }
+    // 种子策略要 168 根小时线；Hyperliquid 只给最近 5000 根分钟线
+    EXPECT_GE(c.venues[0].history_minutes, 169 * 60);
+    EXPECT_LT(c.venues[1].history_minutes, 5000);
+    EXPECT_EQ(c.market_of(c.venues[1], kNoon).bars_from_ns,
+              kNoon - c.venues[1].history_minutes * kMinuteNs);
+}
+
+// 实盘样例：凭证换成现场写的假文件，--check 要认得出来，也要挑得出错。
+TEST(TraderCheck, LiveExampleAndItsMistakes) {
+    const std::int64_t now = utc_now_ns(); // 网关自己看真的时间
+    World w(now);
+    use_example(w, "trader.live.example.json");
+    auto secret = [&](const char* name, const json& body) {
+        put(w.root / name, body.dump());
+        fs::permissions(w.root / name, fs::perms::owner_read | fs::perms::owner_write);
+        return (w.root / name).string();
+    };
+    const std::string key(64, '1');
+    auto& accounts = w.config["accounts"];
+    accounts[0]["gateway"]["credentials_file"] =
+        secret("binance.json", {{"api_key", "K"}, {"secret", "TOPSECRET"}});
+    accounts[1]["gateway"]["credentials_file"] = secret("hl.json", {{"private_key", key}});
+    accounts[2]["gateway"]["credentials_file"] = secret("uni.json", {{"private_key", key}});
+    auto& chain = w.config["venues"][2]["options"];
+    chain["nodes_file"] = secret("nodes.json", {{"nodes", {"https://node.example/key"}}});
+    chain["journal_dir"] = w.root / "journal";
+    fs::create_directories(w.root / "journal");
+    w.config["public_keys"] = {w.key->public_hex()};
+    const json good = w.config;
+
+    w.strategy(3, 101, constant_strategy(0.5), {1}, true, now + kDay);
+    w.strategy(4, 101, constant_strategy(0.5), {1}, true, now + kDay); // 账户被占了
+    w.strategy(5, 201, constant_strategy(0.5), {1}, true, now + kDay); // 不是这个场所的品种
+    const std::string list = check(w.load(), now);
+    EXPECT_NE(list.find("账户 101：binance_um，实盘"), std::string::npos) << list;
+    EXPECT_NE(list.find("策略 3：账户 101，资金 10000"), std::string::npos) << list;
+    EXPECT_NE(list.find("策略 4：不会加载。账户 101 已经被策略 3 占用"), std::string::npos) << list;
+    EXPECT_NE(list.find("策略 5：不会加载。"), std::string::npos) << list;
+    EXPECT_EQ(list.find("TOPSECRET"), std::string::npos);
+    EXPECT_TRUE(fs::is_empty(w.root / "journal")); // 只看，不占交易流水的锁
+    EXPECT_FALSE(fs::exists(w.root / "state"));
+
+    auto bad = [&](const std::string& why, auto change) {
+        w.config = good;
+        change();
+        throws_with(why, [&] { check(w.load(), now); });
+    };
+    bad("binance_um", [&] { w.config["venues"][0]["options"] = json::object(); });
+    bad("打不开",
+        [&] { w.config["accounts"][0]["gateway"]["credentials_file"] = w.root / "nothing.json"; });
+    bad("journal", [&] { w.config["venues"][2]["options"]["journal_dir"] = w.root / "none"; });
+    bad("不是目录", [&] { w.config["state_dir"] = w.root / "hl.json"; });
+    bad("history_minutes", [&] { w.config["venues"][1]["history_minutes"] = 20'000; });
+    secret("uni.json", {{"private_key", "12"}});
+    bad("uniswap_v3_arb", [] {});
+    secret("uni.json", {{"private_key", key}});
+    fs::permissions(w.root / "hl.json", fs::perms::group_read, fs::perm_options::add);
+    bad("chmod 600", [] {});
+    fs::permissions(w.root / "hl.json", fs::perms::group_read, fs::perm_options::remove);
+    put(w.root / "state/state.json", "{}"); // 存盘坏了，启动会失败，检查也要说出来
+    throws_with("", [&] { check(w.load(), now); });
 }
 
 TEST(TraderConfig, MistakesAreRefused) {
@@ -76,7 +177,7 @@ TEST(TraderConfig, MistakesAreRefused) {
     bad("tick_ms", [](json& c) { c["tick_ms"] = 18446744073709551615ull; });
 }
 
-// 实盘账户的密钥就写在配置里。写错一个引号，报错会进日志，不能把密钥带出来。
+// 配置里不该有密钥，但总有人会写进去。语法错误的报错会进日志，不能把原文带出来。
 TEST(TraderConfig, SyntaxErrorsNeverQuoteTheFile) {
     World w;
     const std::string path = (w.root / "broken.json").string();

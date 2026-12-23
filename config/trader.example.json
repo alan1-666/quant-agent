@@ -6,7 +6,7 @@
   "results_dir": "runs/trader/results",
   "public_keys": [],
   "admin_port": 8088,
-  "history_minutes": 20160,
+  "history_minutes": 10200,
   "bar_wait_seconds": 10,
   "tick_ms": 100,
   "min_free_gb": 10,
@@ -14,7 +14,9 @@
   "idle_strategy": "backoff",
   "cpu": {"core": -1, "strategy": -1, "recorder": -1, "admin": -1},
   "venues": [
-    {"name": "binance_um", "gateway": "fake", "options": {"poll_ms": 200}, "cpu": -1}
+    {"name": "binance_um", "gateway": "binance", "options": {"network": "mainnet"}, "cpu": -1},
+    {"name": "hyperliquid", "gateway": "hyperliquid", "options": {"network": "mainnet"}, "history_minutes": 4900, "cpu": -1},
+    {"name": "uniswap_v3_arb", "gateway": "uniswap_v3", "history_minutes": 60, "cpu": -1}
   ],
   "accounts": [
     {
@@ -29,6 +31,8 @@
       "orders_per_10s": 50,
       "day_loss": "0.03",
       "drawdown": "0.1"
-    }
+    },
+    {"account_id": 201, "venue": "hyperliquid", "mode": "paper", "paper_cash": "10000"},
+    {"account_id": 301, "venue": "uniswap_v3_arb", "mode": "paper", "paper_cash": "10000"}
   ]
 }

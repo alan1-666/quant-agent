@@ -24,13 +24,39 @@ std::string scope_of(std::uint32_t strategy) {
 }
 } // namespace
 
+approval::Policy policy_of(const Config& config) {
+    approval::Policy p;
+    p.public_keys = config.public_keys;
+    for (const auto& [id, a] : config.accounts)
+        p.accounts[id] = a.mode;
+    return p;
+}
+
+AccountSpec spec_of(const approval::Strategy& m) {
+    return {.strategy_id = m.strategy_id,
+            .account_id = m.account_id,
+            .capital = m.capital,
+            .leverage_bp = m.leverage_bp,
+            .bar_minutes = 0,
+            .instruments = m.instruments};
+}
+
+void confirm(const Config& config, AccountSpec& spec, const backtest::StrategyHost& host) {
+    auto listed = spec.instruments, declared = host.spec().instruments;
+    std::ranges::sort(listed);
+    std::ranges::sort(declared);
+    if (listed != declared)
+        throw std::invalid_argument("清单里的品种和模块自己声明的不一致");
+    spec.bar_minutes = host.spec().bar_minutes;
+    spec.instruments = host.spec().instruments;
+    // 在这里先配一遍：配不出来的，不能等到核心线程上才发现
+    oms::Desk({make_account(config, spec)});
+}
+
 Strategies::Strategies(const Config& config, Events& events, std::set<std::uint32_t> disabled,
                        Send send, std::function<void()> alive)
-    : config_(config), events_(events), disabled_(std::move(disabled)), send_(std::move(send)),
-      alive_(std::move(alive)) {
-    policy_.public_keys = config.public_keys;
-    for (const auto& [id, a] : config.accounts)
-        policy_.accounts[id] = a.mode;
+    : config_(config), events_(events), policy_(policy_of(config)), disabled_(std::move(disabled)),
+      send_(std::move(send)), alive_(std::move(alive)) {
     std::filesystem::create_directories(config_.state_dir + "/inputs");
     if (std::filesystem::exists(loaded_path())) {
         try {
@@ -165,12 +191,7 @@ void Strategies::adopt_orphan(const AccountSpec& spec, std::int64_t now) {
 void Strategies::consider(const std::string& name, std::int64_t now) {
     try {
         approval::Strategy m = approval::load(config_.strategies_dir, name, policy_, now);
-        AccountSpec spec{.strategy_id = m.strategy_id,
-                         .account_id = m.account_id,
-                         .capital = m.capital,
-                         .leverage_bp = m.leverage_bp,
-                         .bar_minutes = 0,
-                         .instruments = m.instruments};
+        AccountSpec spec = spec_of(m);
         // 不用比模式：一个账户是模拟还是实盘由本机配置定死，清单和它对不上，上面 load 就不收
         if (auto it = running_.find(m.strategy_id); it != running_.end()) {
             Instance& s = it->second;
@@ -207,15 +228,7 @@ void Strategies::consider(const std::string& name, std::int64_t now) {
         s.wasm = std::move(m.wasm);
         s.expires_at_ns = m.expires_at_ns;
         open_module(s, now);
-        auto listed = s.spec.instruments, declared = s.host->spec().instruments;
-        std::ranges::sort(listed);
-        std::ranges::sort(declared);
-        if (listed != declared)
-            throw std::invalid_argument("清单里的品种和模块自己声明的不一致");
-        s.spec.bar_minutes = s.host->spec().bar_minutes;
-        s.spec.instruments = s.host->spec().instruments;
-        // 在这里先配一遍：配不出来的，不能等到核心线程上才发现
-        oms::Desk({make_account(config_, s.spec)});
+        confirm(config_, s.spec, *s.host);
         if (disabled_.contains(m.strategy_id)) { // 上次退出时就是停用的
             close_module(s);
             s.state = State::Stopped;

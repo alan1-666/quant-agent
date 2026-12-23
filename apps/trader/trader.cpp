@@ -4,9 +4,11 @@
 #include <cerrno>
 #include <chrono>
 #include <filesystem>
+#include <map>
 #include <optional>
 #include <set>
 #include <span>
+#include <sstream>
 #include <stdexcept>
 #include <system_error>
 #include <type_traits>
@@ -102,24 +104,17 @@ Trader::Trader(Config config, Clock clock, Factory factory)
         v->id = settings.venue;
         v->cpu = settings.cpu;
         v->clock = clock_;
-        venues::MarketConfig market;
-        market.instruments = config_.instruments_of(settings.venue);
-        market.bars_from_ns = boot_ns_ - boot_ns_ % kMinuteNs - config_.history_minutes * kMinuteNs;
-        market.raw = config_.record_raw;
-        std::vector<LiveAccount> live;
+        venues::MarketConfig market = config_.market_of(settings, boot_ns_);
+        const std::vector<LiveAccount> live = live_accounts(config_, settings.venue);
         std::set<std::uint32_t> live_ids;
-        std::vector<PaperAccount> paper;
-        for (const auto& [id, a] : config_.accounts) {
-            if (a.venue != settings.venue)
-                continue;
-            if (a.mode == approval::Mode::Live) {
-                live.push_back({id, a.gateway});
-                live_ids.insert(id);
-                log("main", "账户 " + std::to_string(id) + " 是实盘，会真的下单");
-            } else {
-                paper.push_back({id, a.paper_cash});
-            }
+        for (const LiveAccount& a : live) {
+            live_ids.insert(a.account_id);
+            log("main", "账户 " + std::to_string(a.account_id) + " 是实盘，会真的下单");
         }
+        std::vector<PaperAccount> paper;
+        for (const auto& [id, a] : config_.accounts)
+            if (a.venue == settings.venue && a.mode == approval::Mode::Paper)
+                paper.push_back({id, a.paper_cash});
         auto instruments = market.instruments;
         auto inner = factory(settings, std::move(market), live, clock_);
         // 不管有没有模拟账户都包一层：没有实盘账户时，命令没有路能走到真网关
@@ -620,8 +615,22 @@ void Trader::write_metrics(std::string& out) const {
     core_to_gateway_.write_prometheus(out, kName, "stage=\"core_to_gateway\"");
     exec_to_gateway_.write_prometheus(out, kName, "stage=\"exec_frame_to_gateway\"");
     bar_to_gateway_.write_prometheus(out, kName, "stage=\"bar_frame_to_gateway\"");
-    for (const auto& v : venues_)
-        v->gateway->write_metrics(out);
+    // 各家网关各写各的一页，里面有同名的指标。Prometheus 规定一个指标的 TYPE 只能写一次、
+    // 它的各行要连在一起，否则整页都不收。所以按指标重新归拢。
+    std::map<std::string, std::string> families; // TYPE 那一行 → 后面的各行
+    for (const auto& v : venues_) {
+        std::string page;
+        v->gateway->write_metrics(page);
+        std::string* family = &families[""];
+        std::istringstream lines(page);
+        for (std::string line; std::getline(lines, line);)
+            if (line.starts_with("# TYPE "))
+                family = &families[line];
+            else
+                *family += line + "\n";
+    }
+    for (const auto& [type, lines] : families)
+        out += (type.empty() ? "" : type + "\n") + lines;
 }
 
 } // namespace quant::trader

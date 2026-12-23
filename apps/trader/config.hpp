@@ -18,6 +18,7 @@
 #include "quant/core/idle.hpp"
 #include "quant/core/refdata.hpp"
 #include "quant/oms/runtime.hpp"
+#include "quant/venues/gateway.hpp"
 
 namespace quant::trader {
 
@@ -40,6 +41,8 @@ struct VenueSettings {
     core::Venue venue{};
     std::string gateway;                               // 网关的种类，见 gateway_factory.hpp
     nlohmann::json options = nlohmann::json::object(); // 原样交给网关
+    // 启动时补多长的历史，不写就和全局的一样。各家给得出的不一样：Hyperliquid 只留最近 5000 根
+    std::int64_t history_minutes{};
     int cpu = -1;
 };
 
@@ -69,6 +72,8 @@ struct Config {
 
     const core::Instrument* instrument(std::uint32_t id) const;
     std::vector<core::Instrument> instruments_of(core::Venue v) const;
+    // 交给网关的行情配置。now 所在的这一分钟往前数。
+    venues::MarketConfig market_of(const VenueSettings& v, std::int64_t now_ns) const;
 };
 
 // 相对路径按当前目录算。

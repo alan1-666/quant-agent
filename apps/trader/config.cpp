@@ -95,6 +95,12 @@ std::vector<Instrument> Config::instruments_of(Venue v) const {
     return out;
 }
 
+venues::MarketConfig Config::market_of(const VenueSettings& v, std::int64_t now_ns) const {
+    return {.instruments = instruments_of(v.venue),
+            .bars_from_ns = now_ns - now_ns % kMinuteNs - v.history_minutes * kMinuteNs,
+            .raw = record_raw};
+}
+
 Config load_config(const std::string& path) {
     const std::string text = read_all(path);
     json j;
@@ -152,6 +158,8 @@ Config load_config(const std::string& path) {
         s.gateway = v.text("gateway");
         if (const json* options = v.find("options"))
             s.options = *options;
+        s.history_minutes = c.history_minutes;
+        v.integer("history_minutes", s.history_minutes, 1, c.history_minutes);
         cpu(v, "cpu", s.cpu);
         v.done();
         if (std::any_of(c.venues.begin(), c.venues.end(),

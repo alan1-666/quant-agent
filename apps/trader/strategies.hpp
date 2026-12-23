@@ -30,6 +30,13 @@
 
 namespace quant::trader {
 
+// 本机认哪些公钥、有哪些账户。
+approval::Policy policy_of(const Config& config);
+// 按清单要什么样的账户。K 线周期写在模块里，加载以后由 confirm 填。
+AccountSpec spec_of(const approval::Strategy& manifest);
+// 模块加载以后再核一遍：声明的品种要和清单一样，账户要配得出来。不行就抛异常。
+void confirm(const Config& config, AccountSpec& spec, const backtest::StrategyHost& host);
+
 class Strategies {
 public:
     using Send = std::function<void(const FromStrategy&)>;

@@ -1,7 +1,7 @@
 # trader：交易进程。全部做成库，方便测试；main.cpp 只管命令行和信号。
 # 接一家新场所：apps/common/venue_config 里加配置解析，gateway_factory.cpp 里加一个分支。
 add_library(quant_trader common.cpp config.cpp state.cpp core_engine.cpp strategies.cpp
-    paper_gateway.cpp fake_gateway.cpp gateway_factory.cpp recorder.cpp results.cpp admin.cpp trader.cpp)
+    paper_gateway.cpp fake_gateway.cpp gateway_factory.cpp recorder.cpp results.cpp admin.cpp check.cpp trader.cpp)
 target_include_directories(quant_trader PUBLIC .)
 target_link_libraries(quant_trader
     PUBLIC quant_core quant_risk quant_oms quant_sim quant_wasm quant_strategy_host quant_approval
@@ -18,3 +18,13 @@ target_compile_definitions(trader_test PRIVATE
     QUANT_SEED_WASM="${CMAKE_SOURCE_DIR}/target/wasm32-unknown-unknown/release/strategy_module.wasm"
     QUANT_REPO="${CMAKE_SOURCE_DIR}")
 add_dependencies(trader_test seed_wasm)
+
+# 真网关接各家测试用的假交易所。假交易所是各家网关自己的，这里按仓库里的路径引用。
+quant_test(trader_live_test test/live_binance_test.cpp
+    LIBS quant_trader wasmtime Boost::beast OpenSSL::Crypto
+    ENV TSAN_OPTIONS=report_signal_unsafe=0)
+target_include_directories(trader_live_test PRIVATE ${CMAKE_SOURCE_DIR}
+    ${CMAKE_SOURCE_DIR}/libs/net/test ${CMAKE_SOURCE_DIR}/libs/net/src)
+target_compile_definitions(trader_live_test PRIVATE
+    QUANT_SEED_WASM="${CMAKE_SOURCE_DIR}/target/wasm32-unknown-unknown/release/strategy_module.wasm")
+add_dependencies(trader_live_test seed_wasm)

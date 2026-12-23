@@ -223,12 +223,8 @@ std::size_t FakeGateway::open_orders() const {
 }
 
 void FakeGateway::write_metrics(std::string& out) const {
-    // 几个场所的指标接在同一页里，TYPE 只能有一行，否则 Prometheus 整页都不收
-    const std::string type = "# TYPE quant_gateway_commands_total counter\n";
-    if (out.find(type) == std::string::npos)
-        out += type;
-    out += "quant_gateway_commands_total{venue=\"" + std::string(to_string(venue_)) + "\"} " +
-           std::to_string(commands_.load()) + "\n";
+    out += "# TYPE quant_gateway_commands_total counter\nquant_gateway_commands_total{venue=\"" +
+           std::string(to_string(venue_)) + "\"} " + std::to_string(commands_.load()) + "\n";
 }
 
 } // namespace quant::trader
