@@ -27,6 +27,16 @@ if(_san)
 endif()
 
 include(FetchContent)
+# 可选：环境变量 QUANT_DEPS 指向一个放着 <依赖>-src 的目录，几个工作区和构建共用一份源码，不各下一遍。
+# 用它的时候不核对校验值，所以只在本机开发用，CI 不设。
+if(DEFINED ENV{QUANT_DEPS})
+    foreach(_dep googletest json multiprecision wasmtime simdjson boost secp256k1 benchmark)
+        if(EXISTS $ENV{QUANT_DEPS}/${_dep}-src)
+            string(TOUPPER ${_dep} _up)
+            set(FETCHCONTENT_SOURCE_DIR_${_up} $ENV{QUANT_DEPS}/${_dep}-src)
+        endif()
+    endforeach()
+endif()
 FetchContent_Declare(googletest
     GIT_REPOSITORY https://github.com/google/googletest.git
     GIT_TAG v1.17.0
@@ -76,6 +86,49 @@ if(NOT APPLE)
     target_link_libraries(wasmtime INTERFACE pthread dl m)
 endif()
 
+# 行情帧的 JSON 解析（热路径）。用官方发布的单文件版，源码包里带着几百 MB 的测试数据。
+# SOURCE_SUBDIR 指向不存在的目录：只下载，自己编那一个 cpp。
+FetchContent_Declare(simdjson
+    URL https://github.com/simdjson/simdjson/releases/download/v5.5.0/singleheader.zip
+    URL_HASH SHA256=ca68ce97b170826711de2731f4f840d83b9c01ab13032d7cc4bc43a547592741
+    SOURCE_SUBDIR none)
+FetchContent_MakeAvailable(simdjson)
+file(GLOB_RECURSE _simdjson_cpp ${simdjson_SOURCE_DIR}/simdjson.cpp)
+get_filename_component(_simdjson_dir ${_simdjson_cpp} DIRECTORY)
+add_library(simdjson STATIC EXCLUDE_FROM_ALL ${_simdjson_cpp})
+target_include_directories(simdjson SYSTEM PUBLIC ${_simdjson_dir})
+add_library(simdjson::simdjson ALIAS simdjson)
+
+# 网络：Asio 和 Beast。lockfree 只给基准当对照。版本和上面的大整数库一致。
+set(BOOST_INCLUDE_LIBRARIES asio beast lockfree)
+set(BOOST_ENABLE_CMAKE ON)
+FetchContent_Declare(Boost
+    URL https://github.com/boostorg/boost/releases/download/boost-1.92.0/boost-1.92.0-cmake.tar.xz
+    URL_HASH SHA256=9bed76128d4e46755dbe818487788c6fceb6f72b378f4daa49b7e1e600d9088d
+    EXCLUDE_FROM_ALL SYSTEM)
+FetchContent_MakeAvailable(Boost)
+
+# TLS、HMAC、Ed25519。Mac 用 Homebrew 装的，Linux 用系统包（libssl-dev）。
+if(APPLE AND NOT OPENSSL_ROOT_DIR)
+    set(OPENSSL_ROOT_DIR /opt/homebrew/opt/openssl@3)
+endif()
+find_package(OpenSSL 3 REQUIRED)
+
+# 以太坊和 Hyperliquid 的签名用的椭圆曲线。不自己实现。
+set(SECP256K1_BUILD_BENCHMARK OFF CACHE BOOL "" FORCE)
+set(SECP256K1_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+set(SECP256K1_BUILD_EXHAUSTIVE_TESTS OFF CACHE BOOL "" FORCE)
+set(SECP256K1_BUILD_CTIME_TESTS OFF CACHE BOOL "" FORCE)
+set(SECP256K1_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+set(SECP256K1_DISABLE_SHARED ON CACHE BOOL "" FORCE)
+set(SECP256K1_ENABLE_MODULE_RECOVERY ON CACHE BOOL "" FORCE)
+set(SECP256K1_INSTALL OFF CACHE BOOL "" FORCE)
+FetchContent_Declare(secp256k1
+    URL https://github.com/bitcoin-core/secp256k1/archive/refs/tags/v0.8.0.tar.gz
+    URL_HASH SHA256=eb52b0e9239dff7dc26be5f9623567141b8720ec47da29eb3c1e0a660d17c8bb
+    EXCLUDE_FROM_ALL SYSTEM)
+FetchContent_MakeAvailable(secp256k1)
+
 enable_testing()
 
 # 加一个测试：quant_test(名字 源文件... LIBS 依赖的库... [ENV 环境变量])
@@ -94,3 +147,22 @@ add_subdirectory(libs/sim)
 add_subdirectory(libs/risk)
 add_subdirectory(libs/oms)
 add_subdirectory(apps/backtest)
+# 有就编。各模块分头开发，合进来之前目录还不存在。
+foreach(_dir libs/net libs/evm libs/md libs/approval libs/venues apps/trader apps/risk_guard apps/mdbench fuzz)
+    if(EXISTS ${CMAKE_SOURCE_DIR}/${_dir}/CMakeLists.txt)
+        add_subdirectory(${_dir})
+    endif()
+endforeach()
+
+# 微基准只在 release 里编。
+option(QUANT_BENCH "编微基准" OFF)
+if(QUANT_BENCH)
+    set(BENCHMARK_ENABLE_TESTING OFF CACHE BOOL "" FORCE)
+    set(BENCHMARK_ENABLE_INSTALL OFF CACHE BOOL "" FORCE)
+    FetchContent_Declare(benchmark
+        URL https://github.com/google/benchmark/archive/refs/tags/v1.10.0.tar.gz
+        URL_HASH SHA256=acc5c7c0fbed855c4aaa2d7c3c36fb82b0c15c28f4e151e3f679c2fc0aa404af
+        EXCLUDE_FROM_ALL SYSTEM)
+    FetchContent_MakeAvailable(benchmark)
+    add_subdirectory(bench)
+endif()
