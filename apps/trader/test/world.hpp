@@ -15,6 +15,7 @@
 #include <functional>
 #include <iterator>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -23,6 +24,7 @@
 
 #include <gtest/gtest.h>
 #include <openssl/evp.h>
+#include <openssl/pem.h>
 #include <unistd.h>
 #include <wasmtime.hh>
 
@@ -93,8 +95,22 @@ inline std::vector<std::uint8_t> constant_strategy(double weight, std::uint32_t 
     return wasmtime::wat2wasm(wat).unwrap();
 }
 
+// 现场生成的钥匙，不进仓库。
 struct SigningKey {
-    std::shared_ptr<EVP_PKEY> key{EVP_PKEY_Q_keygen(nullptr, nullptr, "ED25519"), EVP_PKEY_free};
+    std::shared_ptr<EVP_PKEY> key;
+    // 文件在就接着用：重启前后的配置（里面有公钥）要一样。
+    explicit SigningKey(const fs::path& file) {
+        std::unique_ptr<BIO, decltype(&BIO_free)> io(BIO_new_file(file.c_str(), "r"), &BIO_free);
+        if (io) {
+            key.reset(PEM_read_bio_PrivateKey(io.get(), nullptr, nullptr, nullptr), EVP_PKEY_free);
+            return;
+        }
+        key.reset(EVP_PKEY_Q_keygen(nullptr, nullptr, "ED25519"), EVP_PKEY_free);
+        io.reset(BIO_new_file(file.c_str(), "w"));
+        EXPECT_EQ(
+            PEM_write_bio_PrivateKey(io.get(), key.get(), nullptr, nullptr, 0, nullptr, nullptr),
+            1);
+    }
     std::string raw() const {
         unsigned char pub[32];
         std::size_t n = sizeof pub;
@@ -125,7 +141,7 @@ struct World {
     bool keep = false;
     std::shared_ptr<std::atomic<std::int64_t>> now;
     json config;
-    SigningKey key;
+    std::optional<SigningKey> key;
     std::unique_ptr<Trader> trader;
     FakeGateway* fake = nullptr; // trader 活着的时候有效
     std::function<void(FakeGateway&)> before_start;
@@ -144,6 +160,7 @@ struct World {
         }
         for (const char* d : {"strategies/strategies.d", "strategies/demotions"})
             fs::create_directories(root / d);
+        key.emplace(root / "key.pem");
         json instruments = json::array();
         for (int id : {1, 2})
             instruments.push_back({{"id", id},
@@ -164,7 +181,7 @@ struct World {
                   {"state_dir", root / "state"},
                   {"record_dir", root / "record"},
                   {"results_dir", root / "results"},
-                  {"public_keys", {key.public_hex()}},
+                  {"public_keys", {key->public_hex()}},
                   {"admin_port", 0},
                   {"history_minutes", 60},
                   {"tick_ms", 500},
@@ -224,7 +241,7 @@ struct World {
                 {"expires_at_ns",
                  expires}}.dump();
             put(tmp / "approval.json",
-                json{{"payload", text}, {"signature", key.sign(text)}, {"key_id", key.id()}}
+                json{{"payload", text}, {"signature", key->sign(text)}, {"key_id", key->id()}}
                     .dump());
         }
         fs::remove_all(dir);

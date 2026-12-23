@@ -451,6 +451,8 @@ void Strategies::run(Instance& s, std::int64_t open_time, std::int64_t now) {
         // 实盘不知道哪个品种「刚收到的是下线前最后一根」，所以没有要去掉的目标
         auto targets = s.host->run(close, warmup, [](std::uint32_t) { return true; });
         alive_();
+        if (warmup)
+            return; // 预热是补状态，不是要按那时候的目标下单
         for (std::uint32_t i = 0; i < targets.size(); ++i)
             send_({.msg = TargetWeight{.bar_close_ns = close,
                                        .strategy_id = s.spec.strategy_id,
