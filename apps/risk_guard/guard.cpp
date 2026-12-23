@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstddef>
 #include <exception>
 #include <filesystem>
 #include <iterator>
@@ -390,17 +391,18 @@ std::uint16_t Guard::port() const {
 void Guard::start() {
     for (const auto& a : accounts_)
         asio::co_spawn(io_, a->run(), rethrow);
+    asio::co_spawn(io_, every_second(), rethrow);
     if (dry_run_)
         return;
     save(); // 现在就试一次，盘有问题一启动就能看到
     http_->start();
-    asio::co_spawn(io_, every_second(), rethrow);
     app::notify_systemd("READY=1");
 }
 
 asio::awaitable<void> Guard::every_second() {
     for (;;) {
-        app::notify_systemd("WATCHDOG=1"); // 事件循环还在转。查不查得到账户看指标
+        if (!dry_run_)
+            app::notify_systemd("WATCHDOG=1"); // 事件循环还在转。查不查得到账户看指标
         for (const auto& a : accounts_)
             a->tick(mono_now_ns());
         if (save_failing_)

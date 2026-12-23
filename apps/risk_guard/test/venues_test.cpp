@@ -1,9 +1,11 @@
 // 三家的适配，对着各家的假交易所跑。两份 fake_exchange.hpp 同名，用相对路径区分。
 
 #include <algorithm>
+#include <cstdlib>
 #include <functional>
 #include <map>
 
+#include <boost/asio/detached.hpp>
 #include <boost/asio/steady_timer.hpp>
 
 #include "../../../libs/venues/binance/test/fake_exchange.hpp"
@@ -447,6 +449,33 @@ TEST_F(UniswapVenue, SaysWhyNothingWasSold) {
     EXPECT_NE(run(io, venue->flatten(10'000)), "");
     EXPECT_EQ(run(io, venue->look()).positions.size(), 1u);
     chain.force_revert.clear();
+    EXPECT_EQ(run(io, venue->flatten(1'000'000)), "");
+    EXPECT_TRUE(run(io, venue->look()).positions.empty());
+}
+
+// 上一个进程发出去一笔就没了。这一个要先查清那笔，才能接着卖
+TEST_F(UniswapVenue, PicksUpTheTradeLeftByTheLastRun) {
+    venue.reset(); // 放开流水文件
+    chain.frozen = me;
+    {
+        asio::io_context old;
+        const auto dying = make_uniswap(old, tls, config);
+        asio::co_spawn(
+            old,
+            [&]() -> asio::awaitable<void> {
+                (void)co_await dying->look();
+                (void)co_await dying->flatten(1'000'000);
+            },
+            asio::detached);
+        ASSERT_TRUE(run_until(io, [&] {
+            old.poll();
+            return !chain.mempool.empty();
+        }));
+    }
+    chain.frozen.reset();
+    venue = make_uniswap(io, tls, config);
+    (void)run(io, venue->look());
+    chain.wallet(me).weth = uni::test::Int(500'000'000'000'000'000);
     EXPECT_EQ(run(io, venue->flatten(1'000'000)), "");
     EXPECT_TRUE(run(io, venue->look()).positions.empty());
 }

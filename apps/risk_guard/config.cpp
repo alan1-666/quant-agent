@@ -1,5 +1,6 @@
 #include "config.hpp"
 
+#include <cstddef>
 #include <filesystem>
 #include <optional>
 #include <stdexcept>

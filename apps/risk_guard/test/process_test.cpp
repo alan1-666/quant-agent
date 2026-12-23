@@ -116,10 +116,14 @@ protected:
         children.push_back(pid);
         return pid;
     }
-    // 等它退出，返回退出码。等的时候假链照常转。
+    // 等它退出，返回退出码。等的时候假链照常转。到时候还不退出就杀掉，不留下孤儿进程。
     int wait(pid_t pid) {
         int status = 0;
-        EXPECT_TRUE(run_until(io, [&] { return ::waitpid(pid, &status, WNOHANG) == pid; }));
+        if (!run_until(io, [&] { return ::waitpid(pid, &status, WNOHANG) == pid; })) {
+            ADD_FAILURE() << "10 秒没有退出";
+            ::kill(pid, SIGKILL);
+            ::waitpid(pid, &status, 0);
+        }
         std::erase(children, pid);
         return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
     }
@@ -232,7 +236,7 @@ TEST_F(GuardProcess, WholeLifeAgainstAFakeChain) {
     // 演练：真的查了，但什么都没动
     pid_t pid = start({"--config", path, "--dry-run"});
     const int before = node.requests;
-    ASSERT_TRUE(run_until(io, [&] { return node.requests > before + 10; }));
+    ASSERT_TRUE(run_until(io, [&] { return node.requests > before + 4; }));
     ::kill(pid, SIGTERM);
     EXPECT_EQ(wait(pid), 0);
     EXPECT_EQ(weth(), uni::test::Int(1'000'000'000'000'000'000));

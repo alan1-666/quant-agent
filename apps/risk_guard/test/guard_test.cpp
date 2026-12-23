@@ -483,10 +483,18 @@ TEST_F(GuardTest, DryRunTouchesNothing) {
     a.orders = 1;
     testing::internal::CaptureStderr();
     {
-        World w(config(), {&a}, true);
+        Config c = config();
+        c.patience = 50ms;
+        World w(std::move(c), {&a}, true);
         ASSERT_TRUE(w.looks(a, 10));
+        a.mute = true; // 演练时交易所不回答，也要说出来
+        const auto start = std::chrono::steady_clock::now();
+        ASSERT_TRUE(w.until([&] { return std::chrono::steady_clock::now() - start > 1'200ms; }));
     }
-    EXPECT_NE(testing::internal::GetCapturedStderr().find("演练，不动手"), std::string::npos);
+    const std::string log = testing::internal::GetCapturedStderr();
+    EXPECT_NE(log.find("演练，不动手"), std::string::npos);
+    EXPECT_NE(log.find("一直没有回答"), std::string::npos) << log;
+    EXPECT_EQ(log.find("【触发】"), std::string::npos) << log;
     EXPECT_EQ(a.cancels, 0);
     EXPECT_TRUE(a.bands.empty());
     EXPECT_FALSE(std::filesystem::exists(dir / "state.json"));
