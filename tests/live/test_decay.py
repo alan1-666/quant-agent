@@ -9,7 +9,7 @@ import pytest
 
 from research.data import colfile
 from research.gates.evaluate import START, rolling_sharpe
-from research.live import decay
+from research.live import decay, decay_sim
 from research.mcp_server.server import DAY_NS, Config
 from research.registry import store
 from tests.approval.test_stages import sign, stage
@@ -241,3 +241,25 @@ def test_formulas_match_hand_and_brute_force():
             peak = max(peak, level)
             worst = min(worst, level / peak - 1)
         assert got == pytest.approx(worst)
+
+
+def test_the_simulation_uses_the_real_rule():
+    """decay_sim 为了快，一次算完所有日子。第一次要降的日子要和真的规则一天天查出来的一样。"""
+    rng = np.random.default_rng(3)
+    tested, rules = (
+        rng.normal(0.001, 0.01, 600),
+        {n: (decay.QUANTILE, n, "峰值") for n in (1, 3, 5)},
+    )
+    seen = {n: [] for n in rules}
+    for mean in np.linspace(-0.004, 0.003, 40):
+        live = rng.normal(mean, 0.012, 150)
+        why = [" ".join(decay.judge(live[:n], n, tested)["failures"]) for n in range(1, 151)]
+        got = decay_sim.alarm_days(live, tested, rules)
+        for n in rules:  # 总回撤当天就降；60 天的两条要连着 n 天都低于界线
+            hit = ("实盘回撤" in w or all("最近" in x for x in why[d + 1 - n : d + 1] or [""]) for d, w in enumerate(why))  # fmt: skip
+            want = next((d for d, h in enumerate(hit, 1) if h), None)
+            assert got[n] == want
+            seen[n].append(want)
+    # 三种情况都要碰到：满 60 天之前就触了回撤线、之后才降、一直没降。连续几天的要真的更晚
+    assert min(filter(None, seen[1])) < 60 < max(filter(None, seen[1])) and None in seen[1]
+    assert seen[1] != seen[3] != seen[5]
