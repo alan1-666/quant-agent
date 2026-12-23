@@ -27,8 +27,12 @@
 #include <gtest/gtest.h>
 #include <openssl/evp.h>
 #include <openssl/pem.h>
+#include <spawn.h>
 #include <unistd.h>
 #include <wasmtime.hh>
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#endif
 
 #include <boost/asio/connect.hpp>
 #include <boost/asio/io_context.hpp>
@@ -42,6 +46,8 @@
 #include "quant/wasm/abi.hpp"
 #include "quant/wasm/input_log.hpp"
 #include "trader.hpp"
+
+extern char** environ;
 
 namespace quant::trader::test {
 
@@ -499,6 +505,40 @@ inline std::vector<Msg> read_log(const std::string& path) {
     while (auto m = r.next())
         out.push_back(*m);
     return out;
+}
+
+inline std::string self_path() {
+#ifdef __APPLE__
+    char buf[4096];
+    std::uint32_t size = sizeof buf;
+    return ::_NSGetExecutablePath(buf, &size) == 0 ? buf : "";
+#else
+    return fs::read_symlink("/proc/self/exe");
+#endif
+}
+
+// 在另一个进程里跑一条测试。那条测试平时跳过，只有给了 QUANT_TRADER_CHILD_DIR 才干活。
+inline pid_t start_child(const std::string& test, const fs::path& dir) {
+    ::setenv("QUANT_TRADER_CHILD_DIR", dir.c_str(), 1);
+    std::string path = self_path(), filter = "--gtest_filter=" + test;
+    char* argv[] = {path.data(), filter.data(), nullptr};
+    pid_t pid = 0;
+    EXPECT_EQ(::posix_spawn(&pid, path.c_str(), nullptr, nullptr, argv, environ), 0);
+    ::unsetenv("QUANT_TRADER_CHILD_DIR");
+    return pid;
+}
+
+inline fs::path child_dir(const char* name) {
+    const fs::path dir = fs::temp_directory_path() /
+                         ("quant_trader_" + std::string(name) + "_" + std::to_string(::getpid()));
+    fs::remove_all(dir);
+    return dir;
+}
+
+// /metrics 里某一行的值。没有这一行就是 -1。
+inline double metric(const std::string& page, const std::string& name) {
+    const auto at = page.find("\n" + name + " ");
+    return at == std::string::npos ? -1 : std::stod(page.substr(at + name.size() + 2));
 }
 
 } // namespace quant::trader::test

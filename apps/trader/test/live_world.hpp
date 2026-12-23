@@ -1,0 +1,124 @@
+#pragma once
+
+// 真网关的端到端测试：交易进程的线程、真的网关、真的 .wasm、一个实盘账户，只有交易所是本机假的。
+//
+// 真网关自己看系统时间，所以这里的时钟是真的，不能一步步拨。假交易所跑在测试线程上，
+// 等待都用 until：它一边转交易所的事件循环、推行情，一边看条件，不睡固定时间。
+// 要等「下一根收盘线」时，把交易所的钟拨到快要整分钟（或整点），不用真等一分钟。
+
+#include <chrono>
+#include <future>
+
+#include <csignal>
+#include <sys/wait.h>
+
+#include <boost/asio/executor_work_guard.hpp>
+
+#include "world.hpp"
+
+namespace quant::trader::test {
+
+struct LiveWorld : World {
+    boost::asio::io_context io;
+    boost::asio::executor_work_guard<boost::asio::io_context::executor_type> work{
+        io.get_executor()};
+    std::function<void()> feed = [] {}; // 推一轮行情，每 50 毫秒一次
+    Trader::Factory factory;
+
+    explicit LiveWorld(const fs::path& where = {}) : World(core::utc_now_ns(), where) {
+        config["history_minutes"] = 30;
+        config["min_free_gb"] = 0;
+        config["tick_ms"] = 50;
+    }
+
+    void start() {
+        trader = std::make_unique<Trader>(load(), Clock{}, factory);
+        trader->start();
+    }
+
+    template <class Pred>
+    void until(Pred pred, const char* what, std::chrono::seconds limit = std::chrono::seconds(60)) {
+        using clock = std::chrono::steady_clock;
+        const auto deadline = clock::now() + limit;
+        for (auto next = clock::now(); !pred();) {
+            if (clock::now() > deadline)
+                throw std::runtime_error(std::string("一直没等到：") + what + "\n" +
+                                         (trader ? state().dump(1) : ""));
+            if (clock::now() >= next) {
+                feed();
+                next = clock::now() + std::chrono::milliseconds(50);
+            }
+            io.run_for(std::chrono::milliseconds(5));
+        }
+    }
+    void pump(std::chrono::milliseconds how_long) {
+        const auto end = std::chrono::steady_clock::now() + how_long;
+        until([&] { return std::chrono::steady_clock::now() >= end; }, "时间到");
+    }
+
+    // 退出要等交易所的撤单回报，而交易所在这个线程上，所以换个线程去停。返回用了多久。
+    std::chrono::milliseconds stop() {
+        const auto begin = std::chrono::steady_clock::now();
+        auto done = std::async(std::launch::async, [this] { trader->stop(); });
+        until([&] { return done.wait_for(std::chrono::seconds(0)) == std::future_status::ready; },
+              "进程退出");
+        done.get();
+        trader.reset();
+        return std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - begin);
+    }
+
+    // 撤完单、按快照接管了持仓。
+    void recovered() {
+        until(
+            [&] {
+                const json a = account(101);
+                return !a.is_null() && a["phase"] != "reconciling";
+            },
+            "启动恢复");
+    }
+    double metric_of(const std::string& name) const {
+        return metric("\n" + http("GET", "/metrics").body, name);
+    }
+    // 从现在起再对一次账，对得上：没有品种因为正在下单而跳过，也没有差额。
+    void reconciled(const std::string& position_now) {
+        until(
+            [&] {
+                const std::string m = http("GET", "/metrics").body;
+                return metric(m, "quant_trader_reconcile_skipped_in_a_row{account=\"101\","
+                                 "strategy=\"3\"}") == 0 &&
+                       position(101, instrument_) == position_now;
+            },
+            "对完账");
+        for (const auto& p : state()["positions"])
+            EXPECT_EQ(std::stod(p["venue_diff"].get<std::string>()), 0) << p;
+        EXPECT_EQ(account(101)["state"], "active");
+    }
+    // 结果文件里的成交加起来有多少，带方向。
+    std::int64_t filled() const {
+        std::int64_t n = 0;
+        for (const auto& f : results("fill")) {
+            EXPECT_EQ(f["mode"], "live");
+            n += f["side"].get<std::int64_t>() * f["qty"].get<std::int64_t>();
+        }
+        return n;
+    }
+
+    std::uint32_t instrument_ = 1;
+};
+
+// 一直跑到被父进程杀掉。父进程自己没了就退出，不留孤儿。
+inline void run_until_killed(LiveWorld& w) {
+    w.start();
+    const pid_t parent = ::getppid();
+    while (::getppid() == parent)
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+}
+inline void kill_child(pid_t pid) {
+    int status = 0;
+    ASSERT_EQ(::kill(pid, SIGKILL), 0);
+    ASSERT_EQ(::waitpid(pid, &status, 0), pid);
+    ASSERT_TRUE(WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL) << status;
+}
+
+} // namespace quant::trader::test

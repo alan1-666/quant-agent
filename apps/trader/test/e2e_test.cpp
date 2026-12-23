@@ -12,17 +12,11 @@
 #include <sstream>
 #include <tuple>
 
-#include <spawn.h>
 #include <sys/wait.h>
-#ifdef __APPLE__
-#include <mach-o/dyld.h>
-#endif
 
 #include "engine.hpp"
 #include "quant/core/colfile.hpp"
 #include "replay.hpp"
-
-extern char** environ;
 
 using namespace quant;
 using namespace quant::core;
@@ -52,40 +46,12 @@ void expect_same_targets(const World& w, const std::vector<std::uint8_t>& wasm,
     EXPECT_EQ(live, replayed);
 }
 
-std::string self_path() {
-#ifdef __APPLE__
-    char buf[4096];
-    std::uint32_t size = sizeof buf;
-    return ::_NSGetExecutablePath(buf, &size) == 0 ? buf : "";
-#else
-    return fs::read_symlink("/proc/self/exe");
-#endif
-}
-
 // 在另一个进程里跑 Child.<name>，等它结束，返回 waitpid 的状态。
 int run_child(const std::string& name, const fs::path& dir) {
-    ::setenv("QUANT_TRADER_CHILD_DIR", dir.c_str(), 1);
-    std::string path = self_path(), filter = "--gtest_filter=Child." + name;
-    char* argv[] = {path.data(), filter.data(), nullptr};
-    pid_t pid = 0;
     int status = 0;
-    EXPECT_EQ(::posix_spawn(&pid, path.c_str(), nullptr, nullptr, argv, environ), 0);
+    const pid_t pid = start_child("Child." + name, dir);
     EXPECT_EQ(::waitpid(pid, &status, 0), pid);
-    ::unsetenv("QUANT_TRADER_CHILD_DIR");
     return status;
-}
-
-fs::path child_dir(const char* name) {
-    const fs::path dir = fs::temp_directory_path() /
-                         ("quant_trader_" + std::string(name) + "_" + std::to_string(::getpid()));
-    fs::remove_all(dir);
-    return dir;
-}
-
-// /metrics 里某一行的值。没有这一行就是 -1。
-double metric(const std::string& page, const std::string& name) {
-    const auto at = page.find("\n" + name + " ");
-    return at == std::string::npos ? -1 : std::stod(page.substr(at + name.size() + 2));
 }
 
 } // namespace
