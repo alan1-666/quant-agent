@@ -23,13 +23,19 @@ REPO = Path(__file__).parents[2]
 SEED = (REPO / "strategies/seed/src/lib.rs").read_text()
 DAY_NS = 86_400_000_000_000
 T0 = 1_735_689_600_000_000_000  # 2025-01-01 UTC
-RESULT = {"metrics": {"total_return": 0.1, "sharpe": 1.5, "max_drawdown": -0.2}}
+YEAR = 365 * DAY_NS
+RESULT = {
+    "metrics": {"total_return": 0.1, "sharpe": 1.5, "max_drawdown": -0.2},
+    "range": {"first_ns": T0, "last_ns": T0 + YEAR},
+    "trading": {"risk_rejects": 0},
+}
 
 
 class FakeRunner:
     """代替回测程序：写出和真程序同样格式的结果。"""
 
-    def __init__(self, code=0, stderr="", fail=None):
+    def __init__(self, code=0, stderr="", fail=None, result=RESULT):
+        self.result = result
         self.code, self.stderr, self.fail, self.calls = code, stderr, fail, 0
 
     def __call__(self, cfg, wasm, params, out):
@@ -37,7 +43,7 @@ class FakeRunner:
         if self.fail:
             raise self.fail
         if self.code in (0, 3):
-            (out / "result.json").write_text(json.dumps({**RESULT, "params_seen": params}))
+            (out / "result.json").write_text(json.dumps({**self.result, "params_seen": params}))
             i64 = lambda *v: np.array(v, dtype="<i8")  # noqa: E731
             colfile.write_dataset(out / "equity", {
                 "time_ns": i64(T0, T0 + 60_000_000_000, T0 + DAY_NS, T0 + 2 * DAY_NS),
@@ -68,7 +74,21 @@ def cfg(tmp_path):
         c.execute(f"create schema {schema}")
     refdata = tmp_path / "refdata.json"
     refdata.write_text(
-        json.dumps({"instruments": [{"id": 1, "symbol": "BTCUSDT", "price_exp": 2, "qty_exp": 3}]})
+        json.dumps(
+            {
+                "instruments": [
+                    {
+                        "id": 1,
+                        "kind": "perp",
+                        "symbol": "BTCUSDT",
+                        "price_exp": 2,
+                        "qty_exp": 3,
+                        "maker_fee": "0.0002",
+                        "taker_fee": "0.0005",
+                    }
+                ]
+            }
+        )  # fmt: skip
     )
     yield Config(
         database_url=f"{base}{'&' if '?' in base else '?'}options=-csearch_path%3D{schema}",
@@ -320,20 +340,53 @@ def test_datasets_stop_at_the_lockbox(s):
             "date_from": "2025-01-01",
             "date_to": "2026-06-01",
             "has_funding": True,
+            "kind": "perp",
+            "maker_fee": "0.0002",
+            "taker_fee": "0.0005",
+            "price_from": None,
         }
     ]
+
+
+def test_warnings_say_what_the_result_cannot_support(cfg):
+    late = {
+        **RESULT,
+        "range": {"first_ns": T0 + 30 * DAY_NS, "last_ns": T0 + YEAR},
+        "trading": {"risk_rejects": 2},
+        "pool": {"impact_rejects": 5},
+        "price_proxy": {"BTC": "binance_um/BTCUSDT"},
+    }
+    cfg.run_backtest = FakeRunner(code=3, result=late)
+    s = Session(cfg)
+    cid = s.ok("submit_candidate", source=SEED)["id"]
+    short, blocked, proxy = s.ok("start_backtest", candidate_id=cid, **RANGE)["warnings"]
+    assert "2025-01-31" in short
+    assert "2 次" in blocked and "5 次" in blocked
+    assert "binance_um/BTCUSDT" in proxy
+
+    s.cfg.run_backtest = FakeRunner()  # 数据齐、没拦过单、价格是自己的：没有警告
+    clean = s.ok("submit_candidate", source=SEED + "//")["id"]
+    assert s.ok("start_backtest", candidate_id=clean, **RANGE)["warnings"] == []
 
 
 REAL = Config.from_env() if "QUANT_DATABASE_URL" in os.environ else None
 
 
-@pytest.mark.skipif(
+VENUES = {
+    "binance_um/ETHUSDT": 2,
+    "hyperliquid/ETH": 5,
+    "uniswap_v3_arb/WETHUSDC_500": 3,
+}
+needs_real = pytest.mark.skipif(
     REAL is None
     or shutil.which("cargo") is None
     or not REAL.backtest_bin.exists()
-    or not (REAL.data_dir / "binance_um/BTCUSDT").exists(),
+    or not all((REAL.data_dir / d).exists() for d in ("binance_um/BTCUSDT", *VENUES)),
     reason="需要 Rust 工具链、编好的回测程序和本机的行情数据",
 )
+
+
+@needs_real
 def test_real_submit_backtest_and_read_results(cfg):
     cfg.build, cfg.run_backtest = REAL.build, REAL.run_backtest
     cfg.data_dir, cfg.refdata, cfg.wait_s = REAL.data_dir, REAL.refdata, 60
@@ -350,3 +403,38 @@ def test_real_submit_backtest_and_read_results(cfg):
     fills = s.ok("read_artifact", artifact=job["artifacts"][0], limit=2)
     assert fills["total_lines"] > 10 and fills["text"].splitlines()[1].startswith("2026-03-")
     assert s.ok("read_artifact", artifact=job["artifacts"][1])["total_lines"] == 93
+
+
+@needs_real
+def test_one_idea_on_three_venues(cfg):
+    cfg.build, cfg.run_backtest = REAL.build, REAL.run_backtest
+    cfg.data_dir, cfg.refdata, cfg.wait_s, cfg.instruments = (
+        REAL.data_dir, REAL.refdata, 60, REAL.instruments,
+    )  # fmt: skip
+    s = Session(cfg)
+    listed = {f"{d['venue']}/{d['symbol']}": d for d in s.ok("list_datasets")["result"]}
+    days = {"date_from": "2024-12-02", "date_to": "2025-05-01"}
+
+    def run(source, instrument_id):
+        source = source.replace(
+            "BTCUSDT: InstrumentId = 1", f"BTCUSDT: InstrumentId = {instrument_id}"
+        )
+        c = s.ok("submit_candidate", source=source)
+        assert c["status"] == "built", c["reject_detail"]
+        return s.ok("start_backtest", candidate_id=c["id"], **days)
+
+    long_only = SEED.split("#[cfg(test)]")[0].replace("            -1.0\n", "            0.0\n")
+    ranges = set()
+    for name, instrument_id in VENUES.items():
+        assert listed[name]["instrument_id"] == instrument_id
+        job = run(long_only, instrument_id)
+        assert job["status"] == "done", job["error"]
+        ranges.add((job["result"]["range"]["first_ns"], job["result"]["range"]["last_ns"]))
+        funding = float(job["result"]["equity"]["funding"])
+        assert (funding == 0) == (listed[name]["kind"] == "spot")
+        assert bool(job["warnings"]) == (listed[name]["price_from"] is not None)
+    assert len(ranges) == 1  # 三个场所比的是同一段时间
+
+    # 会做空的原版放到现货上：明确失败，报错说得出原因
+    job = run(SEED, VENUES["uniswap_v3_arb/WETHUSDC_500"])
+    assert job["status"] == "failed" and "不能是负数" in job["error"]

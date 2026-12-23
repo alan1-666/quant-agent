@@ -71,12 +71,16 @@ class Config:
 
 class Dataset(BaseModel):
     venue: str
+    kind: Literal["perp", "spot"]  # spot 的目标仓位只能在 0 到 1 之间，不能做空
     symbol: str
     instrument_id: int
     bar_minutes: int
     date_from: str  # 含
     date_to: str  # 不含
     has_funding: bool
+    maker_fee: str  # 比例，0.0002 = 2 个基点
+    taker_fee: str
+    price_from: str | None  # 不为空：价格是从这个来源借的，不是这个场所自己的
 
 
 class Candidate(BaseModel):
@@ -108,6 +112,7 @@ class Job(BaseModel):
     status: Literal["queued", "done", "failed"]
     params: dict[str, Any]
     result: dict[str, Any] | None
+    warnings: list[str]  # 这份结果不能直接采信的地方
     error: str | None
     artifacts: list[str]
 
@@ -148,11 +153,37 @@ def _candidate(row: dict) -> dict:
     }  # fmt: skip
 
 
+def _warnings(params: dict, result: dict) -> list[str]:
+    out = []
+    first, last = (
+        datetime.fromtimestamp(result["range"][k] / 1e9, UTC) for k in ("first_ns", "last_ns")
+    )
+    start, end = (datetime.fromisoformat(params[k]).replace(tzinfo=UTC) for k in ("from", "to"))
+    if first - start > timedelta(days=1) or end - last > timedelta(days=1):
+        out.append(
+            f"要求回测 {start:%Y-%m-%d} 到 {end:%Y-%m-%d}，实际只有 {first:%Y-%m-%d} 到 {last:%Y-%m-%d} 的数据。"
+            "和别的回测比较时，两边要用同一段日期"
+        )
+    if result["risk_blocked"]:
+        pool = result.get("pool", {})
+        out.append(
+            f"有订单没下成：风控拦下 {result['trading']['risk_rejects']} 次，"
+            f"因为会把池内价格推得太远被拒 {pool.get('impact_rejects', 0)} 次。策略没有按它想要的仓位运行，绩效不可信"
+        )
+    for symbol, source in result.get("price_proxy", {}).items():
+        out.append(
+            f"{symbol} 的价格借自 {source}。持仓短于 1 小时的策略，结论不可信；"
+            "收益相差几个百分点以内的两个策略，分不出好坏"
+        )
+    return out
+
+
 def _job(row: dict) -> Job:
     done = row["status"] == "done"
     return Job(
         job_id=row["id"], candidate_id=row["candidate_id"], status=row["status"], params=row["params"],
         result=row["result"], error=row["error"],
+        warnings=_warnings(row["params"], row["result"]) if done else [],
         artifacts=[f"job:{row['id']}:fills", f"job:{row['id']}:equity"] if done else [],
     )  # fmt: skip
 
@@ -192,7 +223,7 @@ def create_server(cfg: Config) -> MCPServer:
             wasm = out / "strategy.wasm"
             wasm.write_bytes(store.wasm(conn, row["candidate_id"]))
             code, stderr = cfg.run_backtest(cfg, wasm, row["params"], out)
-            if code in (0, 3):  # 3：跑完了，但风控拦过单，结果要打折看
+            if code in (0, 3):  # 3：跑完了，但有订单被风控拦下，或者冲击太大被拒，结果要打折看
                 result = json.loads((out / "result.json").read_text())
                 store.finish_backtest(conn, job_id, result={**result, "risk_blocked": code == 3})
             else:
@@ -224,7 +255,10 @@ def create_server(cfg: Config) -> MCPServer:
 
     @mcp.tool(annotations=read_only)
     def list_datasets() -> list[Dataset]:
-        """有哪些品种、哪段时间的 1 分钟 K 线和资金费率可以回测。日期是 UTC，date_from 含、date_to 不含。"""
+        """有哪些场所的哪些品种、哪段时间可以回测，以及各自的费率。日期是 UTC，date_from 含、date_to 不含。
+        kind 是 perp（永续，可以做空，有资金费）或 spot（链上池子，不能做空，没有资金费）。
+        一个策略只能用一个场所的品种；换场所就把源码里的品种编号换成那个场所的，另交一份。"""
+        info = {i["id"]: i for i in json.loads(cfg.refdata.read_text())["instruments"]}
         out = []
         listed = [(v, s, i) for v, ids in cfg.instruments.items() for s, i in ids.items()]
         for venue, symbol, instrument_id in sorted(listed):
@@ -235,9 +269,11 @@ def create_server(cfg: Config) -> MCPServer:
             first, last = _edge_ns(bars)
             end = min(_ns_date(last) + timedelta(days=1), cfg.lockbox_start)
             if _ns_date(first) < end:
+                i = info[instrument_id]
                 out.append(Dataset(
                     venue=venue, symbol=symbol, instrument_id=instrument_id, bar_minutes=1, date_from=_ns_date(first).isoformat(),
                     date_to=end.isoformat(), has_funding=(folder / "funding/meta.json").exists(),
+                    kind=i["kind"], maker_fee=i["maker_fee"], taker_fee=i["taker_fee"], price_from=i.get("price_from"),
                 ))  # fmt: skip
         return out
 
@@ -287,7 +323,7 @@ def create_server(cfg: Config) -> MCPServer:
     ) -> Job:
         """对一个候选跑回测，初始资金 1 万美元、1 倍杠杆。日期是 UTC，date_from 含、date_to 不含，范围见 list_datasets。
         fee_mult、slip_mult 是手续费和滑点的倍数（1 到 10，用来做压力测试）。
-        algo：passive 先挂单、到时间再吃单；immediate 直接吃单。
+        algo：passive 先挂单、到时间再吃单；immediate 直接吃单。spot 没有挂单，两种都是直接兑换。
         通常几秒内跑完并直接返回结果；status 还是 queued 的话用 get_job 再查。同样的参数再调用，返回原来那次。"""
         start, end = parse_day("date_from", date_from), parse_day("date_to", date_to)
         if start >= end:
@@ -310,7 +346,8 @@ def create_server(cfg: Config) -> MCPServer:
 
     @mcp.tool(annotations=read_only)
     def get_job(job_id: int) -> Job:
-        """查一次回测的进度和结果。result 里 metrics 是绩效指标；risk_blocked 为 true 表示风控拦过单，结果不能直接采信。"""
+        """查一次回测的进度和结果。result 里 metrics 是绩效指标。
+        warnings 列出这份结果不能直接采信的地方，下结论之前必须先看，并在结论里写明。"""
         with db() as conn:
             row = store.get_backtest(conn, job_id)
         if row is None:

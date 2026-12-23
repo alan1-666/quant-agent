@@ -157,7 +157,7 @@ def refdata_entry(instrument_id: int) -> dict:
     return {
         "id": instrument_id, "venue": "uniswap_v3_arb", "kind": "spot", "symbol": univ3.NAME,
         "price_exp": PRICE_EXP, "qty_exp": 4, "tick": "0.0001", "lot": "0.0001", "min_notional": "1",
-        "maker_fee": "0", "taker_fee": f"{univ3.FEE / 1e6:.6f}", "slippage": "0",
+        "maker_fee": "0", "taker_fee": f"{univ3.FEE / 1e6:g}", "slippage": "0",
         "pool": {"base_decimals": 18, "quote_decimals": 6, "gas_units": 300_000, "max_impact": "0.001"},
     }  # fmt: skip
 
