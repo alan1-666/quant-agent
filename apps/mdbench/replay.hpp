@@ -3,8 +3,8 @@
 // 把录下来的原始帧满速喂给解析、归一化代码，量每秒多少帧、每帧多久（架构文档 §10.1）。
 //
 // 帧先全部拷进内存，读文件的时间不算在内。解析本身和线上是同一份代码，时间用帧自带的收到时间，
-// 所以同一份文件解析多少遍，得到的消息都一样；digest 就是这些消息的 sha256，线上出问题时拿同一份
-// 文件重放，摘要对得上，才说明复现的是同一件事。
+// 所以同一份文件解析多少遍，得到的消息都一样；digest 就是解析结果的
+// sha256。线上出问题时拿同一份文件重放，摘要对得上，才说明复现的是同一件事。
 
 #include <array>
 #include <cstddef>
@@ -39,6 +39,8 @@ struct Recording {
 // 按给的顺序读。跨小时的录制要从头按顺序给全：解析器和盘口都是有状态的，从中间开始接不上。
 // 文件坏了、版本不对、不是原始帧、一帧都没有，抛 std::runtime_error。
 Recording load(const std::vector<std::filesystem::path>& files);
+// 只留第一帧之后 ns 纳秒以内的，后面的扔掉。
+void keep_first(Recording& rec, std::int64_t ns);
 
 // 累加的 sha256。
 class Digest {
@@ -62,6 +64,9 @@ public:
     virtual ~Pipeline() = default;
     // 解析失败返回 false，原因放在 error。只接住「数据不对」，别的异常照样往外抛。
     virtual bool feed(const Frame& frame, std::vector<core::Msg>& out) = 0;
+    // feed 成功之后调一次，把这一帧解析出来、又不是消息的内容也算进摘要（增量深度用）。
+    // 只在算摘要的那两遍里调，量速度时不调。
+    virtual void describe(Digest&) const {}
     // 全部喂完之后调一次，把最后的状态也算进摘要（盘口用）。
     virtual void finish(Digest&) {}
     // 给人看的补充说明，一行一条。
@@ -107,6 +112,8 @@ struct MarketOptions {
     std::int64_t bars_from_ns = 0;
 };
 // 和网关里收到一帧之后做的事一样：解析，K 线过 BarSequence，再过 Staleness。
+// 有一处不一样：Hyperliquid 推送里的 K 线都没收盘，网关只拿来核对 REST 的线、不往外发；这里直接放进
+// 结果，不过 BarSequence 和 Staleness，为的是让摘要管得到它。
 // 不含定时的陈旧检查和 REST 补数，它们不是由帧触发的。
 MakePipeline market_pipeline(MarketOptions options);
 

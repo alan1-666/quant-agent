@@ -3,11 +3,14 @@
 // 两种数据：
 //   随机造的：价格随机游走，九成的变化落在离中间价 20 档以内，其余散到 1000 档
 //   RealUpdate：录下来的币安增量深度，先全部解析好，只量改盘口（含编号核对）
+//               RealChangeDistance 说明这些变化离最优价多远
 #include <benchmark/benchmark.h>
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <random>
 #include <type_traits>
 #include <vector>
@@ -156,6 +159,57 @@ template <class Book> void RealUpdate(benchmark::State& state) {
     }
     state.SetItemsProcessed(state.iterations() * r.levels);
 }
+
+// 不量快慢，只数上面那些变化落在哪：离最优价多远，有序数组要为它挪多少档。
+struct Counts {
+    std::array<std::int64_t, 4> away{};  // 前面还有不到 20、100、1000 档，1000 档以上
+    std::int64_t resized = 0, moved = 0; // 新增或删除了几档，为此一共挪了几档
+} counts;
+struct CountingBook {
+    std::array<std::vector<std::int64_t>, 2> sides; // 和 VectorBook 一样排，最优在末尾
+
+    void set(Side side, std::int64_t price, std::int64_t qty) {
+        auto& keys = sides[static_cast<std::size_t>(side)];
+        const std::int64_t key = book_key(side, price);
+        const auto at = std::ranges::lower_bound(keys, key, std::greater<>{});
+        const bool has = at != keys.end() && *at == key;
+        const std::int64_t ahead = keys.end() - at - has;
+        ++counts.away[ahead < 20 ? 0 : ahead < 100 ? 1 : ahead < 1000 ? 2 : 3];
+        if (has == (qty != 0)) // 只改数量，或者删的本来就没有
+            return;
+        ++counts.resized;
+        counts.moved += ahead;
+        if (has)
+            keys.erase(at);
+        else
+            keys.insert(at, key);
+    }
+    void clear() { sides = {}; }
+};
+void RealChangeDistance(benchmark::State& state) {
+    const Replayed& r = replayed();
+    for (auto _ : state) {
+        auto books = empty_books<CountingBook>();
+        for (std::size_t i = 0; i < r.frames.size(); ++i) {
+            if (i == r.warm)
+                counts = {};
+            apply(books, r.frames[i]);
+        }
+    }
+    const auto percent = [&](std::int64_t n) {
+        return 100.0 * static_cast<double>(n) / static_cast<double>(r.levels);
+    };
+    state.counters["changes"] = static_cast<double>(r.levels);
+    state.counters["under_20_pct"] = percent(counts.away[0]);
+    state.counters["under_100_pct"] = percent(counts.away[1]);
+    state.counters["under_1000_pct"] = percent(counts.away[2]);
+    state.counters["over_1000_pct"] = percent(counts.away[3]);
+    state.counters["resized_pct"] = percent(counts.resized);
+    state.counters["moved_per_resize"] =
+        static_cast<double>(counts.moved) /
+        static_cast<double>(std::max<std::int64_t>(counts.resized, 1));
+}
+BENCHMARK(RealChangeDistance)->Iterations(1)->Unit(benchmark::kMillisecond);
 
 // 录制结束时的真实盘口，每个品种取一次前 20 档。
 template <class Book> void RealTop20(benchmark::State& state) {

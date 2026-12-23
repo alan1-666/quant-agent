@@ -13,3 +13,5 @@ foreach(_file ${_files})
     target_compile_definitions(${_name} PRIVATE
         QUANT_MDBENCH_FIXTURES="${PROJECT_SOURCE_DIR}/apps/mdbench/test/fixtures")
 endforeach()
+# 一键脚本自己的测试：程序都换成假的，几秒钟跑完。
+add_test(NAME bench_run_script COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/run_test.sh)

@@ -70,6 +70,31 @@ std::string escaped(const std::string& symbol) {
 
 } // namespace
 
+void DepthFile::write(std::int64_t ts, std::uint32_t conn, std::string_view text) {
+    // 系统校时可能往回拨一点，那也不回头写上一个小时的文件
+    if (const std::int64_t h = std::max(ts / kHour, hour_); h != hour_) {
+        sync();
+        const auto sec = static_cast<std::time_t>(ts / kSec);
+        std::tm tm{};
+        ::gmtime_r(&sec, &tm);
+        std::array<char, 40> name{};
+        std::strftime(name.data(), name.size(), "depth-%Y%m%dT%H%M%S.rec", &tm);
+        writer_ = std::make_unique<core::RecWriter>(dir_ / name.data(), core::RecKind::Raw,
+                                                    "depth_record-1");
+        hour_ = h;
+        writer_->write_raw(ts, 0, table_);
+    }
+    writer_->write_raw(ts, conn, text);
+}
+void DepthFile::flush() {
+    if (writer_)
+        writer_->flush();
+}
+void DepthFile::sync() {
+    if (writer_)
+        writer_->sync();
+}
+
 struct DepthRecorder::Impl {
     using Applied = Books::Applied;
 
@@ -110,8 +135,7 @@ struct DepthRecorder::Impl {
     std::optional<Check> check;
     std::size_t next_check = 0;
     std::int64_t check_at = 0;
-    std::unique_ptr<core::RecWriter> writer;
-    std::int64_t hour = -1;
+    std::optional<DepthFile> file;
     DepthFrame frame;
     DepthStats stats;
     bool stopped = false;
@@ -200,6 +224,7 @@ struct DepthRecorder::Impl {
             parser.emplace(instruments);
             books.emplace(instruments, [](const auto&) { return md::VectorBook{}; });
             symbols.resize(instruments.size());
+            file.emplace(config.out, symbols_frame(instruments));
             connect();
         });
     }
@@ -246,7 +271,7 @@ struct DepthRecorder::Impl {
 
     void on_frame(const Shard& s, std::uint32_t conn, std::int64_t ts, std::string_view text) {
         ++stats.frames;
-        record(ts, s.index << 24 | (conn & 0xffffff), text);
+        file->write(ts, s.index << 24 | (conn & 0xffffff), text);
         try {
             parser->parse(text, frame);
         } catch (const DepthError& e) {
@@ -323,7 +348,7 @@ struct DepthRecorder::Impl {
         if (!body)
             return want_snapshot(i); // 重新排队。等多久由限频的桶管
         const std::string text = snapshot_frame(instruments[i].symbol, *body);
-        record(utc_now_ns(), 0, text);
+        file->write(utc_now_ns(), 0, text);
         try {
             parser->parse(text, frame);
         } catch (const DepthError& e) {
@@ -423,33 +448,12 @@ struct DepthRecorder::Impl {
         check.reset();
     }
 
-    // ---- 写文件 ----
-
-    void record(std::int64_t ts, std::uint32_t conn, std::string_view text) {
-        // 系统校时可能往回拨一点，那也不回头写上一个小时的文件
-        if (const std::int64_t h = std::max(ts / kHour, hour); h != hour || !writer) {
-            if (writer)
-                writer->sync();
-            hour = h;
-            const auto sec = static_cast<std::time_t>(ts / kSec);
-            std::tm tm{};
-            ::gmtime_r(&sec, &tm);
-            std::array<char, 40> name{};
-            std::strftime(name.data(), name.size(), "depth-%Y%m%dT%H%M%S.rec", &tm);
-            writer = std::make_unique<core::RecWriter>(config.out / name.data(), core::RecKind::Raw,
-                                                       "depth_record-1");
-            const std::string table = symbols_frame(instruments);
-            writer->write_raw(ts, 0, table);
-        }
-        writer->write_raw(ts, conn, text);
-    }
-
     void tick() {
         if (std::filesystem::space(config.out).available <
             static_cast<std::uintmax_t>(config.min_free_bytes))
             throw std::runtime_error("磁盘空间不够了，停止录制");
-        if (writer)
-            writer->flush();
+        if (file)
+            file->flush();
         const std::int64_t now = mono_now_ns();
         if (config.check_every.count() > 0 && now >= check_at) {
             check_at = now + std::chrono::nanoseconds(config.check_every).count();
@@ -473,8 +477,8 @@ struct DepthRecorder::Impl {
         http.stop();
         for (auto& s : shards)
             s->ws->stop();
-        if (writer)
-            writer->sync();
+        if (file)
+            file->sync();
     }
 };
 

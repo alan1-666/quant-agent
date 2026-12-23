@@ -46,7 +46,7 @@ std::string snapshot_frame(const std::string& symbol, std::string_view body);
 struct DepthFrame {
     enum class Kind { Update, Snapshot, Other } kind{}; // Other：订阅的应答
     std::size_t symbol{};                               // 品种表里的下标
-    std::int64_t event_ms{};                            // 增量才有
+    std::int64_t event_ms{};                            // 增量才有，没有的都是 0
     std::int64_t first_id{}, last_id{}, prev_id{};      // 快照只有 last_id
     std::vector<md::Level> bids, asks;
 
@@ -169,7 +169,8 @@ struct DepthOptions {
     Json json = Json::Simdjson;
     bool parse_only = false; // 只解析，不更新盘口。两次相减就是盘口的开销
 };
-// 品种表从第一帧读。摘要是最后全部盘口的内容。
+// 品种表从第一帧读。摘要包括每一帧解析出的编号和各档，再加上最后全部盘口的内容。只算最后的盘口不够：
+// 中间某一档解析错了，只要它后来又变过，最后就看不出来。
 MakePipeline depth_pipeline(const Recording& rec, DepthOptions options);
 
 // 合成的全市场：把录下的每个品种复制成 copies 份，改掉代码，按原来的先后交错排。

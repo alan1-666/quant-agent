@@ -13,6 +13,7 @@
 #include <nlohmann/json.hpp>
 
 #include <boost/asio/co_spawn.hpp>
+#include <boost/asio/steady_timer.hpp>
 
 #include "fake_exchange.hpp"
 #include "order_rtt.hpp"
@@ -178,6 +179,42 @@ TEST_F(OrderRttTest, FailuresAreCountedNotMeasuredAndStillCleanedUp) {
     EXPECT_FALSE(r.last_error.empty());
     EXPECT_EQ(open_orders(), 0); // 说不清楚的那张也撤了
     EXPECT_EQ(cancels, 2);       // 第一次全撤没撤掉，核对时发现，又撤了一次
+}
+
+// 应答说不清楚，单子过一会儿才真的挂上：马上全撤会漏掉它，要等到它不可能再执行了才撤。
+TEST_F(OrderRttTest, WaitsOutAnUnclearOrderBeforeTheFinalCancel) {
+    // 等的时间比 recvWindow 长，过了对方就不会再执行
+    EXPECT_GT(OrderRttConfig{}.settle, venues::binance::kRecvWindow);
+    config.rounds = 1;
+    config.warmup = 0;
+    config.settle = 200ms;
+    boost::asio::steady_timer late(io);
+    bool landed = false;
+    more = [&](const Req& r) -> std::optional<Reply> {
+        if (r.path != "/fapi/v1/order" || r.method != "POST" || exchange.placed() != 1)
+            return std::nullopt;
+        late.expires_after(150ms);
+        late.async_wait([&, id = r.get("newClientOrderId")](boost::system::error_code ec) {
+            if (ec)
+                return;
+            landed = true;
+            exchange.orders.push_back({.account = 0,
+                                       .id = 99,
+                                       .cl_id = id,
+                                       .symbol = "BTCUSDT",
+                                       .side = "BUY",
+                                       .tif = "GTX",
+                                       .reduce_only = "",
+                                       .price = 100,
+                                       .qty = 1});
+        });
+        return Reply{.status = 503, .body = R"({"code":-1000,"msg":"unknown"})"};
+    };
+    const OrderRttReport r = run();
+    ASSERT_EQ(error, "");
+    EXPECT_EQ(r.rest.failed + r.ws_api.failed, 1) << r.last_error;
+    ASSERT_TRUE(run_until([&] { return landed; }));
+    EXPECT_EQ(open_orders(), 0);
 }
 
 TEST_F(OrderRttTest, StopsAfterTooManyFailures) {

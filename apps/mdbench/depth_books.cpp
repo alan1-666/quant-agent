@@ -135,7 +135,6 @@ struct DepthParser::Impl {
     }
 
     void levels(ondemand::array rows, const Instrument& in, std::vector<md::Level>& out) {
-        out.clear();
         for (ondemand::array row : rows) {
             std::array<std::string_view, 2> cell;
             std::size_t n = 0;
@@ -191,7 +190,6 @@ struct DepthParser::Impl {
         return v.get<std::int64_t>();
     }
     static void json_levels(const json& rows, const Instrument& in, std::vector<md::Level>& out) {
-        out.clear();
         for (const json& row : rows) {
             if (row.size() != 2)
                 bad("一档不是两个数");
@@ -241,6 +239,11 @@ DepthParser::DepthParser(const std::vector<Instrument>& instruments, Json librar
 DepthParser::~DepthParser() = default;
 
 void DepthParser::parse(std::string_view frame, DepthFrame& out) {
+    // out 是反复用的：上一帧的编号和各档不能留到这一帧里来
+    out.symbol = 0;
+    out.event_ms = out.first_id = out.last_id = out.prev_id = 0;
+    out.bids.clear();
+    out.asks.clear();
     try {
         if (impl_->library == Json::Simdjson)
             impl_->with_simdjson(frame, out);
@@ -293,6 +296,19 @@ public:
         return books_.rejected() == rejected;
     }
 
+    void describe(Digest& digest) const override {
+        const std::array<std::int64_t, 8> head{static_cast<std::int64_t>(frame_.kind),
+                                               static_cast<std::int64_t>(frame_.symbol),
+                                               frame_.event_ms,
+                                               frame_.first_id,
+                                               frame_.last_id,
+                                               frame_.prev_id,
+                                               static_cast<std::int64_t>(frame_.bids.size()),
+                                               static_cast<std::int64_t>(frame_.asks.size())};
+        digest.add(head.data(), sizeof head);
+        for (const auto* side : {&frame_.bids, &frame_.asks})
+            digest.add(side->data(), side->size() * sizeof(md::Level));
+    }
     void finish(Digest& digest) override {
         std::vector<md::Level> levels;
         for (std::size_t i = 0; i < books_.size(); ++i)

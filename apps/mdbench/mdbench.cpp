@@ -3,11 +3,12 @@
 //   mdbench market --venue binance_um [--refdata data/refdata.json] [--parser simdjson|nlohmann]
 //                  [--bars-from <UTC 纳秒>] [--rounds 20] [--json] raw-…rec …
 //   mdbench depth  [--book map|vector|ladder] [--parser simdjson|nlohmann] [--parse-only]
-//                  [--clone N] [--rounds 20] [--json] depth-…rec …
+//                  [--seconds S] [--clone N] [--rounds 20] [--json] depth-…rec …
 //
 // market：trader 的 recorder 写的 raw-*.rec。--bars-from 只有 Uniswap 要，是录制时 K 线的起点：
 //         trader 启动的那一分钟减去 history_minutes。
-// depth：depth_record 写的 depth-*.rec。--clone 把每个品种复制成 N 份，当合成的全市场。
+// depth：depth_record 写的 depth-*.rec。--clone 把每个品种复制成 N 份，当合成的全市场；复制出来的
+//        全放在内存里，录制长的话用 --seconds 只取开头 S 秒。
 // 文件按时间顺序给全。退出码：0 正常，1 文件坏了或结果不可重复，2 参数不对。
 
 #include <cstddef>
@@ -125,6 +126,7 @@ int main(int argc, char** argv) {
         DepthOptions depth{.json = parser};
         std::string refdata;
         int copies = 1;
+        std::int64_t seconds = 0;
         if (mode == "market") {
             market.venue = core::venue_from(args.text("--venue", ""));
             market.bars_from_ns = args.integer("--bars-from", 0, 0, INT64_MAX);
@@ -136,6 +138,7 @@ int main(int argc, char** argv) {
                                            {"ladder", BookKind::Ladder}});
             depth.parse_only = args.flag("--parse-only");
             copies = static_cast<int>(args.integer("--clone", 1, 1, 10'000));
+            seconds = args.integer("--seconds", 0, 0, 1'000'000); // 0 = 全部
         }
         const auto files = args.rest();
         if (files.empty())
@@ -148,6 +151,8 @@ int main(int argc, char** argv) {
         }
         rec = load({files.begin(), files.end()});
         if (mode == "depth") {
+            if (seconds > 0)
+                keep_first(rec, seconds * 1'000'000'000);
             if (copies > 1)
                 rec = clone_symbols(rec, copies);
             make = depth_pipeline(rec, depth);

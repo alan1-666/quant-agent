@@ -12,7 +12,8 @@
 
 #include "quant/core/idle.hpp"
 
-// Linux 上想绑核：QUANT_BENCH_CPUS=2,3（生产方,消费方）。每个线程都要自己调一次：
+// Linux 上想绑核：QUANT_BENCH_CPUS=2,3（生产方,消费方）。只有两个线程的 X1、X2 用它，单线程的几个由
+// run.sh 用 taskset 整个绑住。每个线程都要自己调一次：
 // 新线程会继承创建它的线程的绑核，不重新绑就会和生产方挤在一个核上。
 inline void pin_if_asked(bool producer) {
     const char* cpus = std::getenv("QUANT_BENCH_CPUS");

@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <filesystem>
 #include <functional>
 #include <map>
 #include <memory>
@@ -17,6 +18,9 @@
 #include <string>
 #include <utility>
 #include <vector>
+
+#include <gtest/gtest.h>
+#include <unistd.h>
 
 #include <boost/asio/co_spawn.hpp>
 #include <boost/asio/detached.hpp>
@@ -30,6 +34,12 @@
 #include "quant/md/book.hpp"
 
 namespace quant::mdbench::test {
+
+// 临时文件放哪。名字里带进程号：同一台机器上几个构建一起跑测试时，不会互相删掉对方的文件。
+inline std::filesystem::path temp_path(const std::string& name) {
+    return std::filesystem::path(testing::TempDir()) /
+           ("mdbench-" + std::to_string(::getpid()) + "-" + name);
+}
 
 namespace asio = boost::asio;
 namespace http = boost::beast::http;
@@ -76,6 +86,8 @@ public:
     // 返回了就用它当应答。
     std::function<std::optional<Reply>(const std::string& target)> before;
     std::map<std::string, std::string> stale; // 快照固定用这一份旧的
+    // 返回 true 就不让这个网址的推送连上来。
+    std::function<bool(const std::string& target)> refuse_stream;
 
     // 随便改一档。
     void change(const std::string& name) {
@@ -118,7 +130,8 @@ public:
         b.asks.clear();
         if (send)
             for (const auto& s : sessions)
-                write(s, event.dump());
+                if (carries(s->target, name))
+                    write(s, event.dump());
     }
     std::string snapshot(const std::string& name, std::size_t limit = 1000) const {
         const Book& b = books.at(name);
@@ -143,9 +156,19 @@ public:
         for (const auto& s : sessions)
             write(s, text);
     }
-    void kill_streams() {
+    // 这条推送连接订阅了这个品种没有。
+    static bool carries(const std::string& target, const std::string& name) {
+        std::string stream = name + "@depth@100ms";
+        std::ranges::transform(stream, stream.begin(), [](char c) {
+            return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c;
+        });
+        return unescape(target).find(stream) != target.npos;
+    }
+    // 断开推送。给了品种就只断订阅了它的那几条。
+    void kill_streams(const std::string& name = "") {
         for (const auto& s : sessions)
-            s->ws.next_layer().close();
+            if (name.empty() || carries(s->target, name))
+                s->ws.next_layer().close();
     }
 
 private:
@@ -156,6 +179,8 @@ private:
             co_await http::async_read(s, buf, m, use_awaitable);
             const std::string target(m.target());
             if (websocket::is_upgrade(m)) {
+                if (refuse_stream && refuse_stream(target))
+                    co_return;
                 auto session = std::make_shared<Session>(std::move(s), target);
                 co_await session->ws.async_accept(m, use_awaitable);
                 sessions.push_back(session);

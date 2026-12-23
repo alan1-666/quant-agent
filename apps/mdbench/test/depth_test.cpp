@@ -16,6 +16,7 @@
 #include "depth_books.hpp"
 #include "depth_recorder.hpp"
 #include "fake_depth.hpp"
+#include "quant/core/clock.hpp"
 
 namespace quant::mdbench {
 namespace {
@@ -209,9 +210,14 @@ TEST(DepthReplay, EveryBookEndsUpTheSame) {
     const Report first = measure(rec, depth_pipeline(rec, {}), 1);
     EXPECT_EQ(first.failures, 0u) << first.first_error;
     EXPECT_NE(first.notes[0].find("最后同步着的 3 个"), std::string::npos) << first.notes[0];
+    // 写死在这里：换个平台、改了解析，都看得出来
+    EXPECT_EQ(first.digest, "f46cdadf3615a7ee4270a880309e6c736216fa79bce589cee3187ee4f8554f38");
     for (const BookKind book : {BookKind::Map, BookKind::Ladder})
         EXPECT_EQ(measure(rec, depth_pipeline(rec, {.book = book}), 1).digest, first.digest);
     EXPECT_EQ(measure(rec, depth_pipeline(rec, {.json = Json::Nlohmann}), 1).digest, first.digest);
+    for (const Json json : {Json::Simdjson, Json::Nlohmann})
+        EXPECT_EQ(measure(rec, depth_pipeline(rec, {.json = json, .parse_only = true}), 1).digest,
+                  "c27e298fd333568659dc618525fc7a55fd2567aa82d635d46f851d335fae057b");
 
     const Recording many = clone_symbols(rec, 5);
     EXPECT_EQ(many.frames.size(), 1 + 5 * (rec.frames.size() - 1));
@@ -221,14 +227,110 @@ TEST(DepthReplay, EveryBookEndsUpTheSame) {
     EXPECT_THROW(clone_symbols(rec, 0), std::invalid_argument);
 }
 
+// 摘要要管得住每一帧：改掉中间一档，后来这一档又变过，最后的盘口一样，摘要也要不同。
+TEST(DepthReplay, TheDigestCoversEveryFrameNotJustTheFinalBooks) {
+    const std::string table = R"({"symbols":[["AAAUSDT",2,3,1],["BBBUSDT",2,3,1]]})";
+    const std::string snapshot =
+        R"({"snapshot":"AAAUSDT","data":{"lastUpdateId":3,"bids":[["1.50","2"]],"asks":[["3.00","4"]]}})";
+    const auto recording = [&](const char* middle, int prev = 5) {
+        Recording rec;
+        for (const std::string& text :
+             {table, update("AAAUSDT", 1, 5, 0), snapshot, update("AAAUSDT", 6, 7, prev, middle),
+              update("AAAUSDT", 8, 9, 7, R"([["1.40","0"]])"), std::string(R"({"result":null})")}) {
+            auto& block = rec.storage.emplace_back(std::make_unique<char[]>(text.size()));
+            std::ranges::copy(text, block.get());
+            rec.frames.push_back({.recv_ts = 1, .conn = 1, .bytes = {block.get(), text.size()}});
+        }
+        return rec;
+    };
+    const auto digest = [](const Recording& rec, DepthOptions o) {
+        const Report r = measure(rec, depth_pipeline(rec, o), 1);
+        EXPECT_EQ(r.failures, 0u) << r.first_error;
+        return r.digest;
+    };
+    for (const bool parse_only : {false, true}) {
+        const DepthOptions o{.parse_only = parse_only};
+        const std::string good = digest(recording(R"([["1.40","1.282"]])"), o);
+        EXPECT_NE(good, digest(recording(R"([["1.40","9.282"]])"), o)); // 数量不同
+        EXPECT_NE(good, digest(recording("[]"), o));                    // 少了一档
+        Recording fewer = recording(R"([["1.40","1.282"]])");
+        fewer.frames.pop_back(); // 少了一帧，而且是不碰盘口的那种
+        EXPECT_NE(good, digest(fewer, o));
+        for (const Json json : {Json::Simdjson, Json::Nlohmann})
+            EXPECT_EQ(good, digest(recording(R"([["1.40","1.282"]])"),
+                                   {.json = json, .parse_only = parse_only}));
+    }
+    // 编号也算：只解析时不核对编号，只能靠摘要看出来
+    EXPECT_NE(digest(recording("[]"), {.parse_only = true}),
+              digest(recording("[]", 4), {.parse_only = true}));
+}
+
+TEST(DepthReplay, KeepsOnlyTheFirstSeconds) {
+    Recording rec = load({fs::path(QUANT_MDBENCH_FIXTURES) / "depth.rec"});
+    const std::size_t all = rec.frames.size();
+    const std::int64_t begin = rec.frames[0].recv_ts;
+    keep_first(rec, INT64_MAX / 2 - begin);
+    EXPECT_EQ(rec.frames.size(), all);
+    keep_first(rec, 2'000'000'000);
+    EXPECT_GT(rec.frames.size(), 1u);
+    EXPECT_LT(rec.frames.size(), all);
+    EXPECT_LE(rec.frames.back().recv_ts, begin + 2'000'000'000);
+    std::size_t bytes = 0;
+    for (const Frame& f : rec.frames)
+        bytes += f.bytes.size();
+    EXPECT_EQ(rec.bytes, bytes);
+}
+
+// ---- 录制文件 ----
+
+TEST(DepthFile, StartsANewFileEveryHourAndNeverGoesBack) {
+    const fs::path dir = test::temp_path("depth-file");
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+    const std::string table = symbols_frame(two());
+    constexpr std::int64_t kSec = 1'000'000'000, kHour = 3600 * kSec;
+    constexpr std::int64_t kStart = 1'798'070'400 * kSec; // 2026-12-24 00:00:00 UTC
+    {
+        DepthFile f(dir, table);
+        f.write(kStart + 5 * kSec, 1, "a");
+        f.write(kStart + kHour - 1, 1, "b");
+        f.write(kStart + kHour, 1, "c");
+        f.write(kStart + kHour - kSec, 1, "d"); // 校时往回拨了一点，不回头写上一个文件
+        f.write(kStart + 3 * kHour + 7 * kSec, 1, "e");
+        f.sync();
+    }
+    std::vector<fs::path> files{fs::directory_iterator(dir), {}};
+    std::ranges::sort(files);
+    std::vector<std::string> names;
+    for (const auto& f : files)
+        names.push_back(f.filename());
+    EXPECT_EQ(names,
+              (std::vector<std::string>{"depth-20261224T000005.rec", "depth-20261224T010000.rec",
+                                        "depth-20261224T030007.rec"}));
+    // 每个文件开头都有品种表，单独一个文件也看得懂是哪些品种、小数位是多少
+    std::vector<std::string> frames;
+    for (const Frame& f : load(files).frames)
+        frames.emplace_back(f.bytes);
+    EXPECT_EQ(frames, (std::vector<std::string>{table, "a", "b", table, "c", "d", table, "e"}));
+    fs::remove_all(dir);
+}
+
+TEST(DepthFile, FilesFromDifferentRecordingsCannotBeMixed) {
+    const std::string one = symbols_frame(two());
+    const std::string other = R"({"symbols":[["AAAUSDT",2,3,1],["CCCUSDT",2,3,1]]})";
+    Recording rec;
+    rec.frames = {{.recv_ts = 1, .conn = 0, .bytes = one}, {.recv_ts = 2, .conn = 0, .bytes = one}};
+    EXPECT_NO_THROW(depth_pipeline(rec, {}));
+    rec.frames[1].bytes = other;
+    EXPECT_THROW(depth_pipeline(rec, {}), DepthError);
+}
+
 // ---- 联网部分，对着本机的假服务 ----
 
 class DepthRecorderTest : public net::test::NetTest {
 protected:
     void SetUp() override {
-        dir = fs::path(testing::TempDir()) /
-              (std::string("mdbench-") +
-               testing::UnitTest::GetInstance()->current_test_info()->name());
+        dir = test::temp_path(testing::UnitTest::GetInstance()->current_test_info()->name());
         fs::remove_all(dir);
         fs::create_directories(dir);
     }
@@ -267,7 +369,8 @@ protected:
         return recorder->books() && recorder->stats().usable == server->books.size();
     }
     // 让推送的都到达，然后逐档比录制程序的盘口和假服务的真盘口。
-    void expect_books_match() {
+    // usable：该有多少个品种是同步着的，默认全部。只比这些。
+    void expect_books_match(std::optional<std::size_t> usable = {}) {
         for (auto& [name, b] : server->books)
             server->push(name);
         ASSERT_TRUE(run_until([&] {
@@ -277,10 +380,12 @@ protected:
                     return false;
             return true;
         }));
+        ASSERT_EQ(recorder->stats().usable, usable.value_or(server->books.size()));
         for (std::size_t i = 0; i < recorder->instruments().size(); ++i) {
             const auto& real = server->books.at(recorder->instruments()[i].symbol).levels;
             const auto& mine = recorder->books()->book(i);
-            ASSERT_TRUE(recorder->books()->usable(i));
+            if (!recorder->books()->usable(i))
+                continue;
             for (const auto side : {Side::Buy, Side::Sell}) {
                 std::vector<md::Level> a, b;
                 real.top(side, 1000, a);
@@ -403,6 +508,123 @@ TEST_F(DepthRecorderTest, SnapshotsQueueUpBehindTheWeightLimit) {
     EXPECT_GE(std::chrono::steady_clock::now() - begin, 450ms);
     EXPECT_EQ(server->count("limit=1000"), 2u);
     EXPECT_EQ(recorder->stats().waiting, 2u);
+    expect_books_match(2);
+}
+
+// 同一个 IP 上别的程序也在用权重。自己的桶还满着，应答里说快用完了，这一分钟里就不能再要快照。
+TEST_F(DepthRecorderTest, WeightUsedByOthersHoldsSnapshotsUntilTheWindowEnds) {
+    start({"AAAUSDT"});
+    server->used_weight = 2'394; // 品种信息再加 1，剩 5，一份快照要 20
+    // 币安按整分钟重置，程序里多算了 1 秒
+    const auto window = [] { return (core::utc_now_ns() - 1'000'000'000) / 60'000'000'000; };
+    std::int64_t told = 0, asked = 0;
+    server->before = [&](const std::string& target) -> std::optional<FakeDepth::Reply> {
+        (target.find("depth") == target.npos ? told : asked) = window();
+        return std::nullopt;
+    };
+    record();
+    ASSERT_TRUE(trade_until([&] { return asked != 0 || recorder->stats().frames > 100; }));
+    // 一般到这里一份都没要过。正好跨过整分钟的话可以要，但只能在新的一分钟里
+    EXPECT_TRUE(asked == 0 || asked > told);
+    EXPECT_EQ(recorder->stats().waiting + server->count("limit=1000"), 1u);
+}
+
+// 排队的品种只留最新的一条增量。看不见它存了几条，但快照要是比这一条还旧，就该接不上；
+// 全都存着的话，反而接得上。
+TEST_F(DepthRecorderTest, ASymbolFarBackInTheQueueKeepsOnlyItsLatestUpdate) {
+    // 前 12 个在一条连接上先排好队，最后一个前面就超过了 8 个，还轮不到它开始攒
+    std::vector<std::string> names;
+    for (char c = 'A'; c <= 'M'; ++c)
+        names.push_back(std::string(3, c) + "USDT");
+    const std::string last = names.back();
+    start(names);
+    config.streams_per_connection = 12;
+    server->refuse_stream = [&](const std::string& target) {
+        return FakeDepth::carries(target, last);
+    };
+    record();
+    ASSERT_TRUE(run_until([&] { return recorder->stats().waiting >= 11; }));
+    server->refuse_stream = nullptr;
+    const auto seen = [&] { return recorder->books()->last_id(12); };
+    ASSERT_TRUE(trade_until([&] { return seen() > 0; }));
+    server->stale[last] = server->snapshot(last);
+    const std::int64_t from = server->books.at(last).last_id;
+    ASSERT_TRUE(trade_until([&] { return seen() > from; }));
+    // 前面 12 个断线，不用排了，马上轮到它
+    server->refuse_stream = [&](const std::string& target) {
+        return !FakeDepth::carries(target, last);
+    };
+    server->kill_streams(names.front());
+    ASSERT_TRUE(trade_until(
+        [&] { return recorder->stats().snapshots_failed > 0 || recorder->books()->usable(12); }));
+    EXPECT_FALSE(recorder->books()->usable(12));
+    server->stale.clear();
+    ASSERT_TRUE(trade_until([&] { return recorder->books()->usable(12); }));
+}
+
+// 推送断着的品种，取了快照也接不上，白花权重：跳过它，让后面的先来。
+TEST_F(DepthRecorderTest, SymbolsWhoseStreamIsDownDoNotSpendWeight) {
+    start({"AAAUSDT", "BBBUSDT", "CCCUSDT", "DDDUSDT"});
+    config.streams_per_connection = 2;
+    config.weight_per_minute = 2'400;
+    // 不管哪条连接先连上，第一份快照要的都是它的前一个品种，后一个排在下一位。
+    // 这时把这条连接断掉，不让它连回来
+    std::string first;
+    server->before = [&](const std::string& target) -> std::optional<FakeDepth::Reply> {
+        if (first.empty() && target.find("limit=1000") != target.npos) {
+            const std::size_t from = target.find("symbol=") + 7;
+            first = target.substr(from, target.find('&') - from);
+            server->kill_streams(first);
+            server->refuse_stream = [&](const std::string& t) {
+                return FakeDepth::carries(t, first);
+            };
+        }
+        return std::nullopt;
+    };
+    record();
+    // 另一条连接上的先对上了，断着的那个还一次都没去要过
+    ASSERT_TRUE(trade_until([&] {
+        const std::size_t other = first == "AAAUSDT" ? 2 : 0;
+        const auto* b = recorder->books();
+        return !first.empty() && (b->usable(other) || b->usable(other + 1));
+    }));
+    ASSERT_TRUE(first == "AAAUSDT" || first == "CCCUSDT") << first;
+    EXPECT_EQ(server->count(first == "AAAUSDT" ? "BBBUSDT&limit=1000" : "DDDUSDT&limit=1000"), 0u);
+    server->refuse_stream = nullptr;
+    ASSERT_TRUE(trade_until([&] { return all_usable(); }));
+    expect_books_match();
+}
+
+// REST 回 500 之类：歇一秒再来，不能一直撞，也不能就此停住。
+TEST_F(DepthRecorderTest, ServerErrorsWaitASecondAndTryAgain) {
+    using Clock = std::chrono::steady_clock;
+    start({"AAAUSDT"});
+    std::vector<Clock::time_point> info, depth;
+    server->before = [&](const std::string& target) -> std::optional<FakeDepth::Reply> {
+        auto& times = target.find("depth") == target.npos ? info : depth;
+        times.push_back(Clock::now());
+        if (times.size() == 1) // 品种信息和快照，第一次都不行
+            return FakeDepth::Reply{.status = 500};
+        return std::nullopt;
+    };
+    record();
+    ASSERT_TRUE(trade_until([&] { return all_usable(); }));
+    ASSERT_EQ(info.size(), 2u);
+    ASSERT_EQ(depth.size(), 2u);
+    EXPECT_GE(info[1] - info[0], 1s);
+    EXPECT_GE(depth[1] - depth[0], 1s);
+    EXPECT_EQ(recorder->stats().limited, 0u);
+    expect_books_match();
+}
+
+// 磁盘每秒看一次，不是只在开始时看。用「目录没了」代替「满了」：两种都是在同一处看出来的。
+TEST_F(DepthRecorderTest, TheDiskIsStillCheckedWhileRecording) {
+    start({"AAAUSDT"});
+    config.check_every = 5ms; // 顺带让每秒一次的检查也快起来
+    record();
+    ASSERT_TRUE(trade_until([&] { return all_usable(); }));
+    fs::remove_all(dir); // 文件还开着，照样写得进去
+    EXPECT_NE(run_until_throw(), "");
 }
 
 TEST_F(DepthRecorderTest, ReconnectKeepsTheBookWhenNothingWasMissed) {
@@ -448,6 +670,7 @@ TEST_F(DepthRecorderTest, TooManyRequestsWaitsAndBannedStops) {
     EXPECT_GE(std::chrono::steady_clock::now() - begin, 1s);
     EXPECT_EQ(recorder->stats().limited, 1u);
     EXPECT_EQ(server->count("limit=1000"), 2u);
+    expect_books_match();
 
     server->before = [](const std::string&) {
         return FakeDepth::Reply{.status = 418, .headers = {{"Retry-After", "120"}}};
@@ -466,7 +689,7 @@ TEST_F(DepthRecorderTest, ChecksAgainstRestSpotAWrongBook) {
     ASSERT_TRUE(trade_until([&] { return recorder->stats().checks_ok >= 5; }));
     EXPECT_EQ(recorder->stats().checks_bad, 0u);
     EXPECT_GT(recorder->stats().checked_levels, 50u);
-    // 核对用的快照里改掉一档的数量，要能看出来
+    // 让两边差一档。改的是 REST 那边：本地的盘口从外面改不到，对核对来说哪边错都一样
     server->before = [&](const std::string& target) -> std::optional<FakeDepth::Reply> {
         if (!target.ends_with("limit=10"))
             return std::nullopt;

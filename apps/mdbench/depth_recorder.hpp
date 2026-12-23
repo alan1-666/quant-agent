@@ -18,12 +18,15 @@
 #include <filesystem>
 #include <memory>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/ssl/context.hpp>
 
 #include "depth_books.hpp"
+#include "quant/core/recfile.hpp"
 #include "quant/net/endpoint.hpp"
 #include "quant/net/ws_client.hpp"
 
@@ -54,6 +57,22 @@ struct DepthStats {
     // 核对：一致、不一致、没法比（快照比手里最早的样子还旧）。levels 是一共比过多少档
     std::uint64_t checks_ok{}, checks_bad{}, checks_skipped{}, checked_levels{};
     std::string last_problem{}; // 最近一次出的问题
+};
+
+// 录制文件：每小时一个，开头先写一份品种表。小时按收到时间算（UTC）。写不进去就抛异常。
+class DepthFile {
+public:
+    DepthFile(std::filesystem::path dir, std::string symbols_frame)
+        : dir_(std::move(dir)), table_(std::move(symbols_frame)) {}
+    void write(std::int64_t ts, std::uint32_t conn, std::string_view text);
+    void flush();
+    void sync();
+
+private:
+    std::filesystem::path dir_;
+    std::string table_;
+    std::unique_ptr<core::RecWriter> writer_;
+    std::int64_t hour_ = -1;
 };
 
 class DepthRecorder {

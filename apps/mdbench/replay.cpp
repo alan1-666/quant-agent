@@ -53,6 +53,16 @@ Recording load(const std::vector<std::filesystem::path>& files) {
     return rec;
 }
 
+void keep_first(Recording& rec, std::int64_t ns) {
+    const std::int64_t end = rec.frames.at(0).recv_ts + ns;
+    rec.frames.erase(
+        std::ranges::find_if(rec.frames, [&](const Frame& f) { return f.recv_ts > end; }),
+        rec.frames.end());
+    rec.bytes = 0;
+    for (const Frame& f : rec.frames)
+        rec.bytes += f.bytes.size();
+}
+
 // ---- 摘要 ----
 
 struct Digest::Impl {
@@ -109,7 +119,9 @@ std::string digest_pass(const Recording& rec, Pipeline& p, Report* report) {
     std::vector<Msg> out;
     for (std::size_t i = 0; i < rec.frames.size(); ++i) {
         out.clear();
-        if (!p.feed(rec.frames[i], out)) {
+        if (p.feed(rec.frames[i], out)) {
+            p.describe(digest);
+        } else {
             digest.add("bad", 3); // 哪几帧失败也是结果的一部分
             if (report && report->failures++ == 0)
                 report->first_error = "第 " + std::to_string(i + 1) + " 帧：" + p.error;
@@ -299,8 +311,8 @@ public:
             error = e.what();
             return false;
         }
-        // 推送里的 K 线都还没收盘，线上不直接交给策略（收盘的线来自 REST），
-        // 所以不过 BarSequence；仍然放进结果里，摘要才管得到它
+        // 推送里的 K 线都还没收盘，线上只拿来核对，不往外发（收盘的线来自 REST），
+        // 所以不过 BarSequence 和陈旧检测；仍然放进结果里，摘要才管得到它
         if (m.kind == Kind::Bbo)
             bbo(std::get<core::Bbo>(m.msg), out);
         else if (m.kind == Kind::Funding || m.kind == Kind::Candle)

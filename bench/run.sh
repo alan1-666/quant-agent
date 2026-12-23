@@ -1,13 +1,19 @@
 #!/bin/bash
 # 把 docs/perf 里 X1–X4 的基准全跑一遍，出一份 Markdown 表格。在 Linux 上跑出来的才作数。
 #
-#   bench/run.sh [输出目录]          默认 build/bench-results，约 5 分钟
+#   bench/run.sh [输出目录]          默认 build/bench-results，约 8 分钟
 #
 # 可以设：
-#   QUANT_BENCH_CPUS=2,3   两个线程各绑在哪个核（只有 Linux 有）。选两个不同的物理核
+#   CXX=clang++            用哪个编译器，默认 clang++。换编译器要先删掉 build/release
+#   QUANT_BENCH_CPUS=2,3   绑核（只有 Linux 有）。X1、X2 的两个线程各绑一个，其余单线程的都绑在后一个上。
+#                          选两个不同的物理核
 #   QUANT_BENCH_DIR=<目录>  换成自己录的大文件，文件名见 bench/common.hpp；默认用仓库里的小夹具
 #   QUANT_BENCH_BARS_FROM   换了文件时，Uniswap 那份录制的 K 线起点（UTC 纳秒，整分钟）
 #   QUANT_BENCH_REPEAT=3    每个基准重复几次，表里给中位数和最小、最大
+#
+# 合成全市场那一行用录制的开头 30 秒，把品种复制到 834 个左右（2026-12-24 正在交易的永续就是这么多）。
+# 仓库里的夹具只有几秒，装快照占了大半，看不出增量的吞吐。要看吞吐，先用 depth_record 录几分钟，
+# 再用 QUANT_BENCH_DIR 指过去。
 #
 # 这个脚本不改系统设置，只把现在的设置写进结果。想要稳的数字，先自己做这几件（要 root，重启后失效）：
 #   关频率调节   cpupower frequency-set -g performance
@@ -20,10 +26,22 @@ out=$(mkdir -p "${1:-build/bench-results}" && cd "${1:-build/bench-results}" && 
 dir=${QUANT_BENCH_DIR:-apps/mdbench/test/fixtures}
 repeat=${QUANT_BENCH_REPEAT:-3}
 
-cmake --preset release >/dev/null 2>&1
-cmake --build --preset release --target spsc_bench idle_bench book_bench json_bench mdbench | tail -1
+export CXX=${CXX:-clang++}
+# 平时不刷屏，出错就把整份输出打出来：第一次在新机器上跑，多半停在这里
+if ! { cmake --preset release &&
+    cmake --build --preset release --target spsc_bench idle_bench book_bench json_bench mdbench; } \
+    >"$out/build.log" 2>&1; then
+    cat "$out/build.log" >&2
+    exit 1
+fi
 bin=build/release
 cxx=$(sed -n 's/^CMAKE_CXX_COMPILER:[A-Z]*=//p' $bin/CMakeCache.txt)
+
+# X1、X2 自己把两个线程分开绑。其余的都是单线程，整个绑到一个核上：
+# 用 isolcpus 空出来的核，不主动绑就永远轮不到
+pin=()
+[ "$(uname)" = Linux ] && [ -n "${QUANT_BENCH_CPUS:-}" ] && pin=(taskset -c "${QUANT_BENCH_CPUS#*,}")
+one_core() { ${pin[@]+"${pin[@]}"} "$@"; }
 
 {
     echo "日期：$(date -u +%Y-%m-%dT%H:%MZ)"
@@ -44,18 +62,18 @@ cxx=$(sed -n 's/^CMAKE_CXX_COMPILER:[A-Z]*=//p' $bin/CMakeCache.txt)
 
 for b in spsc idle book json; do
     echo "== $b" >&2
-    # idle 每次要一分多钟，而且一次里面样本已经够多，只跑一遍
-    n=$repeat; [ $b = idle ] && n=1
-    $bin/bench/${b}_bench --benchmark_repetitions="$n" --benchmark_report_aggregates_only=false \
+    run=one_core; case $b in spsc | idle) run= ;; esac
+    $run $bin/bench/${b}_bench --benchmark_repetitions="$repeat" \
+        --benchmark_report_aggregates_only=false \
         --benchmark_out="$out/$b.json" --benchmark_out_format=json >/dev/null
 done
 
 echo "== mdbench" >&2
-m="$bin/apps/mdbench/mdbench"
+m="one_core $bin/apps/mdbench/mdbench"
 market() { # 场所 解析库
     extra=()
     [ "$1" = uniswap_v3_arb ] && extra=(--bars-from "${QUANT_BENCH_BARS_FROM:-1798049640000000000}")
-    "$m" market --venue "$1" --refdata "$dir/refdata.json" --parser "$2" ${extra[@]+"${extra[@]}"} \
+    $m market --venue "$1" --refdata "$dir/refdata.json" --parser "$2" ${extra[@]+"${extra[@]}"} \
         --json "$dir/$1.rec" >"$out/mdbench-$1-$2.json"
 }
 market binance_um simdjson
@@ -63,9 +81,19 @@ market binance_um nlohmann
 market hyperliquid simdjson
 market hyperliquid nlohmann
 market uniswap_v3_arb simdjson
-for book in map vector ladder; do "$m" depth --book $book --json "$dir/depth.rec" >"$out/mdbench-depth-$book.json"; done
-"$m" depth --parse-only --json "$dir/depth.rec" >"$out/mdbench-depth-只解析.json"
-"$m" depth --parse-only --parser nlohmann --json "$dir/depth.rec" >"$out/mdbench-depth-只解析-nlohmann.json"
+for book in map vector ladder; do $m depth --book $book --json "$dir/depth.rec" >"$out/mdbench-depth-$book.json"; done
+$m depth --parse-only --json "$dir/depth.rec" >"$out/mdbench-depth-只解析.json"
+$m depth --parse-only --parser nlohmann --json "$dir/depth.rec" >"$out/mdbench-depth-只解析-nlohmann.json"
+# 合成的全市场。同一段录制不复制也跑一遍，两边差的才是品种多了的影响。
+# 按下标的盘口不跑：八百多个品种要占十几 GB，见 docs/perf/x3-book.md
+symbols=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["notes"][0].split()[0])' \
+    "$out/mdbench-depth-map.json")
+for copies in 1 $((834 / symbols)); do
+    name="$out/mdbench-全市场-$((symbols * copies))个品种"
+    synthetic="$m depth --seconds 30 --clone $copies --rounds 5 --json"
+    for book in map vector; do $synthetic --book $book "$dir/depth.rec" >"$name-$book.json"; done
+    $synthetic --parse-only "$dir/depth.rec" >"$name-只解析.json"
+done
 
 echo "结束时的负载：$(uptime | sed 's/.*load average[s]*: //')" | tee -a "$out/env.txt"
 

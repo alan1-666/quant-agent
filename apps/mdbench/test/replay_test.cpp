@@ -3,6 +3,7 @@
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -11,8 +12,12 @@
 
 #include <gtest/gtest.h>
 
+#include "fake_depth.hpp"
+#include "json_parsers.hpp"
 #include "quant/core/recfile.hpp"
 #include "quant/core/refdata.hpp"
+#include "quant/venues/binance/parser.hpp"
+#include "quant/venues/hyperliquid/parse.hpp"
 #include "replay.hpp"
 
 namespace quant::mdbench {
@@ -47,10 +52,7 @@ std::string digest_of(const std::vector<core::Msg>& msgs) {
 
 struct TempFile {
     fs::path path;
-    explicit TempFile(const char* name)
-        : path(fs::path(testing::TempDir()) / (std::string("mdbench-") + name)) {
-        fs::remove(path);
-    }
+    explicit TempFile(const char* name) : path(test::temp_path(name)) { fs::remove(path); }
     ~TempFile() { fs::remove(path); }
     TempFile(const TempFile&) = delete;
     TempFile& operator=(const TempFile&) = delete;
@@ -73,6 +75,10 @@ TEST(Replay, FixturesGiveTheSameMessagesEveryTime) {
                   "0676dc680b42c5247fd460c428fb33001525c8ce08b80fb42f326e604b04f91f"},
          }) {
         SCOPED_TRACE(c.file);
+        if (c.venue != core::Venue::UniswapV3Arb) { // 两种 JSON 库走完整条路，摘要也一样
+            const auto other = market_pipeline(options(c.venue, Json::Nlohmann));
+            EXPECT_EQ(measure(fixture(c.file), other, 1).digest, c.digest);
+        }
         const Report r = measure(fixture(c.file), market_pipeline(options(c.venue)), 2);
         EXPECT_EQ(r.frames, c.frames);
         EXPECT_EQ(r.messages, c.messages);
@@ -85,25 +91,63 @@ TEST(Replay, FixturesGiveTheSameMessagesEveryTime) {
     }
 }
 
-// X4 的前提：两种 JSON 库对同一帧给出的消息逐字节相同。
-TEST(Replay, BothJsonLibrariesAgreeOnEveryFrame) {
-    for (const auto& [venue, file] : {std::pair{core::Venue::BinanceUm, "binance_um.rec"},
-                                      std::pair{core::Venue::Hyperliquid, "hyperliquid.rec"}}) {
-        const Recording rec = fixture(file);
-        const auto a = market_pipeline(options(venue))();
-        const auto b = market_pipeline(options(venue, Json::Nlohmann))();
-        std::vector<core::Msg> x, y;
-        std::size_t messages = 0;
-        for (std::size_t i = 0; i < rec.frames.size(); ++i) {
-            x.clear();
-            y.clear();
-            ASSERT_TRUE(a->feed(rec.frames[i], x)) << a->error;
-            ASSERT_TRUE(b->feed(rec.frames[i], y)) << b->error;
-            ASSERT_EQ(digest_of(x), digest_of(y)) << file << " 第 " << i << " 帧";
-            messages += x.size();
+// X4 的前提：两种 JSON
+// 库对同一帧给出的结果逐字段相同。比的是解析器直接的返回值，不是过完整条路的消息：
+// 有些字段不进消息，线上却要用（比如 Hyperliquid 的出块时间、确认的是哪个订阅）。
+TEST(Replay, BothBinanceParsersReturnTheSame) {
+    const MarketOptions o = options(core::Venue::BinanceUm);
+    venues::binance::FrameParser a(o.instruments);
+    const NlohmannBinance b(o.instruments);
+    const auto same = [&](std::string_view text) {
+        core::Msg x, y;
+        const bool some = a.parse(text, 7, x);
+        EXPECT_EQ(some, b.parse(text, 7, y)) << text;
+        EXPECT_EQ(digest_of({x}), digest_of({y})) << text;
+        return some;
+    };
+    const std::string open = R"("x":false)";
+    std::size_t messages = 0, unclosed = 0;
+    const Recording rec = fixture("binance_um.rec");
+    for (const Frame& f : rec.frames) {
+        messages += same(f.bytes);
+        // 没收盘的 K 线两边都只说「没有消息」，看不出价格解得对不对。改成收盘的再比一遍
+        std::string text(f.bytes);
+        if (const std::size_t at = text.find(open); at != text.npos) {
+            EXPECT_TRUE(same(text.replace(at, open.size(), R"("x":true)"))) << text;
+            ++unclosed;
         }
-        EXPECT_GT(messages, rec.frames.size() / 2);
     }
+    EXPECT_GT(messages, rec.frames.size() / 2);
+    EXPECT_GT(unclosed, 0u);
+    EXPECT_FALSE(same(R"({"result":null,"id":1})"));
+}
+
+TEST(Replay, BothHyperliquidParsersReturnTheSame) {
+    using venues::hyperliquid::MarketFrame;
+    using Kind = MarketFrame::Kind;
+    const MarketOptions o = options(core::Venue::Hyperliquid);
+    venues::hyperliquid::MarketParser a(o.instruments);
+    const NlohmannHyperliquid b(o.instruments);
+    std::set<Kind> kinds;
+    const auto same = [&](std::string_view text) {
+        const MarketFrame x = a.parse(7, text), y = b.parse(7, text);
+        EXPECT_EQ(x.kind, y.kind) << text;
+        EXPECT_EQ(digest_of({x.msg}), digest_of({y.msg})) << text;
+        EXPECT_EQ(x.exch_ms, y.exch_ms) << text;
+        EXPECT_EQ(x.channel, y.channel) << text;
+        EXPECT_EQ(x.error, y.error) << text;
+        kinds.insert(x.kind);
+    };
+    const Recording rec = fixture("hyperliquid.rec");
+    for (const Frame& f : rec.frames)
+        same(f.bytes);
+    // 夹具里没有的几种
+    same(R"({"channel":"pong"})");
+    same(R"({"channel":"error","data":"Invalid subscription"})");
+    same(
+        R"({"channel":"bbo","data":{"coin":"BTC","time":5,"bbo":[null,{"px":"2.0","sz":"1","n":1}]}})");
+    EXPECT_EQ(kinds, (std::set{Kind::Bbo, Kind::Funding, Kind::Candle, Kind::Ack, Kind::Pong,
+                               Kind::Empty, Kind::Error}));
 }
 
 // 不对的帧两边都要认出来，不能一边放过一边报错，否则比的就不是同一件事。
