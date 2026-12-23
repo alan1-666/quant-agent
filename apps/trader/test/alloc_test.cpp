@@ -1,9 +1,15 @@
 // 核心线程的热路径不许向系统要内存（路线图 X5，docs/perf/x5-zero-alloc.md）。
 //
-// 换掉全局 operator new，只数核心线程的。整个交易进程照常跑：假行情、真的 .wasm、模拟账户，
+// 换掉全局 operator new（和 asio 用的
+// aligned_alloc），只数核心线程的。整个交易进程照常跑：假行情、真的 .wasm、模拟账户，
 // 每分钟换一次仓。先热身，让各个容器长到够用；之后「行情 → 决定 → 出命令 → 回报」一次都不许分配。
 
 #include "world.hpp"
+
+#include "quant/evm/keccak.hpp"
+#include "quant/venues/binance/gateway.hpp"
+#include "quant/venues/hyperliquid/gateway.hpp"
+#include "quant/venues/uniswap_v3/gateway.hpp"
 
 #include <atomic>
 #include <cstdlib>
@@ -70,6 +76,10 @@ void* operator new(std::size_t n) {
 }
 void* operator new(std::size_t n, std::align_val_t align) {
     return take(n, align);
+}
+// asio 的 post 绕过 operator new，直接调这个
+extern "C" void* aligned_alloc(std::size_t align, std::size_t n) {
+    return take(n, std::align_val_t{align});
 }
 void operator delete(void* p) noexcept {
     std::free(p);
@@ -152,4 +162,74 @@ TEST(HotPath, CoreThreadDoesNotAllocateAfterWarmUp) {
         std::fflush(stdout);
         ::backtrace_symbols_fd(g_sites[i].frames + 1, g_sites[i].n - 1, 1);
     }
+}
+
+// 上面那条接的是假网关。三家真网关「收下命令、转给 io 线程」也是核心线程做的，单独量。
+// 地址指向本机一个关着的端口：连不上，但命令照样要送到 io 线程。
+TEST(HotPath, HandingACommandToARealGatewayDoesNotAllocate) {
+    struct Quiet final : venues::EventSink {
+        void on_event(const core::Msg&) override {}
+    } sink;
+    World w;
+    const net::Endpoint nowhere{.host = "127.0.0.1", .port = 1, .tls = false};
+    const auto key = evm::keccak256("quant-trader-alloc-test"); // 没有对应任何真钱包
+    const auto market = [&](core::Venue venue) {
+        core::Instrument i{.id = 1, .symbol = "XUSDT", .price_exp = 2, .qty_exp = 4};
+        i.venue = core::to_string(venue);
+        i.tick = i.lot = 1;
+        if (venue == core::Venue::UniswapV3Arb) {
+            i.kind = core::Kind::Spot;
+            i.taker_fee = 50'000;
+            i.pool = {.base_decimals = 18,
+                      .quote_decimals = 6,
+                      .gas_units = 200'000,
+                      .max_impact = 500'000};
+        }
+        return venues::MarketConfig{
+            .instruments = {i}, .bars_from_ns = (core::utc_now_ns() / kMinuteNs - 10) * kMinuteNs};
+    };
+    std::vector<std::unique_ptr<venues::Gateway>> gateways;
+    gateways.push_back(venues::binance::make_gateway(
+        {.market = market(core::Venue::BinanceUm),
+         .rest = nowhere,
+         .stream = nowhere,
+         .ws_api = nowhere,
+         .accounts = {{.account_id = 1, .credentials = {"k", "s"}, .leverage = 1}}}));
+    std::vector<venues::hyperliquid::Account> wallet; // 只能移动，不能写在花括号里
+    wallet.push_back({.account_id = 1,
+                      .api_key = evm::PrivateKey(key.be),
+                      .master = evm::Address::parse("0x" + std::string(40, '1')),
+                      .leverage = 1});
+    gateways.push_back(
+        venues::hyperliquid::make_gateway({.market = market(core::Venue::Hyperliquid),
+                                           .client = {.api = nowhere, .mainnet = false},
+                                           .accounts = std::move(wallet),
+                                           .log = [](std::string_view) {}}));
+    gateways.push_back(
+        venues::uniswap_v3::make_gateway({.market = market(core::Venue::UniswapV3Arb),
+                                          .nodes = {"http://127.0.0.1:1"},
+                                          .accounts = {{.account_id = 1, .private_key = key.hex()}},
+                                          .journal_dir = w.root.string()}));
+
+    t_core = true;
+    for (auto& g : gateways) {
+        g->start(sink);
+        std::atomic<std::uint64_t> done{0};
+        const std::uint64_t before = g_count.load();
+        for (std::uint64_t i = 1; i <= 1'000; ++i) {
+            g_armed = i > 100; // 前 100 条热身
+            // 撤一张不存在的单，紧跟一个函数，等它跑到再发下一条
+            g->send({.sent_ns = 0,
+                     .kind = core::GatewayCmd::Kind::Cancel,
+                     .account_id = 1,
+                     .order = {.cl_id = i, .instrument_id = 1}});
+            g->post([&done] { ++done; });
+            g_armed = false;
+            while (done.load() < i)
+                std::this_thread::yield();
+        }
+        EXPECT_EQ(g_count.load() - before, 0u) << core::to_string(g->venue());
+        g->stop();
+    }
+    t_core = false;
 }
