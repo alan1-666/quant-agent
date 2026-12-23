@@ -11,9 +11,19 @@
 #include "quant/venues/hyperliquid/gateway.hpp"
 #include "quant/venues/uniswap_v3/gateway.hpp"
 
+#include <algorithm>
 #include <atomic>
+#include <cstdint>
+#include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <functional>
+#include <memory>
 #include <new>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <vector>
 
 #include <execinfo.h>
 

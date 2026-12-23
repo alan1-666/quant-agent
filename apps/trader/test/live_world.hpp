@@ -7,7 +7,14 @@
 // 要等「下一根收盘线」时，把交易所的钟拨到快要整分钟（或整点），不用真等一分钟。
 
 #include <chrono>
+#include <cstdint>
+#include <cstdlib>
+#include <functional>
 #include <future>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <thread>
 
 #include <csignal>
 #include <sys/wait.h>

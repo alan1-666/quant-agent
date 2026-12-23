@@ -1,10 +1,12 @@
 #include "check.hpp"
 
 #include <cerrno>
+#include <cstdint>
 #include <exception>
 #include <filesystem>
 #include <map>
 #include <stdexcept>
+#include <string>
 #include <system_error>
 #include <vector>
 
