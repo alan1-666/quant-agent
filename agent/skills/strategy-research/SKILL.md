@@ -159,6 +159,80 @@ impl Strategy for AboveMean {
 - 只回测所有品种都已上市的那一段。加一个上市晚的品种，整个回测都会变短。
 - 不同品种的 `bars(id).get(i)` 一定是同一个时间窗口，可以按下标直接比较。某个品种缺了一个窗口，那个窗口所有品种都没有，策略那次也不会被调用。
 
+## 几十个币之间比强弱
+
+`list_datasets` 里 `symbol` 是「多币种名单」的那条，是一份会进出的名单：每半年按当时的成交额重选，掉出去的和下架的也都在里面。用它要声明 `rolling_members`，照这个样子写：
+
+```rs
+//! 最近 20 天涨得最多的四分之一做多，最少的四分之一做空，每 7 天换一次仓。
+use quant_sdk::{math, Context, InstrumentId, Spec, Strategy, Targets};
+
+pub type Entry = Strongest;
+
+// 抄 list_datasets 里的 instrument_ids，一个都不要删
+const POOL: [InstrumentId; 14] = [1, 2, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17];
+const DAY_NS: i64 = 86_400_000_000_000; // 固定：一天的纳秒数
+const LOOK: usize = 20;
+const REBALANCE_DAYS: i64 = 7;
+const SIDE: f64 = 0.25; // 每边占能交易的几成
+const MIN_COINS: usize = 8;
+
+#[derive(Default)]
+pub struct Strongest;
+
+impl Strategy for Strongest {
+    fn spec(&self) -> Spec {
+        Spec {
+            instruments: POOL.to_vec(),
+            bar_minutes: 1440,
+            warmup_bars: LOOK as u32 + 1, // 每个币进名单以后各自攒够这么多根，才算能交易
+        }
+    }
+
+    fn rolling_members(&self) -> bool {
+        true
+    }
+
+    fn on_bar(&mut self, ctx: &Context, out: &mut Targets) {
+        if ctx.now_ns() / DAY_NS % REBALANCE_DAYS != 0 {
+            return; // 不换仓的日子什么都不设，沿用上次的目标
+        }
+        let mut scores: Vec<(InstrumentId, f64)> = ctx
+            .active_ids() // 只有这一刻能交易的
+            .map(|id| {
+                let bars = ctx.bars(id);
+                (id, math::ln(bars.get(0).close / bars.get(LOOK).close))
+            })
+            .collect();
+        scores.sort_by(|a, b| b.1.total_cmp(&a.1));
+        let n = scores.len();
+        let k = if n < MIN_COINS { 0 } else { (n as f64 * SIDE) as usize };
+        for (i, (id, _)) in scores.into_iter().enumerate() {
+            let w = if i < k {
+                0.5 / k as f64
+            } else if i >= n - k {
+                -0.5 / k as f64
+            } else {
+                0.0 // 落选的要明确归零，否则还拿着上次的仓位
+            };
+            out.set(id, w);
+        }
+    }
+}
+```
+
+- **只给 `ctx.active_ids()` 里的币设仓位、看 K 线。** 不在里面的（没入选、已下线、还没攒够）设非零目标会直接失败，`bars` 也可能不够长。掉出去的币，目标自动归零，持仓自动平掉。
+- **所有权重的绝对值加起来不超过 1。** 多空各一半就是多头合计 0.5、空头合计 0.5，和币的个数无关。能交易的个数一直在变，每边几个要现算，不要写死。
+- **币太少就空仓。** 2020 年名单里只有十来个，一边两三个币等于在赌单个币。
+- **不要自己挑币。** 你知道哪些币后来涨了，只留下它们，结果再好也没有意义。整份名单照抄；想排除哪一类，用当时的 K 线能算出来的条件写。
+- **不知道每个币哪几个月在名单里**，那是事后才知道的，工具不提供，也不要去试。
+- **每个币从进名单那天起重新攒 K 线。** 回看 60 天的策略，新币头两个月参加不了；名单半年一换，回看太长等于只剩老币。
+- **自己记的状态要按币分开，断过就清掉。** 用 `BTreeMap<InstrumentId, …>`，存上最近一次的时刻，和这次差得超过一根就重新记。
+- **换手比单个品种高得多。** 先看 `turnover_per_year`，小币的滑点到 20 个基点。每 7 天换一次仓比每天换省很多。
+- **多空金额相等不等于和大盘无关。** 做空的一边如果都是波动大的币，组合其实在看空大盘。
+- **名单里的币（BTC、ETH 除外）只能用在声明了 `rolling_members` 的策略里**，函数体直接写 `true`。没声明的会被拒，报错是「refdata 里没有策略要的品种」。
+- `result.rolling.close_outs` 是下线时强制平仓的次数。
+
 ## 看结果
 
 每次回测都先看 `warnings`。有内容就在结论里写明，不能只报夏普和收益。

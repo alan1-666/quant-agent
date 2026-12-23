@@ -14,7 +14,10 @@ _CONST = re.compile(
 # 前面是单个点的不算（元组下标 x.0），两个点的要算（切片 c[..20]）
 _NUMBER = re.compile(r"(?<!\w)(?<!(?<!\.)\.)\d[\d_]*(?:\.\d+)?(?:e-?\d+)?")
 _FIXED = re.compile(r"^[ \t]*(const\s[^;\n]*);[^\n]*//[^\n]*固定[^\n]*$", re.M)
-_INSTRUMENT = re.compile(r"\bconst\s+\w+\s*:\s*InstrumentId\s*=[^;]*;")
+# 单个品种编号，或者一串：多币种策略的名单写成 [InstrumentId; 61] 或 &[InstrumentId]
+_INSTRUMENT = re.compile(
+    r"\bconst\s+\w+\s*:\s*(?:InstrumentId|(?:&\s*)?\[\s*InstrumentId\s*(?:;\s*\d+\s*)?\])\s*=[^;]*;"
+)
 _HARMLESS = {0.0, 0.5, 1.0, 2.0}  # 24 和 100 不能放行：均线正好会取这两个数
 
 
@@ -39,14 +42,14 @@ def _blank(m: re.Match) -> str:
     return re.sub(r"[^\n]", " ", m.group())  # 换成等长的空白，行号和位置不变
 
 
-def _code_only(source: str) -> str:
+def code_only(source: str) -> str:
     """去掉测试模块、注释和字符串。"""
     source = re.sub(r"#\[cfg\(test\)\].*\Z", _blank, source, flags=re.S)
     return re.sub(r"//[^\n]*|/\*.*?\*/|\"(?:\\.|[^\"\\])*\"", _blank, source, flags=re.S)
 
 
 def find(source: str) -> list[Param]:
-    code = _code_only(source)
+    code = code_only(source)
     return [
         Param(m[1], m[2], m[3], m.span(3))
         for m in _CONST.finditer(source)
@@ -63,7 +66,7 @@ def loose_numbers(source: str) -> list[str]:
     """正文里没提成常量的数字，写明在哪一行。"""
     # 能单独改动的、品种编号、标了固定的，都不算。剩下的常量（比如 10 * 5）和正文一样查
     code = _FIXED.sub(_blank, source)
-    code = _INSTRUMENT.sub(_blank, _CONST.sub(_blank, _code_only(code)))
+    code = _INSTRUMENT.sub(_blank, _CONST.sub(_blank, code_only(code)))
     code = re.sub(r"\bbar_minutes\s*:\s*\d+", _blank, code)
     return [
         f"第 {code.count(chr(10), 0, m.start()) + 1} 行的 {m.group()}"

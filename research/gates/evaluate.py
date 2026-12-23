@@ -7,7 +7,7 @@
 import json
 import tempfile
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 
 import numpy as np
@@ -18,7 +18,7 @@ from research.mcp_server.server import DAY_NS, REPO, Config
 from research.registry import store
 
 YEAR_DAYS = 365
-START = date(2020, 1, 1)  # 币安分钟线从这天起；上市晚的品种由回测程序截到共同的时间段
+START = date(2020, 1, 1)  # 训练段最早到这天：再往前只有零星几个品种
 
 
 class StrategyFailed(Exception):
@@ -30,6 +30,12 @@ class Run:
     result: dict
     daily: np.ndarray  # 每天的盈亏 ÷ 初始资金
     trades: np.ndarray  # 每笔交易的盈亏（美元，含手续费，不含资金费）
+    end_ns: int  # 实际跑到哪一刻，最后一天的结束
+
+    @property
+    def last_day(self) -> int:
+        """daily 最后一项是哪一天（1970 年起的天数）。"""
+        return (self.end_ns - 1) // DAY_NS
 
     @property
     def sharpe(self) -> float:
@@ -63,8 +69,9 @@ def daily_returns(time_ns: np.ndarray, equity: np.ndarray, initial: float) -> np
     仓位是按初始资金定的。除以权益的话，早年赚过钱的策略后面几年的盈亏会被稀释，
     几年的夏普就由头一两年说了算。所以这里的夏普和 result.json 里的不完全一样。
     """
-    at = time_ns % DAY_NS == 0
-    at[-1] = True
+    # 零点正好谁都没有行情时没有那个权益点，用之前最近的一个。漏掉的话天数会少一天，后面全错开
+    midnights = np.arange(-(-time_ns[0] // DAY_NS) * DAY_NS, time_ns[-1], DAY_NS)
+    at = np.searchsorted(time_ns, np.append(midnights, time_ns[-1]), side="right") - 1
     return np.diff(equity[at] / 1e8, prepend=initial) / initial
 
 
@@ -110,13 +117,14 @@ def backtest(cfg: Config, wasm: bytes, start: date, end: date, cost_mult: float 
         ref, mine = info[i], fills["instrument_id"] == i
         unit = 10.0 ** -(ref["price_exp"] + ref["qty_exp"])
         bars = cfg.data_dir / ref["venue"] / ref["symbol"] / "bars"
-        t = np.fromfile(bars / "open_time_ns.bin", dtype="<i8")
+        # 几十个品种，每列几十 MB，只为取一个数：映射进来，不整列读
+        t = np.memmap(bars / "open_time_ns.bin", dtype="<i8", mode="r")
         at = np.searchsorted(t, equity["time_ns"][-1]) - 1
-        last = np.fromfile(bars / "close.bin", dtype="<i8")[at] * unit
+        last = int(np.memmap(bars / "close.bin", dtype="<i8", mode="r")[at]) * unit
         trades += trade_pnl(
             (fills["side"] * fills["qty"])[mine], fills["price"][mine] * unit, fills["fee"][mine] / 1e8, last,
         )  # fmt: skip
-    return Run(result, daily, np.array(trades))
+    return Run(result, daily, np.array(trades), int(equity["time_ns"][-1]))
 
 
 @dataclass
@@ -169,8 +177,22 @@ def grade_run(run: Run, source: str, r: dict) -> Evaluation:
     )  # fmt: skip
 
 
+def _day(ns: int) -> date:
+    return np.datetime64(int(ns), "ns").astype("datetime64[D]").item()
+
+
+def data_range(cfg: Config) -> tuple[date, date]:
+    """行情的第一天和最后一天的后一天，所有品种合起来看。各品种长短不同，回测程序会自己截。"""
+    files = cfg.data_dir.glob("*/*/bars/open_time_ns.bin")
+    ends = [np.memmap(f, dtype="<i8", mode="r")[[0, -1]] for f in files]
+    if not ends:
+        raise RuntimeError(f"{cfg.data_dir} 下面没有行情")
+    return _day(min(e[0] for e in ends)), _day(max(e[1] for e in ends)) + timedelta(days=1)
+
+
 def train_range(cfg: Config) -> tuple[date, date]:
-    return START, cfg.lockbox_start
+    """从数据的起点到锁箱之前。一个策略的品种上市更晚，天数从它自己的第一根 K 线算。"""
+    return max(START, data_range(cfg)[0]), cfg.lockbox_start
 
 
 def evaluate(cfg: Config, conn, source: str, origin: dict | None = None) -> Evaluation:

@@ -6,12 +6,13 @@
 import hashlib
 import json
 import os
+import re
 import struct
 import subprocess
 import sys
 import threading
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -23,6 +24,8 @@ from mcp.types import ToolAnnotations
 from pydantic import BaseModel
 
 from research.data import colfile
+from research.data.binance import COMPLETE
+from research.gates import params as source_params
 from research.registry import build as builder
 from research.registry import store
 
@@ -55,6 +58,7 @@ class Config:
     build: Callable[[str], builder.Result] = builder.build
     run_backtest: Callable[["Config", Path, dict, Path], tuple[int, str]] = run_backtest
     instruments: dict[str, dict[str, int]] = field(default_factory=dict)  # 场所 → 品种 → 编号
+    pool: frozenset[str] = frozenset()  # 币安上按成交额进出名单的币
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -64,6 +68,7 @@ class Config:
             database_url=os.environ["QUANT_DATABASE_URL"],
             lockbox_start=date.fromisoformat(research["lockbox_start"]),
             instruments={venue: v for venue, v in ids.items() if venue != "comment"},
+            pool=frozenset(json.loads((REPO / "config/universe.json").read_text())["members"]),
         )
         for name in ("data_dir", "refdata", "runs_dir", "backtest_bin"):
             if value := os.environ.get(f"QUANT_{name.upper()}"):
@@ -98,6 +103,41 @@ class Dataset(BaseModel):
     maker_fee: str  # 比例，0.0002 = 2 个基点
     taker_fee: str
     price_from: str | None  # 不为空：价格是从这个来源借的，不是这个场所自己的
+
+
+class CoinPool(BaseModel):
+    """一份会进出的名单，整个当成一条列出来，不写每个币哪几个月在名单里。
+
+    那是事后才知道的：看得到就会照着挑后来走红的币。锁箱期才入选的币根本不出现，
+    锁箱期里移出或下架的，和一直在的看不出区别。
+    """
+
+    venue: str
+    kind: Literal["perp"]
+    symbol: str
+    instrument_ids: dict[str, int]
+    bar_minutes: int
+    date_from: str
+    date_to: str
+    has_funding: bool
+    maker_fee: str
+    taker_fee: str
+    price_from: str | None
+    note: str
+
+
+POOL_NAME = "多币种名单"
+POOL_NOTE = (
+    "每年 4 月和 10 月初按前三个月成交额重选，每个币只在名单里的那些月份有行情，含已下架的。"
+    "只能给声明了 rolling_members 的策略用，某一刻有哪些币由 ctx.active_ids() 给出。"
+    "滑点按流动性从 2 到 20 个基点"
+)
+
+
+POOL_REFUSED = (
+    "「多币种名单」里的币（BTC、ETH 除外）只能给声明了 rolling_members 的策略用，"
+    "函数体要直接写 true：fn rolling_members(&self) -> bool { true }"
+)
 
 
 class Candidate(BaseModel):
@@ -162,6 +202,39 @@ def _edge_ns(file: Path) -> tuple[int, int]:
         return first, struct.unpack("<q", f.read(8))[0]
 
 
+def _edges_if_visible(cfg: Config, venue: str, symbol: str) -> tuple[int, int] | None:
+    """这个品种第一根和最后一根 K 线的时间。没有行情，或者整段都在锁箱里，返回 None。"""
+    bars = cfg.data_dir / venue / symbol / "bars/open_time_ns.bin"
+    if not bars.exists():
+        return None
+    first, last = _edge_ns(bars)
+    return (first, last) if _ns_date(first) < cfg.lockbox_start else None
+
+
+def _declares_rolling(source: str) -> bool:
+    """源码声明了 rolling_members。只认函数体直接写 true 的，别的写法当没声明：宁可误拒。"""
+    body = r"\bfn\s+rolling_members\s*\(\s*&\s*self\s*\)\s*->\s*bool\s*\{\s*true\s*\}"
+    return re.search(body, source_params.code_only(source)) is not None
+
+
+def _visible(cfg: Config, out: Path, rolling: bool) -> Config:
+    """给 agent 跑回测用的品种信息，去掉两种，用了就和用一个不存在的编号一样报错：
+
+    - 锁箱期才有行情的。留着的话，报错不一样，就能数出锁箱期里新进了几个币。
+    - 策略没声明 rolling_members 时，名单里的币（BTC、ETH 除外）。它中途离开名单会被当成停牌，
+      仓位一直拿着，绩效不可信；报错和警告还会写出它哪天到哪天有行情。
+    """
+    hidden = frozenset() if rolling else cfg.pool - set(COMPLETE)
+    doc = json.loads(cfg.refdata.read_text())
+    doc["instruments"] = [
+        i for i in doc["instruments"]
+        if _edges_if_visible(cfg, i["venue"], i["symbol"])
+        and not (i["venue"] == "binance_um" and i["symbol"] in hidden)
+    ]  # fmt: skip
+    (out / "refdata.json").write_text(json.dumps(doc))
+    return replace(cfg, refdata=out / "refdata.json")
+
+
 def _candidate(row: dict) -> dict:
     stage = row["stage"]
     return {
@@ -182,9 +255,11 @@ def _warnings(params: dict, result: dict) -> list[str]:
             f"要求回测 {start:%Y-%m-%d} 到 {end:%Y-%m-%d}，实际只有 {first:%Y-%m-%d} 到 {last:%Y-%m-%d} 的数据。"
             "和别的回测比较时，两边要用同一段日期"
         )
-    for symbol, minutes in result.get("missing_minutes", {}).items():
+    if missing := sorted(result.get("missing_minutes", {}).items(), key=lambda kv: -kv[1]):
+        worst = "、".join(f"{symbol} 缺 {minutes} 分钟" for symbol, minutes in missing[:5])
+        more = f"，还有 {len(missing) - 5} 个品种也缺" if len(missing) > 5 else ""
         out.append(
-            f"{symbol} 在这段时间里缺 {minutes} 分钟的数据。缺的时候它不成交、按最近的收盘价计价，策略也可能少被调用几次"
+            f"这段时间里数据有缺：{worst}{more}。缺的时候它不成交、按最近的收盘价计价，策略也可能少被调用几次"
         )
     if result["risk_blocked"]:
         pool = result.get("pool", {})
@@ -250,7 +325,10 @@ def create_server(cfg: Config) -> MCPServer:
             out.mkdir(parents=True, exist_ok=True)
             wasm = out / "strategy.wasm"
             wasm.write_bytes(store.wasm(conn, row["candidate_id"]))
-            code, stderr = cfg.run_backtest(cfg, wasm, row["params"], out)
+            rolling = _declares_rolling(store.get(conn, row["candidate_id"])["source"])
+            code, stderr = cfg.run_backtest(_visible(cfg, out, rolling), wasm, row["params"], out)
+            if not rolling and "refdata 里没有策略要的品种" in stderr:
+                stderr += "\n" + POOL_REFUSED
             if code in (0, 3):  # 3：跑完了，但有订单被风控拦下，或者冲击太大被拒，结果要打折看
                 result = json.loads((out / "result.json").read_text())
                 store.finish_backtest(conn, job_id, result={**result, "risk_blocked": code == 3})
@@ -282,27 +360,38 @@ def create_server(cfg: Config) -> MCPServer:
             raise ToolError(f"{name} 要写成 2025-01-31 这样的日期：{value!r}") from None
 
     @mcp.tool(annotations=read_only)
-    def list_datasets() -> list[Dataset]:
+    def list_datasets() -> list[Dataset | CoinPool]:
         """有哪些场所的哪些品种、哪段时间可以回测，以及各自的费率。日期是 UTC，date_from 含、date_to 不含。
         kind 是 perp（永续，可以做空，有资金费）或 spot（链上池子，不能做空，没有资金费）。
-        一个策略可以同时用几个永续品种，现货不能和永续混用；要换场所就把源码里的品种编号换成那个场所的，另交一份。"""
+        一个策略可以同时用几个永续品种，现货不能和永续混用；要换场所就把源码里的品种编号换成那个场所的，另交一份。
+        symbol 是「多币种名单」的那条是几十个会进出的币，instrument_ids 是全部编号，用法见它的 note。"""
         info = {i["id"]: i for i in json.loads(cfg.refdata.read_text())["instruments"]}
-        out = []
+        out: list[Dataset | CoinPool] = []
+        pool: list[tuple[str, int, int, int]] = []
         listed = [(v, s, i) for v, ids in cfg.instruments.items() for s, i in ids.items()]
         for venue, symbol, instrument_id in sorted(listed):
-            folder = cfg.data_dir / venue / symbol
-            bars = folder / "bars/open_time_ns.bin"
-            if not bars.exists():
+            edges = _edges_if_visible(cfg, venue, symbol)
+            if edges is None:
                 continue
-            first, last = _edge_ns(bars)
-            end = min(_ns_date(last) + timedelta(days=1), cfg.lockbox_start)
-            if _ns_date(first) < end:
-                i = info[instrument_id]
-                out.append(Dataset(
-                    venue=venue, symbol=symbol, instrument_id=instrument_id, bar_minutes=1, date_from=_ns_date(first).isoformat(),
-                    date_to=end.isoformat(), has_funding=(folder / "funding/meta.json").exists(),
-                    kind=i["kind"], maker_fee=i["maker_fee"], taker_fee=i["taker_fee"], price_from=i.get("price_from"),
-                ))  # fmt: skip
+            if venue == "binance_um" and symbol in cfg.pool:
+                pool.append((symbol, instrument_id, *edges))
+                if symbol not in COMPLETE:
+                    continue  # 单独列出来就等于写明它哪几个月在名单里
+            i = info[instrument_id]
+            end = min(_ns_date(edges[1]) + timedelta(days=1), cfg.lockbox_start)
+            out.append(Dataset(
+                venue=venue, symbol=symbol, instrument_id=instrument_id, bar_minutes=1, date_from=_ns_date(edges[0]).isoformat(),
+                date_to=end.isoformat(), has_funding=(cfg.data_dir / venue / symbol / "funding/meta.json").exists(),
+                kind=i["kind"], maker_fee=i["maker_fee"], taker_fee=i["taker_fee"], price_from=i.get("price_from"),
+            ))  # fmt: skip
+        if alts := [p for p in pool if p[0] not in COMPLETE]:
+            i = info[alts[0][1]]
+            end = min(_ns_date(max(p[3] for p in pool)) + timedelta(days=1), cfg.lockbox_start)
+            out.append(CoinPool(
+                venue="binance_um", kind="perp", symbol=POOL_NAME, instrument_ids={s: n for s, n, *_ in sorted(pool, key=lambda p: p[1])},
+                bar_minutes=1, date_from=_ns_date(min(p[2] for p in alts)).isoformat(), date_to=end.isoformat(),
+                has_funding=True, maker_fee=i["maker_fee"], taker_fee=i["taker_fee"], price_from=None, note=POOL_NOTE,
+            ))  # fmt: skip
         return out
 
     @mcp.tool()

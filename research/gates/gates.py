@@ -19,18 +19,18 @@ from psycopg.types.json import Jsonb
 
 from research.gates import params
 from research.gates.evaluate import (
-    START,
     YEAR_DAYS,
     Run,
     StrategyFailed,
     backtest,
+    data_range,
     grade_run,
     rules,
     sharpe,
     stuck,
     train_range,
 )  # fmt: skip
-from research.mcp_server.server import REPO, Config, env_fingerprint
+from research.mcp_server.server import DAY_NS, REPO, Config, env_fingerprint
 from research.registry import store
 
 NORMAL = NormalDist()
@@ -118,8 +118,13 @@ def open_lockbox(cfg: Config, conn, candidate: dict, wasm: bytes, end: date) -> 
         return row["result"]
     try:
         # 连着训练段一起跑，只统计锁箱那几天。单独跑的话，要看 200 天均线的策略光攒 K 线就把锁箱用完了
-        run = backtest(cfg, wasm, START, end)
-        daily = run.daily[-(end - cfg.lockbox_start).days :]
+        run = backtest(cfg, wasm, train_range(cfg)[0], end)
+        # 按实际跑到的那天数回去，不按 end 数：策略的品种比别的先断，照 end 数会把训练段算进来
+        opened = np.datetime64(cfg.lockbox_start, "ns").astype("i8")
+        if run.end_ns <= opened:
+            raise RuntimeError("这个策略的品种在锁箱期里没有行情，锁箱没有打开")
+        days = -((opened - run.end_ns) // DAY_NS)
+        daily = run.daily[-int(days) :]
         curve = 1 + np.concatenate([[0.0], np.cumsum(daily)])
         result = {"sharpe": sharpe(daily), "total_return": float(curve[-1] - 1), "days": len(daily),
                   "max_drawdown": float((curve / np.maximum.accumulate(curve) - 1).min()), "stuck": stuck(run.result), "end": end.isoformat()}  # fmt: skip
@@ -155,26 +160,31 @@ def lockbox(cfg: Config, conn, candidate: dict, wasm: bytes, run: Run, end: date
     return not detail["failures"], detail
 
 
+def common_days(a: Run, b: Run) -> tuple[np.ndarray, np.ndarray]:
+    """两边都有的那些天的日收益，同一个下标是同一天。起点会不同（上市晚），终点也会（用到的币先下架）。"""
+    end = min(a.last_day, b.last_day)
+    x, y = (r.daily[: max(0, len(r.daily) - (r.last_day - end))] for r in (a, b))
+    n = min(len(x), len(y))
+    return x[len(x) - n :], y[len(y) - n :]
+
+
 def duplicates(cfg: Config, conn, candidate: dict, run: Run, r: dict) -> tuple[bool, dict]:
     rows = conn.execute(
         "select id, wasm from candidate where stage = any(%s) and id <> %s order by id",
         (list(SELECTED), candidate["id"]),
     ).fetchall()
-    found = {}
+    found, failures = {}, []
     for row in rows:
-        other = backtest(cfg, row["wasm"], *train_range(cfg)).daily
-        n = min(len(other), len(run.daily))  # 上市晚的品种起点不同，按末尾对齐
-        found[row["id"]] = round(float(np.corrcoef(other[-n:], run.daily[-n:])[0, 1]), 3)
-    failures = [f"和已入选的候选 {i} 日收益相关 {c:.2f}" for i, c in found.items() if c >= r["max_correlation"]]  # fmt: skip
+        x, y = common_days(run, backtest(cfg, row["wasm"], *train_range(cfg)))
+        if len(x) < r["min_days"] or x.std() == 0 or y.std() == 0:
+            # 算不出来不等于不重复，不能放过去
+            found[row["id"]] = None
+            failures.append(f"和已入选的候选 {row['id']} 只有 {len(x)} 天重叠，或者那段时间有一方没有仓位，没法判断是不是重复。要人来看")  # fmt: skip
+            continue
+        found[row["id"]] = c = round(float(np.corrcoef(x, y)[0, 1]), 3)
+        if c >= r["max_correlation"]:
+            failures.append(f"和已入选的候选 {row['id']} 日收益相关 {c:.2f}")
     return not failures, {"failures": failures, "correlations": found}
-
-
-def data_end(cfg: Config) -> date:
-    """锁箱跑到行情的最后一天为止。各品种长短不同时，回测程序会自己截到共同的时间段。"""
-    ends = [np.fromfile(f, dtype="<i8")[-1] for f in cfg.data_dir.glob("*/*/bars/open_time_ns.bin")]
-    return (
-        np.datetime64(int(max(ends)), "ns").astype("datetime64[D]") + np.timedelta64(1, "D")
-    ).item()
 
 
 def run_gates(
@@ -208,7 +218,7 @@ def run_gates(
                 elif gate == 2:
                     passed, detail = robustness(cfg, source, wasm, run, r)
                 elif gate == 3:
-                    end = lockbox_end or data_end(cfg)
+                    end = lockbox_end or data_range(cfg)[1]
                     passed, detail = lockbox(cfg, conn, cand, wasm, run, end, r)
                 else:
                     passed, detail = duplicates(cfg, conn, cand, run, r)

@@ -4,6 +4,7 @@
     python -m research.data.binance settle   --symbol BTCUSDT --from 2024-01 --to 2024-12
     python -m research.data.binance convert  --symbol BTCUSDT --from 2024-01 --to 2024-12
     python -m research.data.binance refdata  --exchange-info exchangeInfo.json
+    python -m research.data.binance universe --dry-run    # 名单里的几十个币，见 members.py
 
 目录（都在 data/ 下，不进仓库）：
     data/raw/binance_um/<klines_1m|funding>/<SYMBOL>/<文件名>.zip   官方原始文件，校验过 sha256
@@ -19,6 +20,7 @@ import argparse
 import hashlib
 import io
 import json
+import time
 import zipfile
 from collections.abc import Callable
 from datetime import UTC, datetime
@@ -35,7 +37,11 @@ BASE = "https://data.binance.vision/data/futures/um/monthly"
 REST = "https://fapi.binance.com/fapi/v1"
 MINUTE_MS = 60_000
 HOUR_MS = 3_600_000
+REST_GAP_S = 0.7  # 两次 REST 请求至少隔这么久，见 rest()
+IDLE_TAIL_MIN = 120  # 见 check_traded()
 RATE_EXP = 8  # 资金费率和费率类的数都放大 10^8，和 C++ 的 Money 一致
+
+COMPLETE = ("BTCUSDT", "ETHUSDT")  # 有从头到尾的完整历史，不按名单的月份切
 
 KLINE_COLUMNS = [
     "open_time", "open", "high", "low", "close", "volume", "close_time",
@@ -48,7 +54,50 @@ class DataError(Exception):
     """数据不符合预期：校验值不对、有洞、有重复、精度对不上。"""
 
 
+class RateLimited(Exception):
+    """被币安限频或封 IP。要整个停下：接着发请求只会封得更久。"""
+
+
 # ---- 下载 ----
+
+
+def fetch(client: httpx.Client, url: str, params: dict | None = None, method: str = "GET", tries: int = 5) -> httpx.Response:  # fmt: skip
+    """断线和 5xx 隔一会儿重试；429 和 418 立刻抛 RateLimited，不重试。别的状态码交给调用方判断。"""
+    for attempt in range(tries):
+        if attempt:
+            time.sleep(2**attempt)
+        try:
+            r = client.request(method, url, params=params)
+        except httpx.TransportError:
+            if attempt == tries - 1:
+                raise
+            continue
+        if r.status_code in (418, 429):
+            wait = r.headers.get("Retry-After")
+            when = f"{wait} 秒后再来" if wait else "没说要等多久，至少等 5 分钟再来"
+            what = "IP 被封了" if r.status_code == 418 else "请求太频繁"
+            raise RateLimited(f"币安返回 {r.status_code}（{what}），{when}。已经下好的不会丢，到时候重跑同一条命令")  # fmt: skip
+        if r.status_code < 500:
+            break
+    return r
+
+
+_last_rest = 0.0
+
+
+def rest(client: httpx.Client, url: str, params: dict) -> httpx.Response:
+    """REST 请求，自己限频。上限有两条：资金费率接口每 5 分钟 500 次，其余按权重每分钟 2400。
+
+    固定隔 0.7 秒：5 分钟 428 次；一次 1000 根的 K 线权重是 5，每分钟不到 430。两条都碰不到。
+    同一个 IP 上别的程序也在用额度，所以再看一眼返回头，这一分钟用过一半就歇到下一分钟。
+    """
+    global _last_rest
+    time.sleep(max(0.0, _last_rest + REST_GAP_S - time.monotonic()))
+    r = fetch(client, url, params)
+    _last_rest = time.monotonic()
+    if int(r.headers.get("X-MBX-USED-WEIGHT-1M", 0)) > 1200:
+        time.sleep(60 - time.time() % 60)
+    return r
 
 
 def source_url(kind: str, symbol: str, month: str) -> str:
@@ -73,8 +122,11 @@ def download(client: httpx.Client, root: Path, kind: str, symbol: str, month: st
     path = root / "raw" / "binance_um" / kind / symbol / url.rsplit("/", 1)[1]
     if path.exists():
         return path
-    content = client.get(url).raise_for_status().content
-    verify(content, client.get(url + ".CHECKSUM").raise_for_status().text, path.name)
+    r = fetch(client, url)
+    if r.status_code == 404:
+        raise DataError(f"数据站上没有 {path.name}")
+    content = r.raise_for_status().content
+    verify(content, fetch(client, url + ".CHECKSUM").raise_for_status().text, path.name)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".part")
     tmp.write_bytes(content)
@@ -89,11 +141,17 @@ def _month_ms(month: str) -> int:
     return int(datetime.strptime(month, "%Y-%m").replace(tzinfo=UTC).timestamp() * 1000)
 
 
+def month_end_ms(month: str) -> int:
+    """下个月第一刻。"""
+    y, m = map(int, month.split("-"))
+    return _month_ms(f"{y + m // 12:04d}-{m % 12 + 1:02d}")
+
+
 def _pages(client: httpx.Client, url: str, params: dict, time_of: Callable, start: int, end: int) -> list:  # fmt: skip
     """从 start 到 end（含）按时间往后翻页。"""
     out = []
     while start <= end:
-        rows = client.get(url, params={**params, "startTime": start, "endTime": end, "limit": 1000}).raise_for_status().json()  # fmt: skip
+        rows = rest(client, url, {**params, "startTime": start, "endTime": end, "limit": 1000}).raise_for_status().json()  # fmt: skip
         out += rows
         if len(rows) < 1000:
             break
@@ -102,19 +160,26 @@ def _pages(client: httpx.Client, url: str, params: dict, time_of: Callable, star
 
 
 def fetch_settle_prices(client: httpx.Client, root: Path, symbol: str, first: str, last: str) -> dict:  # fmt: skip
-    """两种结算价格，都不在月度文件里。
+    """一段连续月份的结算价格。"""
+    return fetch_settle_spans(client, root, symbol, [(first, last)])
+
+
+def fetch_settle_spans(client: httpx.Client, root: Path, symbol: str, spans: list[tuple[str, str]]) -> dict:  # fmt: skip
+    """两种结算价格，都不在月度文件里。spans 是几段（起始月份，结束月份），含两头。
 
     funding_mark：每次结算实际用的标记价格，币安自己的资金费用它。
     index_1h：现货指数价格每小时的开盘价，用来代替 Hyperliquid 的预言机价格。
     标记价格的 K 线文件不能用：缺 24 个小时，而且约两成的结算和这里差几个基点。
     """
-    start, end = _month_ms(first), _month_ms(months(last, "9999-12")[1])  # 含结束那一刻的结算
-    marks = _pages(
-        client, f"{REST}/fundingRate", {"symbol": symbol}, lambda r: r["fundingTime"], start, end + 1000
-    )  # fmt: skip
-    index = _pages(
-        client, f"{REST}/indexPriceKlines", {"pair": symbol, "interval": "1h"}, lambda r: r[0], start, end
-    )  # fmt: skip
+    marks, index = [], []
+    for first, last in spans:
+        start, end = _month_ms(first), month_end_ms(last)  # 含结束那一刻的结算
+        marks += _pages(
+            client, f"{REST}/fundingRate", {"symbol": symbol}, lambda r: r["fundingTime"], start, end + 1000
+        )  # fmt: skip
+        index += _pages(
+            client, f"{REST}/indexPriceKlines", {"pair": symbol, "interval": "1h"}, lambda r: r[0], start, end
+        )  # fmt: skip
     folder = root / "lake" / "binance_um"
     tables = {
         "funding_mark": pl.DataFrame({
@@ -124,9 +189,13 @@ def fetch_settle_prices(client: httpx.Client, root: Path, symbol: str, first: st
         }),
         "index_1h": pl.DataFrame({"open_time_ms": [r[0] for r in index], "open": [r[1] for r in index]}),
     }  # fmt: skip
-    for kind, df in tables.items():
-        (folder / kind).mkdir(parents=True, exist_ok=True)
-        df.write_parquet(folder / kind / f"{symbol}.parquet")
+    # funding_mark 最后写：重跑时看它盖没盖住全部结算来决定要不要再取，它在就说明另一份也写好了
+    for kind in ("index_1h", "funding_mark"):
+        path = folder / kind / f"{symbol}.parquet"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".part")
+        tables[kind].write_parquet(tmp)
+        tmp.rename(path)
     return {kind: len(df) for kind, df in tables.items()}
 
 
@@ -208,6 +277,18 @@ def check_minutes(open_time_ms: np.ndarray, label: str) -> None:
         raise DataError(f"{label}：{int(open_time_ms[i])} 之后{kind}（一共 {len(bad)} 处不连续）")
 
 
+def check_traded(volume: np.ndarray, label: str) -> None:
+    """下架以后官方文件里还有价格不动、成交量为 0 的 K 线，不能当成真行情。
+
+    结尾连续 2 小时没成交、或者中间连续一天没成交，就是这种。真行情不会这样：
+    BTC、ETH 从 2020 年到 2026 年，交易所停机造成的零成交最长 99 分钟。
+    """
+    idle = np.diff(np.flatnonzero(volume > 0), prepend=-1, append=len(volume)) - 1
+    if idle[-1] >= IDLE_TAIL_MIN or idle.max() >= 1440:
+        where = f"结尾连续 {idle[-1]}" if idle[-1] >= IDLE_TAIL_MIN else f"中间连续 {idle.max()}"
+        raise DataError(f"{label}：{where} 分钟没有成交，多半已经下架。查到下架时刻，填进 delisted.json 的 deliveryDate")  # fmt: skip
+
+
 def snap_funding_time(calc_time_ms: np.ndarray, label: str) -> np.ndarray:
     """资金费的结算时间在文件里有几毫秒的抖动（…800001、…600005），对齐到整分钟。偏差超过 1 秒就报错。"""
     snapped = (calc_time_ms + MINUTE_MS // 2) // MINUTE_MS * MINUTE_MS
@@ -248,7 +329,9 @@ def to_lake(root: Path, kind: str, symbol: str, month: str, zip_path: Path) -> P
     df = df.with_columns(pl.col(c).cast(pl.Float64).alias(f"{c}_f") for c in numeric)
     path = lake_path(root, kind, symbol, month)
     path.parent.mkdir(parents=True, exist_ok=True)
-    df.write_parquet(path)
+    tmp = path.with_suffix(".part")
+    df.write_parquet(tmp)
+    tmp.rename(path)  # 有这个文件就说明转完了，原始文件可以清掉
     return path
 
 
@@ -263,6 +346,7 @@ def build_bars(frames: list[pl.DataFrame], price_exp: int, label: str) -> dict[s
     o, h, lo, c = (columns[k] for k in ("open", "high", "low", "close"))
     if ((h < np.maximum(o, c)) | (lo > np.minimum(o, c)) | (lo <= 0)).any():
         raise DataError(f"{label}：有 K 线的最高最低价和开收盘价对不上")
+    check_traded(columns["volume"], label)
     return columns
 
 
@@ -363,14 +447,23 @@ def refdata_from_exchange_info(
     return {"instruments": out}
 
 
-def save_refdata(root: Path, entries: list[dict]) -> None:
-    """把一个场所的品种写进 refdata.json，替换这个场所原来的，别的场所不动。"""
+def kept_refdata(root: Path, keep: Callable[[str], bool]) -> list[dict]:
+    """refdata.json 里已有的币安品种，挑出要留着的。"""
     path = root / "refdata.json"
     old = json.loads(path.read_text())["instruments"] if path.exists() else []
-    venues = {e["venue"] for e in entries}
+    return [e for e in old if e["venue"] == "binance_um" and keep(e["symbol"])]
+
+
+def save_refdata(root: Path, entries: list[dict], venue: str | None = None) -> None:
+    """把一个场所的品种写进 refdata.json，替换这个场所原来的，别的场所不动。entries 可能是空的时候要写明场所。"""
+    path = root / "refdata.json"
+    old = json.loads(path.read_text())["instruments"] if path.exists() else []
+    venues = {venue} if venue else {e["venue"] for e in entries}
     merged = sorted([e for e in old if e["venue"] not in venues] + entries, key=lambda e: e["id"])
     root.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps({"instruments": merged}, indent=2) + "\n")
+    tmp = path.with_suffix(".part")
+    tmp.write_text(json.dumps({"instruments": merged}, indent=2) + "\n")
+    tmp.rename(path)  # 写到一半被杀的话，下次读它就会报错，而且每次重跑都一样
 
 
 # ---- 命令行 ----
@@ -380,6 +473,10 @@ def main(argv: list[str] | None = None) -> None:
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     p.add_argument("--root", type=Path, default=Path("data"))
     sub = p.add_subparsers(dest="cmd", required=True)
+    u = sub.add_parser("universe", help="名单里除 BTC、ETH 以外的币，只取它们在名单里的月份")
+    u.add_argument("--dry-run", action="store_true", help="只列出要下多少，不下载")
+    u.add_argument("--prune", action="store_true", help="一个币转换完就删掉它的原始压缩包")
+    u.add_argument("--symbol", action="append", help="只处理这个币，可以写几次")
     for name in ("download", "settle", "convert"):
         s = sub.add_parser(name)
         s.add_argument("--symbol", required=True)
@@ -396,7 +493,11 @@ def main(argv: list[str] | None = None) -> None:
     r.add_argument("--slippage", default="0.0002")
     a = p.parse_args(argv)
 
-    if a.cmd == "download":
+    if a.cmd == "universe":
+        from research.data import members  # 它反过来要用本文件的函数
+
+        members.main(a.root, a.symbol, dry_run=a.dry_run, prune=a.prune)
+    elif a.cmd == "download":
         with httpx.Client(timeout=120, follow_redirects=True) as client:
             for month in months(a.first, a.last):
                 for kind in ("klines_1m", "funding"):
@@ -417,10 +518,12 @@ def main(argv: list[str] | None = None) -> None:
         print(convert(a.root, a.symbol, a.first, a.last, info["price_exp"]))
     elif a.cmd == "refdata":
         ids = json.loads(a.instruments.read_text())["binance_um"]
+        # 名单里别的币由 universe 命令写，它们的滑点要按成交额分档。这里原样留着
+        ids = {s: ids[s] for s in COMPLETE}
         doc = refdata_from_exchange_info(
             json.loads(a.exchange_info.read_text()), ids, a.maker_fee, a.taker_fee, a.slippage
         )
-        save_refdata(a.root, doc["instruments"])
+        save_refdata(a.root, doc["instruments"] + kept_refdata(a.root, lambda s: s not in ids))
         print(f"写了 {len(doc['instruments'])} 个品种")
 
 
