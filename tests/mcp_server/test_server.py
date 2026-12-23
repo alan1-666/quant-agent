@@ -79,6 +79,7 @@ def cfg(tmp_path):
                 "instruments": [
                     {
                         "id": 1,
+                        "venue": "binance_um",
                         "kind": "perp",
                         "symbol": "BTCUSDT",
                         "price_exp": 2,
@@ -347,6 +348,79 @@ def test_datasets_stop_at_the_lockbox(s):
             "price_from": None,
         }
     ]
+
+
+LOCKBOX_NS = 1_780_272_000_000_000_000  # 2026-06-01
+MINUTE_NS = 60_000_000_000
+
+
+def coins(cfg, spans):
+    """照 spans 造几个币的行情边界和品种信息：名字 → （编号，第一根，最后一根）。"""
+    entries = []
+    for symbol, (i, first, last) in spans.items():
+        folder = cfg.data_dir / "binance_um" / symbol / "bars"
+        folder.mkdir(parents=True)
+        np.array([first, last], dtype="<i8").tofile(folder / "open_time_ns.bin")
+        entries.append({"id": i, "venue": "binance_um", "kind": "perp", "symbol": symbol, "price_exp": 2,
+                        "qty_exp": 3, "maker_fee": "0.0002", "taker_fee": "0.0005"})  # fmt: skip
+    cfg.refdata.write_text(json.dumps({"instruments": entries}))
+    cfg.instruments = {"binance_um": {s: i for s, (i, *_) in spans.items()}}
+    cfg.pool = frozenset(spans)
+
+
+def test_the_coin_pool_is_one_row_and_says_nothing_about_when(cfg):
+    end = LOCKBOX_NS + 100 * DAY_NS - MINUTE_NS
+    coins(cfg, {
+        "BTCUSDT": (1, T0, end),
+        "OLDUSDT": (6, T0 + 30 * DAY_NS, T0 + 90 * DAY_NS),  # 锁箱之前就下架了
+        "STAYUSDT": (7, T0 + 60 * DAY_NS, end),
+        "LEAVEUSDT": (8, T0 + 60 * DAY_NS, LOCKBOX_NS + 20 * DAY_NS),  # 锁箱期里移出
+        "NEWUSDT": (9, LOCKBOX_NS, end),  # 锁箱期才入选
+    })  # fmt: skip
+    btc, pool = Session(cfg).ok("list_datasets")["result"]
+    assert btc["symbol"] == "BTCUSDT" and btc["date_to"] == "2026-06-01"
+    assert pool["instrument_ids"] == {"BTCUSDT": 1, "OLDUSDT": 6, "STAYUSDT": 7, "LEAVEUSDT": 8}
+    assert (pool["date_from"], pool["date_to"]) == ("2025-01-31", "2026-06-01")
+    # 除了整个名单的起止，没有任何日期；锁箱期里的变化一个字都不出现
+    rest = json.dumps({k: v for k, v in pool.items() if not k.startswith("date_")})
+    assert "NEWUSDT" not in rest and "202" not in rest
+
+
+def test_a_coin_that_only_joins_in_the_lockbox_looks_like_it_does_not_exist(cfg):
+    coins(cfg, {"BTCUSDT": (1, T0, LOCKBOX_NS), "NEWUSDT": (9, LOCKBOX_NS, LOCKBOX_NS + DAY_NS)})
+    seen = []
+
+    class Spy(FakeRunner):
+        def __call__(self, cfg, wasm, params, out):
+            seen.append(json.loads(cfg.refdata.read_text())["instruments"])
+            return super().__call__(cfg, wasm, params, out)
+
+    cfg.run_backtest = Spy()
+    s = Session(cfg)
+    s.ok("start_backtest", candidate_id=s.ok("submit_candidate", source="fn a() {}")["id"], **RANGE)
+    assert [i["id"] for i in seen[0]] == [1]  # 拿 9 去试，报错和拿 999 去试一样
+
+
+def test_sixty_coins_fit_in_one_answer(cfg):
+    names = json.loads((REPO / "config/instruments.json").read_text())["binance_um"]
+    coins(cfg, {s: (i, T0, LOCKBOX_NS) for s, i in names.items()})
+    cfg.run_backtest = FakeRunner(result={
+        **RESULT, "rolling": {"close_outs": 31}, "missing_minutes": dict.fromkeys(names, 1234),
+        "months": [{"period": "2025-01", "return": 0.123456789012345}] * 77,
+    })  # fmt: skip
+    s = Session(cfg)
+    assert len(json.dumps(s.ok("list_datasets"), ensure_ascii=False).encode()) < 20_000
+    job = s.ok("start_backtest", candidate_id=s.ok("submit_candidate", source="fn a() {}")["id"], **RANGE)  # fmt: skip
+    assert len(json.dumps(job).encode()) < 20_000
+    (warning,) = job["warnings"]
+    assert "还有 58 个品种也缺" in warning
+
+
+def test_a_pool_coin_in_a_fixed_strategy_is_flagged(cfg):
+    cfg.run_backtest = FakeRunner(result={**RESULT, "missing_minutes": {"AVAXUSDT": 260_000}})
+    s = Session(cfg)
+    job = s.ok("start_backtest", candidate_id=s.ok("submit_candidate", source="fn a() {}")["id"], **RANGE)  # fmt: skip
+    assert "rolling_members" in job["warnings"][1]
 
 
 def test_results_are_not_reused_after_the_data_changes(cfg):

@@ -14,7 +14,10 @@ _CONST = re.compile(
 # 前面是单个点的不算（元组下标 x.0），两个点的要算（切片 c[..20]）
 _NUMBER = re.compile(r"(?<!\w)(?<!(?<!\.)\.)\d[\d_]*(?:\.\d+)?(?:e-?\d+)?")
 _FIXED = re.compile(r"^[ \t]*(const\s[^;\n]*);[^\n]*//[^\n]*固定[^\n]*$", re.M)
-_INSTRUMENT = re.compile(r"\bconst\s+\w+\s*:\s*InstrumentId\s*=[^;]*;")
+# 单个品种编号，或者一串：多币种策略的名单写成 [InstrumentId; 61] 或 &[InstrumentId]
+_INSTRUMENT = re.compile(
+    r"\bconst\s+\w+\s*:\s*(?:InstrumentId|(?:&\s*)?\[\s*InstrumentId\s*(?:;\s*\d+\s*)?\])\s*=[^;]*;"
+)
 _HARMLESS = {0.0, 0.5, 1.0, 2.0}  # 24 和 100 不能放行：均线正好会取这两个数
 
 

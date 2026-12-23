@@ -19,18 +19,18 @@ from psycopg.types.json import Jsonb
 
 from research.gates import params
 from research.gates.evaluate import (
-    START,
     YEAR_DAYS,
     Run,
     StrategyFailed,
     backtest,
+    data_range,
     grade_run,
     rules,
     sharpe,
     stuck,
     train_range,
 )  # fmt: skip
-from research.mcp_server.server import REPO, Config, env_fingerprint
+from research.mcp_server.server import DAY_NS, REPO, Config, env_fingerprint
 from research.registry import store
 
 NORMAL = NormalDist()
@@ -118,8 +118,13 @@ def open_lockbox(cfg: Config, conn, candidate: dict, wasm: bytes, end: date) -> 
         return row["result"]
     try:
         # 连着训练段一起跑，只统计锁箱那几天。单独跑的话，要看 200 天均线的策略光攒 K 线就把锁箱用完了
-        run = backtest(cfg, wasm, START, end)
-        daily = run.daily[-(end - cfg.lockbox_start).days :]
+        run = backtest(cfg, wasm, train_range(cfg)[0], end)
+        # 按实际跑到的那天数回去，不按 end 数：策略的品种比别的先断，照 end 数会把训练段算进来
+        opened = np.datetime64(cfg.lockbox_start, "ns").astype("i8")
+        if run.end_ns <= opened:
+            raise RuntimeError("这个策略的品种在锁箱期里没有行情，锁箱没有打开")
+        days = -((opened - run.end_ns) // DAY_NS)
+        daily = run.daily[-int(days) :]
         curve = 1 + np.concatenate([[0.0], np.cumsum(daily)])
         result = {"sharpe": sharpe(daily), "total_return": float(curve[-1] - 1), "days": len(daily),
                   "max_drawdown": float((curve / np.maximum.accumulate(curve) - 1).min()), "stuck": stuck(run.result), "end": end.isoformat()}  # fmt: skip
@@ -169,14 +174,6 @@ def duplicates(cfg: Config, conn, candidate: dict, run: Run, r: dict) -> tuple[b
     return not failures, {"failures": failures, "correlations": found}
 
 
-def data_end(cfg: Config) -> date:
-    """锁箱跑到行情的最后一天为止。各品种长短不同时，回测程序会自己截到共同的时间段。"""
-    ends = [np.fromfile(f, dtype="<i8")[-1] for f in cfg.data_dir.glob("*/*/bars/open_time_ns.bin")]
-    return (
-        np.datetime64(int(max(ends)), "ns").astype("datetime64[D]") + np.timedelta64(1, "D")
-    ).item()
-
-
 def run_gates(
     cfg: Config, conn, candidate_id: int, lockbox_end: date | None = None, last_gate: int = 4
 ) -> list[dict]:
@@ -208,7 +205,7 @@ def run_gates(
                 elif gate == 2:
                     passed, detail = robustness(cfg, source, wasm, run, r)
                 elif gate == 3:
-                    end = lockbox_end or data_end(cfg)
+                    end = lockbox_end or data_range(cfg)[1]
                     passed, detail = lockbox(cfg, conn, cand, wasm, run, end, r)
                 else:
                     passed, detail = duplicates(cfg, conn, cand, run, r)

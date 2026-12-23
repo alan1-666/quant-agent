@@ -314,6 +314,10 @@ mod tests { const T: usize = 5; fn t() { h(88) } }
     assert params.loose_numbers("const W: usize = 10 * 5;") == ["第 1 行的 10", "第 1 行的 5"]
     assert params.loose_numbers("const W: usize = 24 * 7; // 固定：一周") == []
     assert params.loose_numbers("const W: u32 = N as u32 + 1;") == []
+    # 多币种策略的名单是编号，不是参数；别的数组照查
+    assert params.loose_numbers("const POOL: [InstrumentId; 3] = [\n    1, 2, 64,\n];") == []
+    assert params.loose_numbers("const POOL: &[InstrumentId] = &[1, 64];") == []
+    assert params.loose_numbers("const W: [usize; 2] = [7, 28];") == ["第 1 行的 7", "第 1 行的 28"]
     names = [n for n, _ in params.variants(src, 0.2)]
     assert names == ["N 50 → 40", "N 50 → 60", "TINY 2 → 1", "TINY 2 → 3", "K -1.5 → -1.2000000000000002", "K -1.5 → -1.7999999999999998"]  # fmt: skip
     assert "const N: usize = 40;" in params.variants(src, 0.2)[0][1]
@@ -343,3 +347,10 @@ def test_real_run_adds_up():
     # 接着往后跑，前面那段一天都不会变：锁箱可以连着训练段跑再切出来
     longer = ev.backtest(cfg, wasm, ev.START, date(2025, 3, 1))
     assert np.array_equal(longer.daily[: len(run.daily)], run.daily)
+
+
+def test_a_midnight_without_any_data_still_counts_as_a_day():
+    minute = DAY_NS // 1440
+    t = np.concatenate([np.arange(1, 1441), np.arange(1441, 2870), np.arange(2900, 4321)]) * minute
+    equity = np.where(t <= 2 * DAY_NS, 100.0, 130.0) * 1e8
+    assert ev.daily_returns(t, equity, 100.0) == pytest.approx([0, 0, 0.3])
