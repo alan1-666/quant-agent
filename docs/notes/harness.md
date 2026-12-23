@@ -1,6 +1,6 @@
 # Harness（A1.4）
 
-代码在 `agent/src/`（约 550 行 TypeScript），测试在 `agent/test/`。内核是 `@earendil-works/pi-durable` 1.10.0 加一处自己的改动（M1），包放在 `agent/vendor/`。
+代码在 `agent/src/`（约 660 行 TypeScript），测试在 `agent/test/`。内核是 `@earendil-works/pi-durable` 1.10.0 加一处自己的改动（M1），包放在 `agent/vendor/`。
 
 预算、内核改动和接 Claude 单独写在 [harness-m1.md](harness-m1.md)，这一页只讲整体。
 
@@ -29,7 +29,7 @@ agent export <编号>               # 会话记录进 Postgres
 
 （`agent` 是 `node agent/src/cli.ts`。Node 24 直接运行 TypeScript，没有编译步骤。）
 
-一次运行在 `runs/agent/` 下有两个文件：`<编号>.sqlite` 是 pi-durable 的会话库，`<编号>.json` 记技能、预算上限和正在等预算的调用。
+一次运行在 `runs/agent/` 下有两个文件：`<编号>.sqlite` 是 pi-durable 的会话库，`<编号>.json` 记技能、预算上限、正在等预算的调用和上次没跑完的原因。
 
 跑之前要有两样东西：环境变量 `QUANT_DATABASE_URL`（账本在 Postgres 里，没有就不启动），和模型配置 `agent/model.json`（照 `agent/model.example.json` 抄一份，Key 放环境变量）。
 

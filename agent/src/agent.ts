@@ -12,7 +12,7 @@ import kernel from "@earendil-works/pi-durable/package.json" with { type: "json"
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { McpClient, normalizeMcpInputSchema, StdioTransport, toLlmContent } from "@earendil-works/pi-mcp";
 import { num, obj } from "@earendil-works/pi-schema";
-import { micros, openLedger, pricer, type Usage } from "./ledger.ts";
+import { dollars, micros, openLedger, pricer, type Usage } from "./ledger.ts";
 import { loadSkill } from "./skill.ts";
 
 export { cx };
@@ -28,8 +28,25 @@ export type RunMeta = {
   cap: number;
   parked: { task: string | number; key: string }[]; // 停在预算上的任务，key 是 cap-<上限> 或 day
   unrecorded?: Reply[]; // 压缩上下文的模型调用不进会话条目，先记在这里，入账后删掉
+  failed?: { why: string; ended: boolean }; // 上次出错退出的原因，跑成了就删掉。ended：那一问已经结束，resume 没有可接的
 };
-type Reply = { entry: string; provider: string; model: string; stopReason: string; usage: Usage };
+/** 一次模型回复。done：用量是全的；rejected：确定没有计费；cut：断在半路，用量不全或根本没报。 */
+type Reply = { entry: string; provider: string; model: string; state: "done" | "rejected" | "cut"; usage: Usage };
+
+// 报错以 HTTP 错误码开头，或者连接都没建立起来，才算确定没花钱。连上以后才断的，对方可能已经在算了，不敢当 0。
+const NOT_BILLED = /^[45]\d\d\b|ECONNREFUSED|ENOTFOUND|EAI_AGAIN|EHOSTUNREACH|ENETUNREACH|UND_ERR_CONNECT_TIMEOUT/;
+
+const tokens = (u: Usage) => u.input + u.output + u.cacheRead + u.cacheWrite;
+
+export function reply(entry: string, m: any): Reply {
+  let state: Reply["state"] = "done";
+  if (m.stopReason === "error" || m.stopReason === "aborted") {
+    const empty = tokens(m.usage) === 0;
+    if (empty && !m.content.length && !m.responseId && NOT_BILLED.test(m.errorMessage ?? "")) state = "rejected";
+    else if (empty || !m.rawStopReason) state = "cut"; // 有 rawStopReason 说明收到了结尾（比如被内容审查拦下），用量是全的
+  }
+  return { entry, provider: m.provider, model: m.model, state, usage: m.usage };
+}
 
 export type Settings = {
   runsDir: string;
@@ -73,6 +90,8 @@ function loadModels(file: string) {
   const model = { name: def.id, api: "openai-completions", reasoning: false, input: ["text"], ...def };
   if (!Object.hasOwn(APIS, model.api)) throw new Error(`模型的 api 只支持 ${Object.keys(APIS).join("、")}，现在是 ${model.api}`);
   const anthropic = model.api === "anthropic-messages";
+  for (const k of ["contextWindow", "maxTokens"])
+    if (!Number.isSafeInteger(def[k]) || def[k] <= 0) throw new Error(`模型配置要写 ${k}（正整数）：回复断在半路时靠它估花费的上限`);
   const price = pricer(def.cost, anthropic); // 接 Claude 时提示缓存默认打开，所以缓存的两个单价也必须有
   // 本机起的 OpenAI 兼容服务常常不要 Key，所以那边不强求；要 Key 的服务没给会回 401，照样报错。
   if (anthropic && !process.env[def.apiKeyEnv]) throw new Error(`没有设置环境变量 ${def.apiKeyEnv}（模型的 API Key）`);
@@ -82,7 +101,7 @@ function loadModels(file: string) {
     id: def.provider, name: def.provider, baseUrl: def.baseUrl, models: [model], api: APIS[model.api](),
     auth: { apiKey: { name: def.apiKeyEnv, resolve: apiKey } },
   } as any));
-  return { models, ref: { provider: def.provider, modelId: def.id }, price, apiKeyEnv: def.apiKeyEnv as string };
+  return { models, ref: { provider: def.provider, modelId: def.id }, model, price, apiKeyEnv: def.apiKeyEnv as string };
 }
 
 export type Run = Awaited<ReturnType<typeof openRun>>;
@@ -96,7 +115,7 @@ export async function openRun(s: Settings, id: string, create?: { skill: string;
   if (!kernel.version.endsWith("-m1")) throw new Error(`pi-durable 是 ${kernel.version}，不是带 M1 改动的那版。在 agent/ 下运行 npm ci`);
   if (isNew) micros(create!.cap, "预算上限");
   const skill = loadSkill(s.skillsDir, isNew ? create!.skill : readMeta(s, id).skill);
-  const { models, ref, price, apiKeyEnv } = loadModels(s.modelFile);
+  const { models, ref, model, price, apiKeyEnv } = loadModels(s.modelFile);
   const ledger = await openLedger();
   await ledger.claim(id);
   const recorded = await ledger.recorded(id);
@@ -136,6 +155,25 @@ export async function openRun(s: Settings, id: string, create?: { skill: string;
   let h: any, root: any;
   let budgetError: Error | undefined; // 查账本失败的原因，留给命令行报
 
+  /**
+   * 断在半路的回复最多可能花多少。输入按全部会话内容的字节数算（一个 token 至少一个字节；工具、技能和固定的提示词另加），
+   * 输出按请求里的 maxTokens 算。往高了估：停早了可以批准，漏记了预算就拦不住。
+   */
+  async function worst(u: Usage): Promise<bigint> {
+    const output = Math.max(u.output, model.maxTokens);
+    if (tokens(u) > 0) return price({ ...u, output }); // 开头已经报过输入（Anthropic 格式），只有输出不知道
+    let input = Buffer.byteLength(JSON.stringify(offered) + skill.body) + 8192;
+    for (let cursor: any; ;) {
+      const page: any = await root.entries({}, 200, cursor, cx);
+      for (const e of page.items) input += Buffer.byteLength(JSON.stringify(e.model ?? []));
+      cursor = page.next;
+      if (cursor === undefined || page.items.length === 0) break;
+    }
+    input = Math.min(input, model.contextWindow);
+    const [plain, cached] = [{ ...u, input, output }, { ...u, cacheWrite: input, output }].map(price); // 写缓存可能更贵
+    return plain > cached ? plain : cached;
+  }
+
   /** 把还没入账的模型调用记进账本。按会话条目编号去重，所以什么时候调、调几遍都一样。 */
   let seen = 0; // 这个编号以前的条目都入过账了
   async function record() {
@@ -147,22 +185,22 @@ export async function openRun(s: Settings, id: string, create?: { skill: string;
       for (const e of page.items) {
         top = Math.max(top, e.id);
         const m: any = e.model?.[0];
-        if (m?.role === "assistant") replies.push({ entry: String(e.id), provider: m.provider, model: m.model, stopReason: m.stopReason, usage: m.usage });
+        if (m?.role === "assistant") replies.push(reply(String(e.id), m));
       }
       cursor = page.next;
       if (cursor === undefined || page.items.length === 0) break;
     }
-    for (const { entry, provider, model, stopReason, usage: u } of replies) {
-      if (recorded.has(entry)) continue;
+    for (const { entry, provider, model: modelId, state, usage: u } of replies) {
+      if (recorded.has(entry) || state === "rejected") continue;
       const prompt = u.input + u.cacheRead + u.cacheWrite;
-      if (prompt + u.output === 0) {
-        if (stopReason === "error" || stopReason === "aborted") continue; // 没有用量的失败请求，没有可记的
+      if (state === "done" && prompt + u.output === 0)
         throw new Error(`第 ${entry} 条模型回复没有报用量，算不出费用。确认花费后手工在 llm_usage 补一条才能继续`);
-      }
-      if (provider !== ref.provider || model !== ref.modelId)
-        throw new Error(`第 ${entry} 条回复来自 ${provider}/${model}，现在配置的是 ${ref.provider}/${ref.modelId}，不知道它的单价。换回原来的模型配置再开一次`);
-      await ledger.record(id, { entry, model: `${provider}/${model}`, prompt, output: u.output, cost: price(u) });
+      if (provider !== ref.provider || modelId !== ref.modelId)
+        throw new Error(`第 ${entry} 条回复来自 ${provider}/${modelId}，现在配置的是 ${ref.provider}/${ref.modelId}，不知道它的单价。换回原来的模型配置再开一次`);
+      const cost = state === "cut" ? await worst(u) : price(u);
+      await ledger.record(id, { entry, model: `${provider}/${modelId}`, prompt, output: u.output, cost });
       recorded.add(entry);
+      if (state === "cut") console.error(`第 ${entry} 条模型回复断在半路，真实用量不知道，按上限记 ${dollars(cost)} 美元（查到实际花费后可以改 llm_usage）`);
     }
     seen = top;
     if (compactions.size) {
@@ -204,8 +242,7 @@ export async function openRun(s: Settings, id: string, create?: { skill: string;
       beforeRequest: (_request: any, api: any) => gate(api),
       afterResponse: (m: any, api: any) => {
         const meta = readMeta(s, id);
-        const reply = { entry: `compaction-${api.taskId}-${m.timestamp}`, provider: m.provider, model: m.model, stopReason: m.stopReason, usage: m.usage };
-        writeMeta(s, id, { ...meta, unrecorded: [...(meta.unrecorded ?? []), reply] });
+        writeMeta(s, id, { ...meta, unrecorded: [...(meta.unrecorded ?? []), reply(`compaction-${api.taskId}-${m.timestamp}`, m)] });
       },
     }),
     hook(ToolTask, {
@@ -239,12 +276,28 @@ export async function openRun(s: Settings, id: string, create?: { skill: string;
     onReport: (r: any) => reports.push(JSON.stringify(r, (_, v) => (v instanceof Error ? v.message : v))),
   }, cx);
   root = await h.root(cx, { agent: { model: ref, maxTurns: s.maxTurns } });
+  /**
+   * 等到没有任务在跑。内核会在回答的同时在后台压缩上下文，那也是一次花钱的模型调用：不等它就退出，
+   * 钱花了却没记账，摘要也丢了，下次又重来一遍。没让内核跑起来过（比如只导出）就不用等。
+   */
+  async function quiet() {
+    for (let i = 0; started && h.wake().active; i++) {
+      if (i === 5) console.error("等后台的上下文压缩做完再退出");
+      await new Promise((r) => setTimeout(r, 100));
+    }
+  }
+  let started = false;
   return {
-    id, h, root, skill, reports,
+    id, h, root, skill, reports, quiet,
+    /** 内核开始跑任务之前调一下。 */
+    start: () => { started = true; },
+    started: () => started,
     /** 入账并返回合计，单位微美元。 */
     cost: async () => { await record(); return (await ledger.totals(id)).run; },
     budgetError: () => budgetError,
-    close: async () => { await h.close(cx); await mcp.close(); await ledger.close(); },
+    close: async () => {
+      try { await quiet(); } finally { await h.close(cx); await mcp.close(); await ledger.close(); }
+    },
   };
 }
 

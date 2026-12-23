@@ -2,7 +2,10 @@
 import assert from "node:assert/strict";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
+import pg from "pg";
+import { reply } from "../src/agent.ts";
 import { micros, pricer } from "../src/ledger.ts";
 import { sandbox, until } from "./helpers.ts";
 
@@ -62,13 +65,35 @@ test("单次上限用完后再问一句：一次请求都不发；强杀、重�
   assert.equal((await s.cli(...run("r1", "--cap", "0.5", "第一问"))).code, 0); // 花了 0.525，没有工具调用，工具门没机会拦
   assert.equal(s.llm.requests().length, 1);
 
-  // 休眠前后强杀：等它提交了问题就杀，时机各不相同
-  for (const wait of [0, 20, 60]) {
-    const p = chat(s, "第二问");
-    await until(() => meta(s).parked.length === 1 || p.child.exitCode !== null);
-    await new Promise((r) => setTimeout(r, wait));
+  // 两次强杀，一次在休眠落盘前，一次在落盘后。锁住账本表，进程就停在查合计那一步，时机不靠运气。
+  const asleep = () => {
+    const db = new DatabaseSync(join(s.dir, "runs/r1.sqlite"), { readOnly: true });
+    try { return db.prepare("select 1 from tasks where status = 'sleeping' and record like '%quant.budget%'").all().length; } finally { db.close(); }
+  };
+  const lock = "begin; lock table llm_usage in access exclusive mode";
+  const queued = (n: number) => until(async () =>
+    (await s.db.admin.query("select 1 from pg_locks where not granted and relation = 'llm_usage'::regclass")).rowCount === n);
+  const second = new pg.Client({ connectionString: s.db.url });
+  await second.connect();
+  t.after(() => second.end());
+  for (const when of ["落盘前", "落盘后"]) {
+    const p = s.start("chat", "r1");
+    await until(() => p.out().includes("> "));
+    await s.db.admin.query(lock);
+    p.child.stdin.write("第二问\n"); // 第二轮是同一句话，内核按内容认得，只是接着跑
+    await queued(1); // 预算门正在等账本
+    if (when === "落盘后") {
+      const next = second.query(lock); // 排在它后面：放它查完这一次，下一次（退出前算合计）又停住
+      await queued(2);
+      await s.db.admin.query("rollback");
+      await next;
+      await until(() => asleep() === 1);
+    }
+    assert.equal(asleep(), when === "落盘后" ? 1 : 0);
+    assert.equal(meta(s).parked.length, when === "落盘后" ? 1 : 0);
     p.child.kill("SIGKILL");
-    await p.done;
+    assert.equal((await p.done).code, null); // 确实是被杀的，不是自己先退出了
+    await (when === "落盘后" ? second : s.db.admin).query("rollback");
     assert.equal(s.llm.requests().length, 1);
   }
   const stopped = await s.cli("resume", "r1");
@@ -237,4 +262,109 @@ test("模型的 Key 不会传给工具服务", async (t) => {
   assert.equal((await s.cli(...run("r1", "研究一下动量"))).code, 0);
   assert.equal((s.llm.requests()[0] as any).model, "fake");
   assert.deepEqual(s.calls().filter((c) => c.includes("Key")), []);
+});
+
+test("失败的请求算不算钱：只有确定没计费的才不记，说不准的都按断在半路算", () => {
+  const none = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+  const state = (m: any) => reply("1", { stopReason: "error", content: [], usage: none, ...m }).state;
+  assert.equal(state({ errorMessage: '401: {"message":"x"}' }), "rejected");
+  assert.equal(state({ errorMessage: "529 overloaded" }), "rejected");
+  assert.equal(state({ errorMessage: "Connection error.: connect ECONNREFUSED 127.0.0.1:1" }), "rejected");
+  assert.equal(state({ errorMessage: "Connection error.: read ECONNRESET" }), "cut"); // 请求发出去了，对方可能已经在算
+  assert.equal(state({ errorMessage: "Request timed out." }), "cut");
+  assert.equal(state({ errorMessage: "500 oops", responseId: "x" }), "cut");
+  assert.equal(state({ errorMessage: "500 oops", content: [{ type: "text", text: "半句" }] }), "cut");
+  assert.equal(state({ stopReason: "aborted", content: [{ type: "text", text: "半句" }] }), "cut"); // 流到一半进程被杀，重开时落下的
+  assert.equal(state({ usage: { ...none, input: 7, output: 1 } }), "cut"); // 只有开头那次用量
+  assert.equal(state({ usage: { ...none, input: 7, output: 50 }, rawStopReason: "refusal" }), "done");
+  assert.equal(state({ stopReason: "stop" }), "done"); // 答完了却没用量，入账时报错
+});
+
+test("回复断在半路：按上限入账，单次上限拦得住内核的重试", async (t) => {
+  const s = await sandbox(t, [{ cut: "说到一半" }]);
+  const r = await s.cli(...run("r1", "--cap", "0.5", "第一问"));
+  assert.equal(r.code, 3, r.out);
+  assert.match(r.out, /断在半路，真实用量不知道，按上限记 0\.\d{4} 美元/);
+  // 每次至少 8000 输出 × 25 = 0.2 美元，输入再加几分钱：第二次之后就过了 0.5
+  assert.equal(s.llm.requests().length, 2);
+  const { rows } = await s.db.admin.query("select cost_usd::float as usd from llm_usage");
+  assert.equal(rows.length, 2);
+  for (const { usd } of rows) assert.ok(usd > 0.25 && usd < 0.35, String(usd));
+});
+
+test("回复流到一半进程被杀：重开后自动重发一次，断掉的那次按上限入账", async (t) => {
+  const s = await sandbox(t, [{ cut: "说到一半" }, "做完了"], {}, { cutAfter: 60_000 });
+  const p = s.start(...run("r1", "--cap", "100", "第一问"));
+  await until(() => s.llm.requests().length === 1);
+  await new Promise((r) => setTimeout(r, 1000)); // 内核每 100 毫秒把收到的半句落盘一次
+  p.child.kill("SIGKILL");
+  await p.done;
+  const again = await s.cli("resume", "r1");
+  assert.equal(again.code, 0, again.out);
+  assert.match(again.out, /断在半路[\s\S]*做完了/);
+  assert.equal(s.llm.requests().length, 2);
+  const { rows } = await s.db.admin.query("select cost_usd::float as usd from llm_usage order by entry_id::int");
+  assert.equal(rows.length, 2);
+  assert.ok(rows[0].usd > 0.25 && rows[0].usd < 0.35);
+  assert.equal(rows[1].usd, 0.525);
+});
+
+test("Anthropic 格式断在半路：输入开头报过，按报的算；输出按上限算", async (t) => {
+  const s = await sandbox(t, [{ cut: "说到一半" }, "做完了"], { ANTHROPIC_API_KEY: "test-key" }, { model: EXAMPLES["anthropic-messages"] });
+  const r = await s.cli(...run("r1", "--cap", "5", "第一问"));
+  assert.equal(r.code, 0, r.out);
+  const { rows } = await s.db.admin.query("select cost_usd from llm_usage order by entry_id::int");
+  // 第一次：7×4 + 2000×5 + 32000×20 = 650028 微美元；第二次照常
+  assert.deepEqual(rows.map((x: any) => x.cost_usd), ["0.650028", "0.002928"]);
+});
+
+test("对方直接回错误码：不计费；没答成就退出码 1，list 看得到，resume 不会当成功", async (t) => {
+  const s = await sandbox(t, ["第一个回答", { status: 401 }, "第三个回答"]);
+  assert.equal((await s.cli(...run("r1", "--cap", "100", "第一问"))).code, 0);
+  const bad = await s.cli(...run("r1", "第二问"));
+  assert.equal(bad.code, 1, bad.out);
+  assert.match(bad.out, /没跑完：model_error.*401/);
+  assert.deepEqual(await s.db.spent(), { n: 1, usd: "0.525000" });
+  assert.match((await s.cli("list")).out, /没跑完：model_error/);
+  const again = await s.cli("resume", "r1");
+  assert.equal(again.code, 1, again.out);
+  assert.doesNotMatch(again.out, /第一个回答/);
+  assert.equal(s.llm.requests().length, 2);
+  assert.equal((await s.cli(...run("r1", "第三问"))).code, 0);
+  assert.doesNotMatch((await s.cli("list")).out, /没跑完/);
+});
+
+test("wake 叫醒后没跑完：退出码 1，list 里有标记", async (t) => {
+  const s = await sandbox(t, [["list_datasets", {}], { status: 401 }]);
+  await s.db.daily("0.5");
+  assert.equal((await s.cli(...run("r1", "--cap", "100", "研究一下动量"))).code, 3);
+  await s.db.shift("1 day");
+  const r = await s.cli("wake");
+  assert.equal(r.code, 1, r.out);
+  assert.match(r.out, /叫醒 r1[\s\S]*没跑完：model_error[\s\S]*r1 叫醒后没跑完/);
+  assert.match((await s.cli("list")).out, /没跑完：model_error/);
+  assert.equal(s.llm.requests().length, 2);
+});
+
+test("后台压缩：答完等它做完再退出，花费入账，摘要用得上，下次不再重来", async (t) => {
+  const s = await sandbox(t, ["回答"], {}, { summaryAfter: 1500, model: { contextWindow: 145_000 } });
+  const summaries = () => s.llm.requests().filter((r: any) => JSON.stringify(r).includes("context summarization assistant")).length;
+  assert.equal((await s.cli(...run("r1", "--cap", "100", "开头的问题"))).code, 0);
+  assert.equal(summaries(), 0);
+  // 上次报了 10.1 万 token，加上这句约 2 万，过了后台线（145000 - 16384 - 32768），没到阻塞线（145000 - 16384）：
+  // 发对话请求的同时，另发一个压缩请求
+  const second = await s.cli(...run("r1", "很长的背景。".repeat(14_000)));
+  assert.equal(second.code, 0, second.out);
+  assert.match(second.out, /已花 1\.5750 美元/); // 两次对话加一次压缩
+  assert.equal(summaries(), 1);
+  assert.deepEqual(await s.db.spent(), { n: 3, usd: "1.575000" });
+  const p = chat(s, "第三问");
+  await until(() => p.out().split("> ").length === 3);
+  p.child.stdin.write("\n");
+  assert.equal((await p.done).code, 0, p.out());
+  assert.equal(summaries(), 1);
+  const last: any = s.llm.requests().at(-1);
+  assert.match(JSON.stringify(last.messages), /摘要/);
+  assert.doesNotMatch(JSON.stringify(last.messages), /开头的问题/); // 已经换成摘要
+  assert.deepEqual(await s.db.spent(), { n: 4, usd: "2.100000" });
 });

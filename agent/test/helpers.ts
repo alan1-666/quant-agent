@@ -63,7 +63,7 @@ export async function sandbox(t: T, script: Step[], extraEnv: Record<string, str
     child.stdout.on("data", (d) => (out += d));
     child.stderr.on("data", (d) => (out += d));
     const done = new Promise<{ code: number | null; out: string }>((r) => child.on("close", (code) => r({ code, out })));
-    return { child, done };
+    return { child, done, out: () => out };
   };
   const read = (name: string) => (existsSync(join(dir, name)) ? readFileSync(join(dir, name), "utf8") : "");
   return {
@@ -74,9 +74,9 @@ export async function sandbox(t: T, script: Step[], extraEnv: Record<string, str
   };
 }
 
-export async function until(check: () => boolean, ms = 20_000) {
+export async function until(check: () => boolean | Promise<boolean>, ms = 20_000) {
   for (const end = Date.now() + ms; Date.now() < end;) {
-    if (check()) return;
+    if (await check()) return;
     await new Promise((r) => setTimeout(r, 50));
   }
   throw new Error("等超时了");
