@@ -1,0 +1,14 @@
+{
+ "candidate_id": 12,
+ "strategy_id": 2,
+ "sha256": "e76f4b219c3954a03390e17e729c01891ba67e2c57aabf68b9a2c019a8cd4435",
+ "stage": "LIVE_SMALL",
+ "account_id": 7,
+ "mode": "live",
+ "capital": 50012345678,
+ "leverage_bp": 20000,
+ "instruments": [
+  1,
+  2
+ ]
+}
