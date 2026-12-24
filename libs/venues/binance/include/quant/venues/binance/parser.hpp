@@ -5,6 +5,7 @@
 // 行情帧走 FrameParser（simdjson，热路径），REST 应答和用户数据流走下面的 parse_* 函数。
 // 内容不对一律抛 ParseError，不猜、不给默认值。报错信息里不带原文：里面可能有 listenKey。
 
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -50,8 +51,11 @@ private:
 // 按时间升序。backfill = 1，exch_ts = 0（这个接口不给时间）。
 std::vector<core::Kline> parse_klines(std::string_view body, const core::Instrument& in,
                                       std::int64_t recv_ts);
+// 资金费率一次要这么多条。再多就是另一个更紧的限额。
+inline constexpr std::size_t kFundingPage = 200;
 // 真正结算过的资金费率：settled = 1，next_ns 是那次结算的整点（币安给的时间会晚几毫秒）。
 // 同一次结算有常规和特殊两种费率时加在一起。index 这个接口不给，填 0。
+// 一页满了时，最后那次结算的两种费率可能被切在两页，所以不给它，下一页从它开始要。
 std::vector<core::Funding> parse_funding_rates(std::string_view body, const core::Instrument& in,
                                                std::int64_t recv_ts);
 std::int64_t parse_server_time_ms(std::string_view body);

@@ -56,6 +56,8 @@ void Throttle::run(Priority priority, int weight, std::function<void(bool)> job)
 }
 
 void Throttle::on_response(int status, std::string_view retry_after) {
+    if (status == 429 || status == 418)
+        limited_.fetch_add(1, std::memory_order_relaxed);
     limiter_.on_response(status, retry_after, mono_now_ns());
 }
 
@@ -273,7 +275,11 @@ void Client::funding(const std::string& coin, std::int64_t from_ms,
                      Callback<std::vector<std::pair<std::int64_t, std::int64_t>>> cb) {
     Action req{{"type", "fundingHistory"}, {"coin", coin}, {"startTime", from_ms}};
     info<std::vector<std::pair<std::int64_t, std::int64_t>>>(
-        req.dump(), 21, std::move(cb), [this](std::string_view b) { return parser_.funding(b); });
+        req.dump(), 21, std::move(cb), [this](std::string_view b) {
+            auto rows = parser_.funding(b);
+            throttle_.owe(static_cast<int>(rows.size() / 20)); // 每 20 条另计 1
+            return rows;
+        });
 }
 
 // ---- 账户 ----

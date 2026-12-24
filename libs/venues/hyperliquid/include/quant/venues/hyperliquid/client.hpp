@@ -8,6 +8,7 @@
 // 结果分四种（Status）。交易类请求：
 //   NotSent 和 Refused 可以当作没发生；Unknown 不知道对方收没收到，绝不能重发，要先查单。
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <deque>
@@ -75,6 +76,7 @@ public:
     // 有些接口按返回的条数另外计权重，收到响应才知道。
     void owe(int weight) { debt_ += weight; }
     void on_response(int status, std::string_view retry_after);
+    std::uint64_t limited() const { return limited_; } // 被 429、418 挡过几次。别的线程可以读
 
 private:
     struct Job {
@@ -87,6 +89,7 @@ private:
     int capacity_;
     net::RateLimiter limiter_;
     std::int64_t debt_ = 0;
+    std::atomic<std::uint64_t> limited_{0};
     std::deque<Job> queues_[3];
     core::Histogram* waited_;
 };
@@ -127,6 +130,7 @@ public:
     const Universe& universe() const { return universe_; }
     void candles(const core::Instrument& in, std::int64_t from_ms, std::int64_t to_ms,
                  Callback<std::vector<core::Kline>> cb);
+    // 结算过的费率：（毫秒，费率）。一次最多 500 条，从 from_ms 数起。
     void funding(const std::string& coin, std::int64_t from_ms,
                  Callback<std::vector<std::pair<std::int64_t, std::int64_t>>> cb);
 

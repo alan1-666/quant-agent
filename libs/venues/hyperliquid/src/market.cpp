@@ -42,12 +42,14 @@ std::vector<std::uint32_t> ids(const Config& config) {
 Market::Market(Context& ctx)
     : ctx_(ctx), client_(ctx.io, ctx.tls, ctx.config.client, ctx.throttle),
       parser_(ctx.config.market.instruments),
+      live_funding_ms_((utc_now_ns() / kMsNs / kHourMs + 1) * kHourMs),
       staleness_(core::Venue::Hyperliquid, ids(ctx.config), utc_now_ns()) {
-    const std::int64_t now_ms = utc_now_ns() / kMsNs;
+    // 每小时整点结算。第一根线那时有效的费率，是起点之前最近那个整点结的，从它补起
+    const std::int64_t from_ms = ctx.config.market.bars_from_ns / kMsNs;
     for (const auto& in : ctx.config.market.instruments)
         instruments_.push_back({.info = in,
                                 .bars = md::BarSequence(in.id, ctx.config.market.bars_from_ns),
-                                .next_funding_ms = (now_ms / kHourMs + 1) * kHourMs});
+                                .next_funding_ms = from_ms / kHourMs * kHourMs});
 }
 
 void Market::stop() {
@@ -158,7 +160,7 @@ void Market::on_frame(std::uint32_t conn, std::int64_t recv_ts, std::string_view
     case Kind::Funding: {
         const auto& x = std::get<core::Funding>(f.msg);
         Instrument& i = at(x.instrument_id);
-        if (recv_ts / kMsNs < i.next_funding_ms)
+        if (recv_ts / kMsNs < std::max(i.next_funding_ms, live_funding_ms_))
             i.at_settlement = x;
         i.funding = x;
         ctx_.emit(x);
@@ -299,15 +301,23 @@ void Market::fetch_funding(Instrument& i) {
         for (const auto& [ms, rate] : r.value) {
             if (ms < i.next_funding_ms)
                 continue;
-            core::Funding f = i.at_settlement.mark > 0 ? i.at_settlement : i.funding;
+            const bool live = ms >= live_funding_ms_;
+            if (live && i.funding.mark == 0) // 没有价格，账户会记成 0 元，而且不会再记
+                return log(i.info.symbol + " 刚结算的资金费率先不给，等标记价格推来。K 线也等它");
+            core::Funding f{.instrument_id = i.info.id};
+            if (live)
+                f = i.at_settlement.mark > 0 ? i.at_settlement : i.funding;
             f.exch_ts = ms * kMsNs;
             f.recv_ts = utc_now_ns();
-            f.settled = 1;
+            f.settled = live ? 1 : 2;
             f.rate = rate;
             f.next_ns = ms / kMinuteMs * kMinuteMs * kMsNs; // 真实的时间是整点后几十毫秒
             ctx_.emit(f);
             i.next_funding_ms = (ms / kHourMs + 1) * kHourMs;
+            i.funding_at = 0; // 有进展，后面还有欠的就马上接着要
         }
+        if (i.first && ctx_.chain_ms >= i.next_funding_ms)
+            log(i.info.symbol + " 的历史资金费率还没给全，5 秒后再拉。K 线等它补完再开始");
     });
 }
 
@@ -333,12 +343,14 @@ void Market::tick(std::int64_t mono) {
     for (auto& i : instruments_) {
         // 推送里还没有下一分钟的线时，早去了也认定不了收没收完
         const std::int64_t open_ms = i.bars.next_open_ns() / kMsNs, end_ms = open_ms + kMinuteMs;
-        if (!i.fetching && mono >= i.fetch_at &&
+        // 启动时先等费率补完：线先到的话，策略预热时会把「还没有费率」当成 0 记下来。
+        // 平时过了整点 2 秒才去问，太早多半还查不到；启动时 K 线在等，到了整点就问。
+        const bool owed = ctx_.chain_ms >= i.next_funding_ms + (i.first ? 0 : 2 * kSettleMs);
+        if (!i.fetching && mono >= i.fetch_at && !(i.first && owed) &&
             ctx_.chain_ms >= end_ms + (i.seen_from(end_ms) ? kSettleMs : quiet_ms(open_ms)))
             fetch_bars(i);
-        // 没有标记价格就没法记结算，等第一条推送
-        if (!i.funding_busy && mono >= i.funding_at && i.funding.mark > 0 &&
-            ctx_.chain_ms >= i.next_funding_ms + 2 * kSettleMs)
+        if (owed && !i.funding_busy && mono >= i.funding_at &&
+            (i.next_funding_ms < live_funding_ms_ || i.funding.mark > 0))
             fetch_funding(i);
     }
 }

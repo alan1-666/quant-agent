@@ -331,6 +331,8 @@ std::vector<core::Funding> parse_funding_rates(std::string_view body, const Inst
                 out.push_back(f);
             }
         }
+        if (rows.size() >= kFundingPage && out.size() > 1)
+            out.pop_back();
         return out;
     });
 }

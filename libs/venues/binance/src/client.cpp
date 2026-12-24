@@ -923,7 +923,7 @@ void Client::funding_rates(std::uint32_t instrument_id, std::int64_t from_ns,
     Op op = impl_->market_op(1, "/fapi/v1/fundingRate",
                              {{"symbol", in.symbol},
                               {"startTime", std::to_string(from_ns / 1'000'000)},
-                              {"limit", "200"}}); // 超过 200 条是另一个更紧的限额
+                              {"limit", std::to_string(kFundingPage)}});
     op.funding = true;
     op.done = finish<std::vector<core::Funding>>(std::move(cb), [&in](const std::string& body) {
         return parse_funding_rates(body, in, utc_now_ns());

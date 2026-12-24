@@ -191,6 +191,8 @@ void Impl::write_metrics(std::string& out) const {
     type("reconnects_total", "counter");
     value("reconnects_total", ",stream=\"market\"", metrics_.market_reconnects.load());
     value("reconnects_total", ",stream=\"private\"", metrics_.private_reconnects.load());
+    type("rate_limited_total", "counter");
+    value("rate_limited_total", "", ctx_.throttle.limited());
     type("parse_errors_total", "counter");
     value("parse_errors_total", "", metrics_.parse_errors.load());
     type("bar_conflicts_total", "counter");

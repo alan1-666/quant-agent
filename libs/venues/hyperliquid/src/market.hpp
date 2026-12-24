@@ -47,10 +47,10 @@ private:
         bool seen_from(std::int64_t open_ms) const { // 这一分钟，或者更后面的
             return !seen.empty() && seen.rbegin()->first >= open_ms;
         }
-        std::int64_t last_close = 0;   // 最近放出的一根的收盘价
-        core::Funding funding{};       // 最新的预测值
-        core::Funding at_settlement{}; // 结算那一刻之前的最后一次
-        std::int64_t next_funding_ms = 0;
+        std::int64_t last_close = 0;      // 最近放出的一根的收盘价
+        core::Funding funding{};          // 最新的预测值
+        core::Funding at_settlement{};    // 结算那一刻之前的最后一次
+        std::int64_t next_funding_ms = 0; // 还没发过的最早一次结算（整点）
         bool funding_busy = false;
         std::int64_t funding_at = 0;
     };
@@ -76,6 +76,7 @@ private:
     std::int64_t conn_ms_ = 0;      // 这条连接订阅好的时候，交易所的时间
     std::int64_t ping_at_ = 0, load_at_ = 0, check_at_ = 0, subscribe_at_ = 0;
     bool loading_ = false, loaded_ = false, accounts_ready_ = false;
+    std::int64_t live_funding_ms_; // 启动后的第一个整点。这之前的结算算历史，账户不记账
     std::vector<Instrument> instruments_;
     md::Staleness staleness_;
     std::vector<core::MdStatus> status_;

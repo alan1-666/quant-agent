@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <memory>
 #include <optional>
 #include <set>
 #include <string>
@@ -351,6 +352,20 @@ TEST_F(HyperliquidClient, ThrottleLetsCancelGoFirst) {
     ASSERT_TRUE(run_until([&] { return order.size() == 8; }));
 }
 
+// 历史结算这个接口按返回的条数另计权重，每 20 条 1 个
+TEST_F(HyperliquidClient, FundingHistoryPaysForRows) {
+    Throttle t(io, 250); // 容量 125
+    Client c(io, tls, config, t);
+    ex.chain_ms = 499 * 3'600'000;
+    using Rows = std::vector<std::pair<std::int64_t, std::int64_t>>;
+    const auto r = get<Rows>([&](auto cb) { c.funding("BTC", 0, cb); });
+    ASSERT_TRUE(r.ok()) << r.error;
+    EXPECT_EQ(r.value.size(), 500u);
+    bool sent = false; // 查询本身 21，剩 104；再扣 25 条数的，就不够 95 了
+    t.run(Priority::Info, 95, [&](bool) { sent = true; });
+    EXPECT_FALSE(sent);
+}
+
 // 额度紧的时候，单张撤单和全撤（包括它列挂单的那一步）都排在已经等着的查询前面
 TEST_F(HyperliquidClient, CancelsOvertakeQueuedQueries) {
     ASSERT_TRUE(verify().ok());
@@ -421,7 +436,7 @@ protected:
     std::string logs;
     Metrics metrics;
     NullSink sink;
-    std::optional<Context> ctx;
+    std::unique_ptr<Context> ctx;
     std::int64_t skip_ns = 0; // 假装过了这么久
     asio::steady_timer beat{io};
     std::function<void()> tick;
@@ -438,12 +453,12 @@ protected:
         c.market = {.instruments = {in}, .bars_from_ns = now_ms() / 60'000 * 60'000'000'000};
         c.client = config;
         c.log = [&](std::string_view s) { logs += std::string(s) + "\n"; };
-        ctx.emplace(Context{.io = io,
-                            .tls = tls,
-                            .config = c,
-                            .metrics = metrics,
-                            .throttle = Throttle(io, 1200),
-                            .sink = &sink});
+        ctx.reset(new Context{.io = io,
+                              .tls = tls,
+                              .config = c,
+                              .metrics = metrics,
+                              .throttle = Throttle(io, 1200),
+                              .sink = &sink});
         ctx->changed = [] {};
     }
     template <class Part> void drive(Part& part) {
