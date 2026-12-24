@@ -97,13 +97,13 @@ TEST(TraderCheck, LiveExampleAndItsMistakes) {
     w.config["public_keys"] = {w.key->public_hex()};
     const json good = w.config;
 
-    w.strategy(3, 101, constant_strategy(0.5), {1}, true, now + kDay);
-    w.strategy(4, 101, constant_strategy(0.5), {1}, true, now + kDay); // 账户被占了
-    w.strategy(5, 201, constant_strategy(0.5), {1}, true, now + kDay); // 不是这个场所的品种
+    w.strategy(3, 7, constant_strategy(0.5), {1}, true, now + kDay);
+    w.strategy(4, 7, constant_strategy(0.5), {1}, true, now + kDay); // 账户被占了
+    w.strategy(5, 8, constant_strategy(0.5), {1}, true, now + kDay); // 不是这个场所的品种
     const std::string list = check(w.load(), now);
-    EXPECT_NE(list.find("账户 101：binance_um，实盘"), std::string::npos) << list;
-    EXPECT_NE(list.find("策略 3：账户 101，资金 10000"), std::string::npos) << list;
-    EXPECT_NE(list.find("策略 4：不会加载。账户 101 已经被策略 3 占用"), std::string::npos) << list;
+    EXPECT_NE(list.find("账户 7：binance_um，实盘"), std::string::npos) << list;
+    EXPECT_NE(list.find("策略 3：账户 7，资金 10000"), std::string::npos) << list;
+    EXPECT_NE(list.find("策略 4：不会加载。账户 7 已经被策略 3 占用"), std::string::npos) << list;
     EXPECT_NE(list.find("策略 5：不会加载。"), std::string::npos) << list;
     EXPECT_EQ(list.find("TOPSECRET"), std::string::npos);
     EXPECT_TRUE(fs::is_empty(w.root / "journal")); // 只看，不占交易流水的锁
@@ -144,9 +144,9 @@ TEST(TraderCheck, LiveExampleAndItsMistakes) {
     put(w.root / "state/loaded.json", "{坏");
     bad("loaded.json 读不懂", [] {});
     fs::remove(w.root / "state/loaded.json");
-    put(w.root / "state/paper-101.json", "{坏");
-    EXPECT_NO_THROW(check(w.load(), now)); // 这个账户现在是实盘，用不到它
-    bad("paper-101.json 用不了", [&] {
+    put(w.root / "state/paper-7.json", "{坏");
+    bad("账户 7 跑过模拟盘", [] {}); // 模拟的编号改成实盘，会动到真账户里的仓
+    bad("paper-7.json 用不了", [&] {
         w.config["accounts"][0]["mode"] = "paper";
         w.config["accounts"][0].erase("gateway");
     });

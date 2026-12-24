@@ -25,6 +25,8 @@ HUMAN = {("PAPER", "LIVE_SMALL"), ("LIVE_SMALL", "LIVE")} | {
     (s, "RETIRED") for s in (*GATE_STAGES, "PAPER", *LIVE_STAGES)
 }
 
+LOCK_ACCOUNTS = "lock table approval in share row exclusive mode"
+
 SUMMARY = "id, source_sha256, status, reject_kind, reject_detail, wasm_sha256, stage, origin, build_ms, created"
 BACKTEST = "id, candidate_id, params, env_sha256, status, result, error, created, finished"
 
@@ -156,12 +158,37 @@ def _move(conn, candidate_id: int, to: str, who: str, why: str, allowed: set) ->
         )
 
 
+def check_account(conn, account_id: int, candidate_id: int, *, live: bool) -> None:
+    """一个编号在交易机上只能是模拟或实盘中的一种，也只能给一个策略。不行就抛 ValueError。
+
+    写库的两处（start_paper、record_approval）都要在事务里先锁 approval 再调它：先查再插，不锁挡不住并发。
+    进模拟盘时查的是「签过实盘批准没有」，不只是现在有没有人在用：实盘策略降级以后，交易机上那个编号仍然是实盘账户。
+    """
+    if not live:
+        signed = "select from approval where (payload::jsonb->>'account_id')::int = %s limit 1"
+        if conn.execute(signed, (account_id,)).fetchone() is not None:
+            raise ValueError(f"账户 {account_id} 签过实盘批准，是实盘账户，模拟盘要用另一个编号")
+        return  # 有没有别的策略在用，由 deployment 表的唯一约束管
+    taken = conn.execute(
+        "select c.id from candidate c join lateral (select payload::jsonb as p from approval "
+        "where candidate_id = c.id and stage = c.stage order by id desc limit 1) a on true "
+        "where c.id <> %s and c.stage = any(%s) and (a.p->>'account_id')::int = %s",
+        (candidate_id, list(LIVE_STAGES), account_id),
+    ).fetchone()
+    if taken:
+        raise ValueError(f"账户 {account_id} 正给候选 {taken['id']} 用，一个账户只能给一个策略")
+    if conn.execute("select from deployment where paper_account_id = %s", (account_id,)).fetchone() is not None:  # fmt: skip
+        raise ValueError(f"账户 {account_id} 是模拟账户，实盘要用另一个编号")
+
+
 def start_paper(
     conn, candidate_id: int, *, account_id: int, capital: int, leverage_bp: int, instruments: list[int]
 ) -> int:  # fmt: skip
     """过了门 4 的候选进模拟盘，返回策略号。capital 的单位是 10^-8。"""
     try:
         with conn.transaction():
+            conn.execute(LOCK_ACCOUNTS)
+            check_account(conn, account_id, candidate_id, live=False)
             row = conn.execute(
                 "insert into deployment (candidate_id, paper_account_id, capital, leverage_bp, instruments) "
                 "values (%s, %s, %s, %s, %s) returning strategy_id",
@@ -189,17 +216,8 @@ def record_approval(conn, candidate_id: int, *, was: str, payload: str, signatur
     """
     p = json.loads(payload)
     with conn.transaction():
-        conn.execute("lock table approval in share row exclusive mode")  # 下面先查再插，挡住并发
-        taken = conn.execute(
-            "select c.id from candidate c join lateral (select payload::jsonb as p from approval "
-            "where candidate_id = c.id and stage = c.stage order by id desc limit 1) a on true "
-            "where c.id <> %s and c.stage = any(%s) and (a.p->>'account_id')::int = %s",
-            (candidate_id, list(LIVE_STAGES), p["account_id"]),
-        ).fetchone()
-        if taken:
-            raise ValueError(f"账户 {p['account_id']} 正给候选 {taken['id']} 用，一个账户只能给一个策略")  # fmt: skip
-        if conn.execute("select 1 from deployment where paper_account_id = %s", (p["account_id"],)).fetchone():  # fmt: skip
-            raise ValueError(f"账户 {p['account_id']} 是模拟账户，实盘要用另一个编号")
+        conn.execute(LOCK_ACCOUNTS)
+        check_account(conn, p["account_id"], candidate_id, live=True)
         now = conn.execute("select stage from candidate where id = %s for update", (candidate_id,)).fetchone()  # fmt: skip
         if now is None or now["stage"] != was:
             raise ValueError(f"候选 {candidate_id} 的阶段在签的过程中变了：看的时候是 {was}，现在是 {now and now['stage']}。查清楚再重新批")  # fmt: skip

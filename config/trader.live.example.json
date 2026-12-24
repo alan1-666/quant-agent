@@ -24,28 +24,28 @@
   ],
   "accounts": [
     {
-      "account_id": 101,
+      "account_id": 7,
       "venue": "binance_um",
       "mode": "live",
-      "gateway": {"credentials_file": "/etc/quant/secrets/binance-101.json", "leverage": 3},
+      "gateway": {"credentials_file": "/etc/quant/secrets/binance-7.json", "leverage": 3},
       "day_loss": "0.03",
       "drawdown": "0.1"
     },
     {
-      "account_id": 201,
+      "account_id": 8,
       "venue": "hyperliquid",
       "mode": "live",
       "gateway": {
-        "credentials_file": "/etc/quant/secrets/hyperliquid-201.json",
+        "credentials_file": "/etc/quant/secrets/hyperliquid-8.json",
         "master": "0x0000000000000000000000000000000000000000",
         "leverage": 3
       }
     },
     {
-      "account_id": 301,
+      "account_id": 9,
       "venue": "uniswap_v3_arb",
       "mode": "live",
-      "gateway": {"credentials_file": "/etc/quant/secrets/uniswap-301.json"}
+      "gateway": {"credentials_file": "/etc/quant/secrets/uniswap-9.json"}
     }
   ]
 }

@@ -6,7 +6,7 @@
   "refdata": "/etc/quant/refdata.json",
   "accounts": [
     {
-      "account_id": 101,
+      "account_id": 7,
       "venue": "binance_um",
       "symbols": ["BTCUSDT", "ETHUSDT"],
       "max_exposure": "3000",
@@ -17,7 +17,7 @@
       "gateway": {"credentials_file": "/etc/quant/secrets/guard-binance.json"}
     },
     {
-      "account_id": 201,
+      "account_id": 8,
       "venue": "hyperliquid",
       "symbols": ["BTC", "ETH"],
       "max_exposure": "3000",
@@ -28,7 +28,7 @@
       }
     },
     {
-      "account_id": 301,
+      "account_id": 9,
       "venue": "uniswap_v3_arb",
       "symbols": ["WETHUSDC_500"],
       "max_exposure": "2000",

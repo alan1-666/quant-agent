@@ -89,6 +89,14 @@ def test_one_account_serves_one_strategy(conn, paper):
     with pytest.raises(ValueError, match="账户 102 是模拟账户"):
         sign(conn, b, account=102)  # 一个编号在交易机上只能是模拟或实盘中的一种
     paper("d", 101)  # 下线以后模拟账户也让出来
+    # 反方向也不行：实盘的编号拿去跑模拟，实盘那个就再也续不了签。降级以后也一样，交易机上它还是实盘账户
+    with pytest.raises(ValueError, match="账户 7 签过实盘批准"):
+        paper("e", 7)
+    store.set_stage(conn, b, "PAPER", who="decay", why="")
+    with pytest.raises(ValueError, match="账户 7 签过实盘批准"):
+        paper("f", 7)
+    assert len(store.deployments(conn)) == 3  # 部署的机会没用掉
+    sign(conn, b)
 
 
 def test_only_gate_four_survivors_enter_paper(conn):

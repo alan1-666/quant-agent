@@ -8,6 +8,7 @@
 
 #include "fake_gateway.hpp"
 #include "json_object.hpp"
+#include "paper_gateway.hpp"
 #include "quant/evm/sign.hpp"
 
 namespace quant::trader {
@@ -15,8 +16,13 @@ namespace quant::trader {
 std::vector<LiveAccount> live_accounts(const Config& config, core::Venue venue) {
     std::vector<LiveAccount> out;
     for (const auto& [id, a] : config.accounts)
-        if (a.venue == venue && a.mode == approval::Mode::Live)
+        if (a.venue == venue && a.mode == approval::Mode::Live) {
+            // 模拟盘留下的策略会被装到真账户上，再因为没有实盘批准而下线：真账户里的单被撤掉、仓被平掉
+            if (std::filesystem::exists(PaperGateway::path_of(config.state_dir, id)))
+                throw std::invalid_argument("账户 " + std::to_string(id) +
+                                            " 跑过模拟盘，实盘要用另一个编号");
             out.push_back({id, a.gateway});
+        }
     return out;
 }
 
