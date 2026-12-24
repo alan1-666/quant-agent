@@ -98,6 +98,18 @@ def test_member_months_become_unbroken_spans():
     ]
 
 
+def test_the_last_month_on_the_list_stays_open_until_the_next_selection():
+    ns = lambda month: bn._month_ms(month) * 1_000_000  # noqa: E731
+    spans = [("2026-01", "2026-03"), ("2026-06", "2026-11")]
+    never = mb.NEVER_MS
+    assert mb.member_ns(spans, "2026-11", never) == [[ns("2026-01"), ns("2026-04")], [ns("2026-06"), None]]  # fmt: skip
+    # 名单往后写了一个月，它没再入选，就到月底为止
+    assert mb.member_ns(spans, "2026-12", never)[-1] == [ns("2026-06"), ns("2026-12")]
+    # 已经定了下架时刻的，到那一刻为止，哪怕它还在最新的名单里
+    cut = bn._month_ms("2026-11") + 3_600_000
+    assert mb.member_ns(spans, "2026-11", cut)[-1] == [ns("2026-06"), cut * 1_000_000]
+
+
 def test_quieter_coins_pay_more_slippage():
     got = [mb.slippage_for(x) for x in (5e9, 1e9, 9e8, 3e7, 2.9e7, 5e6, 4e6, 0)]
     assert got == ["0.0002", "0.0002", "0.0005", "0.0005", "0.001", "0.001", "0.002", "0.002"]
@@ -155,6 +167,11 @@ def test_spans_are_joined_and_the_delisted_one_stops_on_time(tmp_path):
 
     doc = json.loads((tmp_path / "refdata.json").read_text())["instruments"]
     assert doc[0] == btc and doc[1]["id"] == 29 and doc[1]["slippage"] == "0.002"
+    ns = lambda ms: ms * 1_000_000  # noqa: E731
+    assert doc[1]["members"] == [
+        [ns(bn._month_ms("2022-03")), ns(bn._month_ms("2022-04"))],
+        [ns(bn._month_ms("2022-05")), ns(CUT)],
+    ]
     assert not list((tmp_path / "raw/binance_um/klines_1m").rglob("*.zip"))
 
     # 原始文件清掉了，重跑也不再下载，只问一次 exchangeInfo
@@ -268,7 +285,8 @@ def test_a_span_after_the_delisting_means_the_list_is_wrong(tmp_path):
 
 def test_a_coin_without_a_trading_rule_is_left_out(tmp_path, monkeypatch):
     ids = {"binance_um": {"GONEUSDT": 6}}
-    for name, doc in (("instruments", ids), ("research", {"lockbox_start": "2026-06-01"})):
+    for name, doc in (("instruments", ids), ("research", {"lockbox_start": "2026-06-01"}),
+                      ("universe", {"rule": {"last": "2026-11"}})):  # fmt: skip
         (tmp_path / "config").mkdir(exist_ok=True)
         (tmp_path / f"config/{name}.json").write_text(json.dumps(doc))
     monkeypatch.setattr(mb, "REPO", tmp_path)

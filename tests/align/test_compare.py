@@ -202,6 +202,51 @@ def test_a_boot_that_died_before_sending_is_told_apart_from_the_next_one():
     assert (d["kind"], d["why"], d["core"][0]["weight"]) == ("not_in_replay", "同一刻的输出比重放的多", 0.5)  # fmt: skip
 
 
+def test_a_changing_list_explains_some_differences_and_only_those():
+    """品种 2 在第 3 分钟收盘时离开、第 6 分钟开盘时回来。品种 9 没有列进配置，交易进程从不发它。"""
+    lists = {2: [[0, START + 3 * MIN], [START + 6 * MIN, None]]}
+
+    def report(replay, core):
+        calls, targets = replay_of(*((m, 1, 0, legs) for m, legs in replay))
+        return c.compare_targets(calls | {"members": lists}, targets, core_of(*core), 3)
+
+    replay = [
+        (2, [(1, 0.5), (2, 0.5), (9, 0.0)]),
+        (3, [(1, 0.4), (2, 0.6)]),  # 模块还不知道它走了，交易进程改成 0
+        (4, [(1, 0.5), (2, 0.0)]),  # 模块自己归零，那时已经不在名单里，不发
+        (5, [(2, 0.0), (9, 0.0)]),  # 去完就空了
+        (7, [(1, 0.5), (2, 0.25)]),
+        (8, [(1, 0.5), (2, 0.0)]),
+    ]
+    core = [
+        (2, [(1, 0.5), (2, 0.5)]),
+        (3, [(1, 0.4), (2, 0.0)]),
+        (4, [(1, 0.5)]),
+        (6, [(2, 0.0)]),  # 仓位还在，补的 0；重放没有这一次
+        (7, [(1, 0.5), (2, 0.25)]),
+        (8, [(1, 0.5), (2, 0.0)]),
+    ]
+    replay.insert(4, (6, []))
+    got = report(replay, core)
+    assert got.ok, got.diffs
+    assert (got.summary["replay_outputs"], got.summary["core_outputs"]) == (5, 5)
+
+    # 在名单里、该平仓的 0 漏发了
+    (d,) = report(replay, [*core[:-1], (8, [(1, 0.5)])]).diffs
+    assert (d["kind"], d["bar_close_ns"]) == ("count", START + 8 * MIN)
+    # 不在名单里却给了仓位
+    (d,) = report(replay, [*core[:2], (4, [(1, 0.5), (2, 0.1)]), *core[3:]]).diffs
+    assert (d["kind"], d["bar_close_ns"]) == ("count", START + 4 * MIN)
+    # 只发了一半的，去掉几个以后还是一半
+    half = core_of(*core)
+    half = half[~((half["bar_close_ns"] == START + 3 * MIN) & (half["instrument_id"] == 1))]
+    calls, targets = replay_of(*((m, 1, 0, legs) for m, legs in replay))
+    assert not c.compare_targets(calls | {"members": lists}, targets, half, 3).ok
+    # 成员固定的策略照旧，一个都不去掉
+    calls, targets = replay_of((2, 1, 0, [(1, 0.5), (9, 0.0)]))
+    assert kinds(c.compare_targets(calls, targets, core_of((2, [(1, 0.5)])), 3)) == ["count"]
+
+
 def test_nothing_to_compare_is_not_agreement():
     calls, targets = replay_of((1, 1, 1, []))
     with pytest.raises(c.AlignError, match="一次调用都没有"):

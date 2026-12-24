@@ -38,8 +38,8 @@ namespace quant::trader {
 approval::Policy policy_of(const Config& config);
 // 按清单要什么样的账户。K 线周期写在模块里，加载以后由 confirm 填。
 AccountSpec spec_of(const approval::Strategy& manifest);
-// 模块加载以后再核一遍：声明的品种要和清单一样，账户要配得出来，品种在这台机器上有行情，补的历史够
-// 预热。不行就抛异常。
+// 模块加载以后再核一遍：声明的品种要和清单一样，账户要配得出来，品种在这台机器上有行情（成员会变的，
+// 现在就在名单里的一个都不能少），补的历史够预热。不行就抛异常。
 void confirm(const Config& config, AccountSpec& spec, const backtest::StrategyHost& host);
 // 模块的限额。没有签名的要限时：谁能写登记库，谁就能放一个进来，它占着策略线程不放，实盘就收不到线，
 // 再久一点看门狗会把整个进程杀掉。有签名的不限：批准的就是这份字节，带着限时在模拟盘上跑过；
@@ -122,7 +122,8 @@ private:
     void trap(Instance& s, std::int64_t now, const std::string& why);
     bool turn(Instance& s, std::int64_t now);
     bool pump(Instance& s, std::int64_t now);
-    const Bar* bar_at(std::uint32_t id, std::int64_t open_time);
+    std::int64_t next_bar(const Instance& s, const core::Instrument& i);
+    const Bar* bar_at(const Instance& s, const core::Instrument& i, std::int64_t open_time);
     bool wait_for_funding(const Instance& s, std::int64_t open_time, std::int64_t first_arrival,
                           std::int64_t now);
     void run(Instance& s, std::int64_t open_time, std::int64_t now);

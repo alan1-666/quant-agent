@@ -135,6 +135,34 @@ def test_the_current_month_is_fetched_by_day(root, files, capsys):
     assert load.lake_bars(root, BTC, DAY)["open"][0] == 100
 
 
+def test_a_coin_is_only_fetched_while_it_is_on_the_list(root):
+    """离开、回来、当天下架，切法和研究用的那份一样；整段都不在的不取，也不留旧的。"""
+    hour, noon = 60 * MIN, START + 720 * MIN
+    folder = root / "align/col/binance_um/BTCUSDT"
+
+    def got(*members):
+        with Exchange().client() as client:
+            return fetch.fetch(client, root, BTC | {"members": members}, DAY, date(2026, 1, 4))
+
+    back = START + 3 * 1440 * MIN  # 1 月 4 日回来，之后一直在
+    assert got([0, END], [back, None]) == {"bars": 2880, "funding": 8}
+    bars, funding = (read_dataset(folder / k) for k in ("bars", "funding"))
+    want = np.r_[START + np.arange(1440) * MIN, back + np.arange(1440) * MIN]
+    assert np.array_equal(bars["open_time_ns"], want)
+    # 离开那一刻的结算也要：仓位拿到了那一刻
+    assert funding["funding_time_ns"].tolist() == [t + 8 * i * hour for t in (START, back) for i in range(4)]  # fmt: skip
+
+    # 1 月 1 日中午下架。那天整天的线已经取过、存着，也只用到中午
+    assert got([0, noon]) == {"bars": 720, "funding": 2}
+    # 1 月 2 日中午下架，那天还没取过：不完整的不存，存了别处会拿它当标准
+    assert got([0, noon + 1440 * MIN]) == {"bars": 2160, "funding": 5}
+    assert not load.rest_path(root, "BTCUSDT", date(2026, 1, 2)).exists()
+
+    assert folder.exists()
+    away = got([0, START], [START + 9 * 1440 * MIN, None])
+    assert away["bars"] == 0 and "不在名单里" in away["note"] and not folder.exists()
+
+
 def test_a_day_that_is_not_complete_is_not_kept(root):
     with Exchange(missing=[START // 10**6 + 60_000 * 700]).client() as client:
         with pytest.raises(load.AlignError, match="给了 1439 根"):
@@ -165,6 +193,20 @@ def test_a_strategy_that_stayed_silent_all_day(tmp_path, files, capsys):
     (tmp_path / "replay.json").write_text('{"strategy_id": 3}')
     files["core"] = {}
     assert run(capsys, "targets", "--replay", tmp_path, "core")[0] == 0
+
+
+def test_a_rolling_replay_brings_its_list_along(tmp_path, files, capsys):
+    """backtest --replay 把成员段写进 replay.json，命令行不用再给一遍 refdata。"""
+    calls = {k: np.array(v, "<i8") for k, v in {"ts_ns": [START + MIN], "boot": [1], "warmup": [0], "n_targets": [1]}.items()}  # fmt: skip
+    write_dataset(tmp_path / "calls", calls)
+    write_dataset(tmp_path / "targets", {"ts_ns": np.array([START + MIN]), "instrument_id": np.array([7]), "weight": np.array([0.5])})  # fmt: skip
+    core = np.array([(START + MIN, 3, 7, 0, 1, 0.0)], load.TARGET_WEIGHT)  # 离开的那一刻，按 0 算
+    files["core"] = {"TargetWeight": core}
+    argv = ("targets", "--replay", tmp_path, "core")
+    (tmp_path / "replay.json").write_text('{"strategy_id": 3}')
+    assert run(capsys, *argv)[0] == 1  # 成员固定的，差了就是差了
+    (tmp_path / "replay.json").write_text(json.dumps({"strategy_id": 3, "members": {"7": [[0, START + MIN]]}}))  # fmt: skip
+    assert run(capsys, *argv)[0] == 0
 
 
 def test_backtest_fills_at_midnight_fall_on_the_right_day(tmp_path):

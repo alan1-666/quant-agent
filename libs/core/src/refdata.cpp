@@ -1,11 +1,42 @@
 #include "quant/core/refdata.hpp"
 
+#include <algorithm>
+#include <cstddef>
 #include <fstream>
 #include <stdexcept>
+#include <utility>
 
 #include <nlohmann/json.hpp>
 
 namespace quant::core {
+namespace {
+
+// [[start_ns, end_ns 或 null], …]。类型写错的要报错：nlohmann 会把小数悄悄截成整数。
+std::vector<Member> parse_members(const nlohmann::json& j, const std::string& symbol) {
+    std::vector<Member> out;
+    bool ok = j.is_array() && !j.empty();
+    for (std::size_t k = 0; ok && k < j.size(); ++k) {
+        const auto& m = j[k];
+        ok = m.is_array() && m.size() == 2 && m[0].is_number_integer() &&
+             (m[1].is_null() || m[1].is_number_integer());
+        if (ok)
+            out.push_back(
+                {m[0].get<std::int64_t>(), m[1].is_null() ? INT64_MAX : m[1].get<std::int64_t>()});
+    }
+    if (!ok)
+        throw std::invalid_argument(symbol +
+                                    "：members 要写成 [[起, 止], …]，单位纳秒，止可以是 null");
+    return out;
+}
+
+} // namespace
+
+std::int64_t Instrument::next_listed(std::int64_t at) const {
+    if (members.empty())
+        return at;
+    auto m = std::ranges::find_if(members, [&](const Member& x) { return at < x.end_ns; });
+    return m == members.end() ? INT64_MAX : std::max(at, m->start_ns);
+}
 
 void validate(const Instrument& i) {
     auto fail = [&](const char* why) { throw std::invalid_argument(i.symbol + "：" + why); };
@@ -23,6 +54,10 @@ void validate(const Instrument& i) {
         fail("slippage 必须在 [0, 1) 内");
     if (i.half_spread_ticks < 1)
         fail("half_spread_ticks 至少是 1");
+    for (std::size_t k = 0; k < i.members.size(); ++k)
+        if (i.members[k].start_ns >= i.members[k].end_ns ||
+            (k > 0 && i.members[k].start_ns < i.members[k - 1].end_ns))
+            fail("members 的每一段要起早于止，从早到晚排，不能重叠");
     if (i.kind == Kind::Spot) {
         const Pool& p = i.pool;
         if (p.base_decimals < i.qty_exp || p.base_decimals > 18 || p.quote_decimals < 0 ||
@@ -71,6 +106,8 @@ std::vector<Instrument> load_refdata(const std::string& path) {
         i.slippage = fixed("slippage", kMoneyExp);
         i.half_spread_ticks = j.value("half_spread_ticks", std::int64_t{1});
         i.price_from = j.value("price_from", "");
+        if (j.contains("members"))
+            i.members = parse_members(j["members"], i.symbol);
         if (i.kind == Kind::Spot) {
             const auto& pool = j.at("pool");
             i.pool.base_decimals = pool.at("base_decimals").get<int>();

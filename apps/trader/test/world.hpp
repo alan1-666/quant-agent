@@ -262,7 +262,8 @@ inline std::vector<std::uint8_t> funding_strategy(double scale) {
 // declared 比 n 大：成员会变，n 之后的每次都给 0。先把名单全部归零、再给入选的设仓位，是很自然的
 // 写法，SDK 也允许。
 inline std::vector<std::uint8_t> basket_strategy(std::uint32_t n, double weight,
-                                                 std::uint32_t declared = 0) {
+                                                 std::uint32_t declared = 0,
+                                                 const std::string& on_bar = "i32.const 1024") {
     declared = std::max(declared, n);
     auto escaped = [](const auto&... parts) { // WAT 里的字节串
         std::string out;
@@ -286,8 +287,31 @@ inline std::vector<std::uint8_t> basket_strategy(std::uint32_t n, double weight,
         (func (export "qs_spec") (result i32) i32.const 0)
         (func (export "qs_input") (param i32) (result i32) i32.const 4096)
         (func (export "qs_panic_buf") (result i32) i32.const 2048)
-        (func (export "qs_on_bar") (param i32) (result i32) i32.const 1024)))")
+        (func (export "qs_on_bar") (param i32) (result i32) )" +
+                              on_bar + "))")
         .unwrap();
+}
+// 1 分钟线，成员会变，品种 1 到 declared：这一分钟有线的平分 gross，别的给 0。多一个少一个品种，
+// 每个的目标都不一样，选币的范围对不对一眼看得出来。
+inline std::vector<std::uint8_t> share_strategy(std::uint32_t declared, double gross) {
+    char body[1024];
+    std::snprintf(body, sizeof body, R"((local $i i32)
+        (loop $clear
+            (f64.store (i32.add (i32.const 1040) (i32.shl (local.get $i) (i32.const 4))) (f64.const 0))
+            (br_if $clear (i32.lt_u (local.tee $i (i32.add (local.get $i) (i32.const 1)))
+                                    (i32.const %u))))
+        (local.set $i (i32.const 0))
+        (loop $share ;; 第 i 根线：品种号在 4096 + 16 + 72 × i，它的目标在 1040 + 16 ×（品种号 − 1）
+            (f64.store
+                (i32.add (i32.const 1024) (i32.shl
+                    (i32.load (i32.add (i32.const 4112) (i32.mul (local.get $i) (i32.const 72))))
+                    (i32.const 4)))
+                (f64.div (f64.const %.17g) (f64.convert_i32_u (i32.load (i32.const 4104)))))
+            (br_if $share (i32.lt_u (local.tee $i (i32.add (local.get $i) (i32.const 1)))
+                                    (i32.load (i32.const 4104)))))
+        i32.const 1024)",
+                  declared, gross);
+    return basket_strategy(0, 0, declared, body);
 }
 inline std::vector<std::uint8_t> pair_strategy() {
     return basket_strategy(2, 0.25);

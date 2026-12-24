@@ -20,6 +20,7 @@ import numpy as np
 REPO = Path(__file__).resolve().parents[2]
 MINUTE_NS = 60_000_000_000
 DAY_NS = 86_400_000_000_000
+ZEROS = (0, 1 << 63)  # 0.0 和 -0.0 的位模式
 BAR_FIELDS = ("open", "high", "low", "close", "volume")
 RULES = ("match_minutes", "max_unmatched", "max_price_bp", "max_position_gap", "max_fee_bp", "max_return_bp")  # fmt: skip
 
@@ -112,7 +113,20 @@ def compare_targets(
 
     策略「沿用上次」时不发消息，所以重放输出为空的那一刻，core 里也必须什么都没有。
     同一时刻可能有几次输出（重启前后各一次），配对见 _align。
+
+    calls 带着 members 的是成员会变的策略。重放是直接调模块，没有经过交易进程的加工，所以先把两边
+    本来就会不一样的去掉，去完是空的就当没有输出：
+      - 那一刻不在名单里的。重放那边全去掉：交易进程不管模块说多少，都按 0 算。core 那边只去掉 0：
+        别的数说明名单没起作用，要报出来。
+      - 重放那边，权重是 0、core 里又从来没出现过的品种。多半是配置里没列它，交易进程不发。
     """
+    members = calls.get("members")
+    traded = set(core["instrument_id"][core["strategy_id"] == strategy_id].tolist())
+
+    def away(t: int, instrument: int) -> bool:
+        spans = members.get(instrument)
+        return spans is not None and not any(a <= t - MINUTE_NS and (b is None or t < b) for a, b in spans)  # fmt: skip
+
     outputs: dict[int, list[dict]] = defaultdict(list)  # 收盘时刻 → 这一刻的非空输出
     silent: dict[int, str] = {}  # 有调用但没有输出的时刻，和原因
     n_calls = row = 0
@@ -128,10 +142,13 @@ def compare_targets(
             silent.setdefault(t, "预热，输出不算")
             continue
         n_calls += 1
-        if n > 0:
+        legs = list(zip(ids[first:row], bits[first:row], strict=True))
+        if members is not None:
+            legs = [(k, w) for k, w in legs if not away(t, k) and (w not in ZEROS or k in traded)]
+        if legs:
             # 进程在记下输入之后、发出目标之前死掉，这一次就只有重放有
             last = i + 1 < len(boots) and boots[i + 1] != boots[i]
-            outputs[t].append({"legs": list(zip(ids[first:row], bits[first:row], strict=True)),
+            outputs[t].append({"legs": legs,
                                "boot": boots[i], "last_before_restart": last})  # fmt: skip
         else:
             silent[t] = "策略出错" if n < 0 else "输出为空，沿用上一次的目标"
@@ -140,6 +157,13 @@ def compare_targets(
 
     diffs = []
     sent = _core_outputs(core, strategy_id, start_ns, end_ns)
+    if members is not None:
+        for t, groups in sent.items():
+            for g in groups:
+                kept = [(k, w) for k, w in g["legs"] if not (w in ZEROS and away(t, k))]
+                g["n"] -= len(g["legs"]) - len(kept)
+                g["legs"] = kept
+            sent[t] = [g for g in groups if g["n"]]
     for t in sorted(outputs.keys() | sent.keys()):
         mine, theirs = outputs.get(t, []), sent.get(t, [])
         for a, b in _align(mine, theirs):

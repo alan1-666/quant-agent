@@ -35,6 +35,8 @@ void StrategyHost::begin(std::int64_t open_time_ns) {
 
 void StrategyHost::add(std::size_t index, const HostBar& b) {
     const Instrument& info = instruments_[index];
+    if (!listed(info, open_time_ns_))
+        return;
     int pe = info.price_exp;
     inputs_.push_back({info.id, 0, open_time_ns_, to_double(b.open, pe), to_double(b.high, pe),
                        to_double(b.low, pe), to_double(b.close, pe), b.volume,
@@ -50,6 +52,18 @@ void StrategyHost::call(std::int64_t now_ns, bool warmup) {
         if (t.weight < 0)
             throw wasm::StrategyError("品种 " + std::to_string(t.instrument_id) +
                                       " 是现货，目标仓位不能是负数");
+}
+
+// 要这根线开盘和收盘时都在名单里，目标才算数。
+void StrategyHost::apply_members(std::int64_t now_ns) {
+    for (const auto& i : instruments_) {
+        const bool was = listed(i, open_time_ns_), is = listed(i, now_ns);
+        if (was && is)
+            continue;
+        std::erase_if(targets_, [&](const wasm::Target& t) { return t.instrument_id == i.id; });
+        if (was) // 策略自己要到下一次算的时候才知道它走了，日线的策略就是再拿一整天
+            targets_.push_back({i.id, 0.0});
+    }
 }
 
 } // namespace quant::backtest

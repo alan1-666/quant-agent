@@ -80,9 +80,13 @@ def lake_bars(root: Path, info: dict, day: date) -> dict[str, np.ndarray]:
 
 
 def replayed(out: Path) -> tuple[dict, dict, int]:
-    """`backtest --replay --out` 的目录 → calls、targets、策略编号。"""
+    """`backtest --replay --out` 的目录 → calls、targets、策略编号。
+    成员会变的策略，calls 里多带一项 members（品种 → 成员段），compare_targets 靠它知道谁不在名单里。"""
     doc = json.loads((out / "replay.json").read_text())
-    return read_dataset(out / "calls"), read_dataset(out / "targets"), doc["strategy_id"]
+    calls = read_dataset(out / "calls")
+    if "members" in doc:
+        calls["members"] = {int(i): spans for i, spans in doc["members"].items()}
+    return calls, read_dataset(out / "targets"), doc["strategy_id"]
 
 
 def backtest_book(out: Path) -> tuple[Book, int]:

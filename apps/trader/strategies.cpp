@@ -69,17 +69,23 @@ void confirm(const Config& config, AccountSpec& spec, const backtest::StrategyHo
 
     const VenueSettings& venue = config.venue_of(spec.account_id);
     const std::string where = " " + std::string(to_string(venue.venue)) + " ";
-    std::string missing;
-    const std::size_t traded = std::ranges::count_if(spec.instruments, [&](std::uint32_t id) {
-        if (std::ranges::find(venue.instruments, id) != venue.instruments.end())
+    std::string missing, current; // 没列出来的；其中现在就在名单里的
+    const std::size_t traded = std::ranges::count_if(host.instruments(), [&](const Instrument& i) {
+        if (std::ranges::find(venue.instruments, i.id) != venue.instruments.end())
             return true;
-        missing += " " + std::to_string(id);
+        missing += " " + std::to_string(i.id);
+        if (!i.members.empty() && i.members.back().end_ns == INT64_MAX)
+            current += " " + std::to_string(i.id);
         return false;
     });
     // 成员会变的策略声明的是历次名单的合集，里面有早就下架的。没列出的当作没有行情，它自己会跳过
     if (!missing.empty() && (!host.spec().rolling || traded == 0))
         throw std::invalid_argument("配置里" + where + "的 instruments 没有这些品种，收不到行情：" +
                                     missing.substr(1));
+    // 现在就在名单里的不能漏：回测有它、这里没有，选出来的就不是同一个组合。重选名单以后最容易忘
+    if (host.spec().rolling && !current.empty())
+        throw std::invalid_argument("这些品种现在就在名单里，配置里" + where +
+                                    "的 instruments 却没有：" + current.substr(1));
     // 历史不够的策略一次都不会被调用，要一直等到攒够。而进程隔几天就会重启，又从头攒
     const std::int64_t need = std::int64_t{host.spec().warmup_bars} * spec.bar_minutes;
     if (need > venue.history_minutes)
@@ -489,11 +495,11 @@ void Strategies::on_market(const Stamped& m, std::int64_t now) {
         bool too_late = false;
         std::int64_t keep_from = k->open_time_ns - config_.history_minutes * kMinuteNs;
         for (const auto& [id, r] : running_) {
-            const auto& ids = r.spec.instruments;
-            if (r.state != State::Running || r.cursor_ns == 0 ||
-                std::ranges::find(ids, k->instrument_id) == ids.end())
+            const auto i = std::ranges::find(r.feeds, k->instrument_id, &Instrument::id);
+            if (r.state != State::Running || r.cursor_ns == 0 || i == r.feeds.end())
                 continue;
-            too_late |= k->open_time_ns < r.cursor_ns;
+            // 名单外的本来就不给它看，晚到没有关系
+            too_late |= k->open_time_ns < r.cursor_ns && r.host->listed(*i, k->open_time_ns);
             keep_from = std::min(keep_from, r.cursor_ns); // 断线很久，补的比要留的还多
         }
         if (too_late && !s.too_late) // 连着好几根都晚，只说一次
@@ -569,38 +575,38 @@ bool Strategies::turn(Instance& s, std::int64_t now) {
 //   某个品种这一分钟没有线，就不放进去，别的照常；全都没有的分钟跳过。
 // 不同的是回测知道「没有」，这里只能等：一根线到了以后，再等 bar_wait 别的品种还没来，就当它没有。
 // 断线后补的线，各个品种补完的先后能差很多，等得更久。
+// 不在名单里的品种只当没有线：不等它，也不为它多调用一次。回测的行情里本来就没有那一段。
 bool Strategies::pump(Instance& s, std::int64_t now) {
     const auto& instruments = s.feeds;
     if (s.warm_until_ns == 0) {
-        // 刚启动，网关还在补历史线。补到最近一两分钟才算补完
+        // 刚启动，网关还在补历史线。补到最近一两分钟才算补完；已经离开名单的，补到它离开就够
+        const std::int64_t recent = now - now % kMinuteNs - 2 * kMinuteNs;
+        const std::int64_t first =
+            std::min(recent, now - config_.venue_of(s.spec.account_id).history_minutes * kMinuteNs);
         const bool caught_up = std::ranges::all_of(instruments, [&](const Instrument& i) {
             const auto& bars = series_[i.id].bars;
-            return !bars.empty() &&
-                   bars.back().k.open_time_ns >= now - now % kMinuteNs - 2 * kMinuteNs;
+            const std::int64_t from = bars.empty() ? first : bars.back().k.open_time_ns + kMinuteNs;
+            return s.host->next_listed(i, from) > recent;
         });
         if (!caught_up && now - s.created_ns < kHistoryWaitNs)
             return false;
         s.warm_until_ns = now - now % kMinuteNs;
     }
     std::int64_t open_time = INT64_MAX, first_arrival = INT64_MAX;
-    bool complete = true;
-    for (const auto& i : instruments) {
-        const auto& bars = series_[i.id].bars;
-        auto it = std::ranges::lower_bound(bars, s.cursor_ns, {},
-                                           [](const Bar& b) { return b.k.open_time_ns; });
-        if (it == bars.end())
-            complete = false;
-        else
-            open_time = std::min(open_time, it->k.open_time_ns);
-    }
+    for (const auto& i : instruments)
+        open_time = std::min(open_time, next_bar(s, i));
     if (open_time == INT64_MAX)
         return false;
-    bool backfill = false;
-    for (const auto& i : instruments)
-        if (const Bar* b = bar_at(i.id, open_time)) {
+    bool complete = true, backfill = false;
+    for (const auto& i : instruments) {
+        if (const Bar* b = bar_at(s, i, open_time)) {
             first_arrival = std::min(first_arrival, b->arrived_ns);
             backfill |= b->k.backfill != 0;
+        } else if (s.host->listed(i, open_time)) { // 已经有更晚的线，就是真的缺这一根，不用等
+            const auto& bars = series_[i.id].bars;
+            complete &= !bars.empty() && bars.back().k.open_time_ns > open_time;
         }
+    }
     if (!complete && now < first_arrival + (backfill ? kHistoryWaitNs : config_.bar_wait_ns))
         return false;
     if (wait_for_funding(s, open_time, first_arrival, now))
@@ -609,11 +615,29 @@ bool Strategies::pump(Instance& s, std::int64_t now) {
     return true;
 }
 
-const Strategies::Bar* Strategies::bar_at(std::uint32_t id, std::int64_t open_time) {
-    const auto& bars = series_[id].bars;
+// 下一根要给策略看的线的开盘时刻，没有是 INT64_MAX。不在名单里的几个月按段跳过去，不逐根看。
+std::int64_t Strategies::next_bar(const Instance& s, const Instrument& i) {
+    const auto& bars = series_[i.id].bars;
+    for (std::int64_t at = s.cursor_ns;;) {
+        at = s.host->next_listed(i, at);
+        auto it =
+            std::ranges::lower_bound(bars, at, {}, [](const Bar& b) { return b.k.open_time_ns; });
+        if (it == bars.end())
+            return INT64_MAX;
+        at = it->k.open_time_ns;
+        if (s.host->listed(i, at))
+            return at;
+    }
+}
+
+// 这个品种在这一分钟的线。没有，或者那时候它不在名单里，是空指针。
+const Strategies::Bar* Strategies::bar_at(const Instance& s, const Instrument& i,
+                                          std::int64_t open_time) {
+    const auto& bars = series_[i.id].bars;
     auto it = std::ranges::lower_bound(bars, open_time, {},
                                        [](const Bar& b) { return b.k.open_time_ns; });
-    return it != bars.end() && it->k.open_time_ns == open_time ? &*it : nullptr;
+    const bool there = it != bars.end() && it->k.open_time_ns == open_time;
+    return there && s.host->listed(i, open_time) ? &*it : nullptr;
 }
 
 // 收盘正好在结算时刻（或之后）的线，要带上刚结的费率，回测就是这么算的。可是交易所的结算结果要过
@@ -626,7 +650,7 @@ bool Strategies::wait_for_funding(const Instance& s, std::int64_t open_time,
         const std::int64_t due = x.next_ns > 0 && close >= x.next_ns ? x.next_ns : x.due_ns;
         const std::int64_t known =
             std::max(x.gave_up_ns, x.rates.empty() ? 0 : x.rates.back().first);
-        if (due <= known || close < due || !bar_at(i.id, open_time))
+        if (due <= known || close < due || !bar_at(s, i, open_time))
             continue;
         if (now < first_arrival + kFundingWaitNs)
             return true;
@@ -678,7 +702,7 @@ void Strategies::run(Instance& s, std::int64_t open_time, std::int64_t now) {
         for (std::size_t k = 0; k < instruments.size(); ++k) {
             const std::uint32_t id = instruments[k].id;
             const Series& series = series_[id];
-            const Bar* bar = bar_at(id, open_time);
+            const Bar* bar = bar_at(s, instruments[k], open_time);
             if (!bar)
                 continue;
             const Kline& b = bar->k;
@@ -692,18 +716,35 @@ void Strategies::run(Instance& s, std::int64_t open_time, std::int64_t now) {
                             to_double(b.volume, instruments[k].qty_exp), rate,
                             w == weights_.end() ? 0.0 : w->second});
         }
-        // 没列进配置的品种没有行情，核心线程等不到它的价格，会让整组目标都作废。SDK 只许给它 0，
-        // 意思就是没有仓位，去掉就行。不是 0 的不能去掉了事：一买一卖只做了一边，停下来让人看
+        // 没有行情的品种不能发目标：核心线程等不到它的价格，会让整组都作废
+        auto quoted = [&](std::uint32_t id) {
+            const auto& bars = series_[id].bars;
+            return !bars.empty() && bars.back().k.open_time_ns >= open_time - kMinuteNs;
+        };
+        // 没列进配置的，SDK 只许给它 0，意思就是没有仓位，去掉就行。不是 0 的不能去掉了事：
+        // 一买一卖只做了一边，停下来让人看
         std::vector<wasm::Target> targets;
         for (const auto& t : s.host->run(close, warmup, [](std::uint32_t) { return true; }))
-            if (std::ranges::find(s.feeds, t.instrument_id, &Instrument::id) != s.feeds.end())
-                targets.push_back(t);
-            else if (t.weight != 0)
+            if (auto i = std::ranges::find(s.feeds, t.instrument_id, &Instrument::id);
+                i != s.feeds.end()) {
+                if (s.host->listed(*i, close) || quoted(i->id))
+                    targets.push_back(t);
+            } else if (t.weight != 0)
                 throw wasm::StrategyError("给品种 " + std::to_string(t.instrument_id) +
                                           " 设了目标，但它不在配置的 instruments 里，没有行情");
         alive_();
         if (warmup)
             return; // 预热是补状态，不是要按那时候的目标下单
+        // 不在名单里、却还有仓位的，补一个 0。离开的那一刻进程没开着，或者换了名单才重启，那个 0
+        // 就在预热里扔掉了，策略也不会再提到它。每次都看，不只第一次：第一次的时候，账户可能还没
+        // 接管完，仓位是多少都不知道
+        for (const auto& i : s.feeds) {
+            auto w = weights_.find({s.spec.strategy_id, i.id});
+            if (!s.host->listed(i, close) && w != weights_.end() && w->second != 0 &&
+                quoted(i.id) &&
+                std::ranges::find(targets, i.id, &wasm::Target::instrument_id) == targets.end())
+                targets.push_back({i.id, 0.0});
+        }
         // 核心线程超过一根 K 线的周期就不收。两边看的时钟差一点，所以过了一半就先记着
         if (!targets.empty() && s.owed_since_ns == 0 &&
             now - close > s.spec.bar_minutes * kMinuteNs / 2)

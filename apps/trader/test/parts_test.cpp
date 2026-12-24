@@ -225,6 +225,16 @@ TEST(TraderCheck, RefusesAStrategyThatCouldNeverSpeak) {
     expect("策略 3：不会加载。配置里 binance_um 的 instruments 没有这些品种，收不到行情：1");
     w.strategy(3, 101, basket_strategy(1, 0.5, 2), {1, 2}); // 成员会变，还有一个能用
     expect("策略 3：账户 101，");
+    // 没列出来的那个，走了的没关系；现在就在名单里的不行，回测里有它
+    json ref = json::parse(read_all((w.root / "refdata.json").string()));
+    auto until = [&](const json& end) {
+        ref["instruments"][0]["members"] = json::array({json::array({0, end})});
+        put(w.root / "refdata.json", ref.dump());
+    };
+    until(1);
+    expect("策略 3：账户 101，");
+    until(nullptr);
+    expect("策略 3：不会加载。这些品种现在就在名单里，配置里 binance_um 的 instruments 却没有：1");
     w.config["venues"][0]["instruments"] = {1, 2};
     w.strategy(3, 101, pair_strategy(), {1, 2});
     expect("策略 3：账户 101，");
@@ -830,6 +840,56 @@ TEST(TraderStrategies, BarsOutOfOrderAreRefusedAndReported) {
     ASSERT_EQ(calls.size(), 6u);
     for (std::size_t k = 1; k < calls.size(); ++k)
         EXPECT_EQ(calls[k].head.now_ns, calls[k - 1].head.now_ns + kMinuteNs);
+}
+
+// 离开名单的品种要给一个
+// 0，可是没有行情的不能给：核心线程等不到它的价格，别的品种的目标也跟着作废。
+// 等它有了行情，仓位又还在，再补上。
+TEST(TraderStrategies, ALeaverWithoutPricesDoesNotHoldUpTheOthers) {
+    World w;
+    const std::int64_t leaves = kNoon + 3 * kMinuteNs;
+    json ref = json::parse(read_all((w.root / "refdata.json").string()));
+    ref["instruments"][1]["members"] = json::array({json::array({0, leaves})});
+    put(w.root / "refdata.json", ref.dump());
+    w.strategy(3, 101, share_strategy(2, 0.5), {1, 2});
+    const Config c = w.load();
+    Events events;
+    std::map<std::int64_t, std::map<std::uint32_t, double>> sent; // 收盘时刻 → 品种 → 目标
+    Strategies s(
+        c, *w.now, events, {},
+        [&](const FromStrategy& m) {
+            delete m.spec;
+            if (auto* t = std::get_if<TargetWeight>(&m.msg))
+                sent[t->bar_close_ns][t->instrument_id] = t->weight;
+        },
+        [] {});
+    auto drain = [&] {
+        while (s.step(*w.now)) {
+        }
+    };
+    auto feed = [&](std::size_t k, std::int64_t open) {
+        s.on_market({.msg = FakeGateway::bar(c.refdata.at(k), open), .mono_ns = 0}, *w.now);
+    };
+    drain();                                 // 装上
+    *w.now = leaves - kMinuteNs + kSecondNs; // 品种 2 的历史等了两分钟也没来，不等了
+    for (std::int64_t t = kNoon - 5 * kMinuteNs; t < leaves - kMinuteNs; t += kMinuteNs)
+        feed(0, t);
+    drain();
+    EXPECT_TRUE(sent.empty());
+
+    s.on_core(StrategyView{.strategy_id = 3, .instrument_id = 2, .position_weight = 0.1});
+    *w.now = leaves;
+    feed(0, leaves - kMinuteNs);
+    *w.now += c.bar_wait_ns;
+    drain();
+    using Legs = std::map<std::uint32_t, double>;
+    EXPECT_EQ(sent.at(leaves), (Legs{{1, 0.5}}));
+
+    *w.now = leaves + kMinuteNs;
+    feed(1, leaves);
+    feed(0, leaves);
+    drain();
+    EXPECT_EQ(sent.at(leaves + kMinuteNs), (Legs{{1, 0.5}, {2, 0.0}}));
 }
 
 // 没有签名的模块要限时，有签名的不限：限时看的是钟，机器顿一下不该停掉一个实盘策略。

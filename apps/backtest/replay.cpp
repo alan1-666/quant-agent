@@ -26,7 +26,8 @@ std::string hex(const wasm::Sha256& digest) {
 
 } // namespace
 
-ReplayResult replay(const std::filesystem::path& strategy, const std::filesystem::path& log) {
+ReplayResult replay(const std::filesystem::path& strategy, const std::filesystem::path& log,
+                    const std::filesystem::path& refdata) {
     std::ifstream in(strategy, std::ios::binary);
     if (!in)
         throw std::runtime_error("打不开策略模块 " + strategy.string());
@@ -48,6 +49,7 @@ ReplayResult replay(const std::filesystem::path& strategy, const std::filesystem
         auto input = reader.input();
         if (reader.is_boot()) {
             module.emplace(bytes); // 重启后策略从零开始，重放也一样
+            r.rolling = module->spec().rolling;
             ++r.boots;
             continue;
         }
@@ -82,6 +84,10 @@ ReplayResult replay(const std::filesystem::path& strategy, const std::filesystem
         }
     }
     r.tail_bytes = reader.tail_bytes();
+    if (r.rolling && !refdata.empty())
+        for (const auto& i : core::load_refdata(refdata.string()))
+            if (!i.members.empty())
+                r.members[i.id] = i.members;
     return r;
 }
 
@@ -128,6 +134,14 @@ void write(const ReplayResult& r, const std::filesystem::path& out) {
                                   {"traps", nlohmann::ordered_json::array()}};
     for (const auto& t : r.traps)
         doc["traps"].push_back({{"ts_ns", t.ts_ns}, {"what", t.what}});
+    if (r.rolling) { // 有这一项，对齐测试就知道要看名单。写法和 refdata.json 一样
+        doc["members"] = nlohmann::ordered_json::object();
+        for (const auto& [id, members] : r.members)
+            for (const auto& m : members)
+                doc["members"][std::to_string(id)].push_back(
+                    {m.start_ns, m.end_ns == INT64_MAX ? nlohmann::ordered_json()
+                                                       : nlohmann::ordered_json(m.end_ns)});
+    }
     std::ofstream file(out / "replay.json", std::ios::trunc);
     file << doc.dump(2, ' ', false, nlohmann::ordered_json::error_handler_t::replace) << '\n';
     if (!file)

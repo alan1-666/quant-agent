@@ -27,8 +27,7 @@ constexpr std::int64_t kOfflineNs = kDayNs;
 
 struct Feed {
     Instrument info;
-    Dataset bars;
-    std::optional<Dataset> funding; // 只有永续有
+    std::optional<Dataset> bars, funding; // 资金费只有永续有
     std::span<const std::int64_t> t, o, h, l, c, ft, fr,
         fp;                               // f 开头的是资金费：结算时间、费率、价格
     std::span<const double> v, liquidity; // 流动性和 gas 价只有池子有
@@ -40,17 +39,25 @@ struct Feed {
     std::size_t next_funding = 0;
     std::int64_t last_rate = 0;
 
-    Feed(Instrument i, const std::filesystem::path& dir)
-        : info(std::move(i)), bars(dir / "bars"), t(bars.i64("open_time_ns")), o(bars.i64("open")),
-          h(bars.i64("high")), l(bars.i64("low")), c(bars.i64("close")), v(bars.f64("volume")) {
+    // absent：没有这个目录。该不该有，等知道了从哪天跑起再查。
+    Feed(Instrument i, const std::filesystem::path& dir, bool absent) : info(std::move(i)) {
+        if (absent)
+            return;
+        bars.emplace(dir / "bars");
+        t = bars->i64("open_time_ns");
+        o = bars->i64("open");
+        h = bars->i64("high");
+        l = bars->i64("low");
+        c = bars->i64("close");
+        v = bars->f64("volume");
         if (info.kind == Kind::Perp) {
             funding.emplace(dir / "funding");
             ft = funding->i64("funding_time_ns");
             fr = funding->i64("rate");
             fp = funding->i64("price");
         } else {
-            liquidity = bars.f64("liquidity");
-            gas = bars.i64("gas_price_wei");
+            liquidity = bars->f64("liquidity");
+            gas = bars->i64("gas_price_wei");
         }
     }
 };
@@ -66,7 +73,7 @@ Result run(const Params& p) {
     if (!in)
         throw std::runtime_error("打不开策略模块 " + p.strategy.string());
     std::vector<std::uint8_t> bytes{std::istreambuf_iterator<char>(in), {}};
-    // 策略声明的每个品种都要有品种信息和数据
+    // 策略声明的每个品种都要有品种信息和数据。只有要跑的这段时间一直不在名单里的可以没有数据
     auto refdata = load_refdata(p.refdata.string());
     StrategyHost strategy(bytes, refdata);
     std::optional<wasm::InputLogWriter> input_log;
@@ -75,8 +82,11 @@ Result run(const Params& p) {
 
     const std::vector<Instrument>& instruments = strategy.instruments();
     std::vector<Feed> feeds;
-    for (const auto& i : instruments)
-        feeds.emplace_back(i, p.data / i.venue / i.symbol);
+    for (const auto& i : instruments) {
+        const auto dir = p.data / i.venue / i.symbol;
+        feeds.emplace_back(
+            i, dir, strategy.spec().rolling && !i.members.empty() && !std::filesystem::exists(dir));
+    }
     const bool pool = strategy.spot();
     if (pool && p.leverage_bp > 10'000)
         throw std::invalid_argument("现货没有杠杆，--leverage 不能大于 1");
@@ -99,6 +109,12 @@ Result run(const Params& p) {
         start = rolling ? std::min(start, from) : std::max(start, from);
         stop = rolling ? std::max(stop, to) : std::min(stop, to);
     }
+    // 不按 --from 查：门 5 的 --from 总是 2020 年，行情却只取了最近几周，实际从有行情的那天跑起
+    for (const auto& f : feeds)
+        if (!f.bars &&
+            strategy.next_listed(f.info, start == INT64_MAX ? p.from_ns : start) < p.to_ns)
+            throw std::runtime_error((p.data / f.info.venue / f.info.symbol).string() +
+                                     "：没有这个目录，可是这段时间它在名单里");
     if (start >= stop)
         throw wasm::StrategyError("这几个品种没有共同的时间段");
     for (auto& f : feeds) {
@@ -264,7 +280,7 @@ Result run(const Params& p) {
                                 [&](const Feed& f) { return f.info.id == id; })
                 ->online;
         };
-        for (const auto& target : strategy.run(now, false, online)) {
+        for (const auto& target : strategy.run(now, false, online, now >= stop)) {
             record_target(now, target.instrument_id, target.weight);
             oms.on_target(target.instrument_id, target.weight, now, cmds);
         }

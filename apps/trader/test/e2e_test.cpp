@@ -11,9 +11,11 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <future>
 #include <map>
 #include <set>
+#include <span>
 #include <sstream>
 #include <thread>
 #include <tuple>
@@ -51,6 +53,47 @@ void expect_same_targets(const World& w, const std::vector<std::uint8_t>& wasm,
             replayed.emplace_back(t.ts_ns, t.instrument_id, std::bit_cast<std::uint64_t>(t.weight));
     EXPECT_FALSE(live.empty());
     EXPECT_EQ(live, replayed);
+}
+
+// 假网关的行情写成回测用的列文件：[first, end) 里开盘的线，只要 keep
+// 的那些；没有线的那段也没有资金费。
+void write_columns(
+    const World& w, const Instrument& i, std::int64_t first, std::int64_t end,
+    const std::function<bool(std::int64_t)>& keep = [](std::int64_t) { return true; }) {
+    std::vector<std::int64_t> t, o, h, l, cl;
+    std::vector<double> v;
+    for (std::int64_t at = first; at < end; at += kMinuteNs) {
+        if (!keep(at))
+            continue;
+        const Kline k = FakeGateway::bar(i, at);
+        t.push_back(at);
+        o.push_back(k.open);
+        h.push_back(k.high);
+        l.push_back(k.low);
+        cl.push_back(k.close);
+        v.push_back(to_double(k.volume, i.qty_exp));
+    }
+    DatasetWriter bars(w.root / "col/binance_um" / i.symbol / "bars");
+    bars.add("open_time_ns", std::span<const std::int64_t>(t));
+    bars.add("open", std::span<const std::int64_t>(o));
+    bars.add("high", std::span<const std::int64_t>(h));
+    bars.add("low", std::span<const std::int64_t>(l));
+    bars.add("close", std::span<const std::int64_t>(cl));
+    bars.add("volume", std::span<const double>(v));
+    bars.finish();
+    std::vector<std::int64_t> ft, fr, fp;
+    for (std::int64_t at = first - first % FakeGateway::kFundingEvery; at <= end;
+         at += FakeGateway::kFundingEvery)
+        if (at >= first && keep(at - kMinuteNs)) {
+            ft.push_back(at);
+            fr.push_back(FakeGateway::rate(at));
+            fp.push_back(FakeGateway::price(i, at));
+        }
+    DatasetWriter funding(w.root / "col/binance_um" / i.symbol / "funding");
+    funding.add("funding_time_ns", std::span<const std::int64_t>(ft));
+    funding.add("rate", std::span<const std::int64_t>(fr));
+    funding.add("price", std::span<const std::int64_t>(fp));
+    funding.finish();
 }
 
 // body 跑着的时候，策略线程的心跳最久有几秒没动。看门狗看的就是它，5 秒是界线。
@@ -171,40 +214,8 @@ TEST(EndToEnd, PaperStaysCloseToTheBacktest) {
 
     const Config c = w.load();
     const std::int64_t first = start - 170 * kHourNs;
-    for (const auto& i : c.refdata) {
-        std::vector<std::int64_t> t, o, h, l, cl;
-        std::vector<double> v;
-        for (std::int64_t at = first; at < end; at += kMinuteNs) {
-            const Kline k = FakeGateway::bar(i, at);
-            t.push_back(at);
-            o.push_back(k.open);
-            h.push_back(k.high);
-            l.push_back(k.low);
-            cl.push_back(k.close);
-            v.push_back(to_double(k.volume, i.qty_exp));
-        }
-        DatasetWriter bars(w.root / "col/binance_um" / i.symbol / "bars");
-        bars.add("open_time_ns", std::span<const std::int64_t>(t));
-        bars.add("open", std::span<const std::int64_t>(o));
-        bars.add("high", std::span<const std::int64_t>(h));
-        bars.add("low", std::span<const std::int64_t>(l));
-        bars.add("close", std::span<const std::int64_t>(cl));
-        bars.add("volume", std::span<const double>(v));
-        bars.finish();
-        std::vector<std::int64_t> ft, fr, fp;
-        for (std::int64_t at = first - first % FakeGateway::kFundingEvery; at <= end;
-             at += FakeGateway::kFundingEvery)
-            if (at >= first) {
-                ft.push_back(at);
-                fr.push_back(FakeGateway::rate(at));
-                fp.push_back(FakeGateway::price(i, at));
-            }
-        DatasetWriter funding(w.root / "col/binance_um" / i.symbol / "funding");
-        funding.add("funding_time_ns", std::span<const std::int64_t>(ft));
-        funding.add("rate", std::span<const std::int64_t>(fr));
-        funding.add("price", std::span<const std::int64_t>(fp));
-        funding.finish();
-    }
+    for (const auto& i : c.refdata)
+        write_columns(w, i, first, end);
     backtest::Params p;
     p.strategy = QUANT_SEED_WASM;
     p.data = w.root / "col";
@@ -953,6 +964,142 @@ TEST(EndToEnd, ARollingStrategyDoesNotWaitForInstrumentsWeDoNotTrade) {
     ASSERT_GE(calls.size(), 61u);
     for (const auto& c : calls)
         EXPECT_EQ(c.head.n_bars, 2u);
+    w.check_replays();
+}
+
+// 名单会变的策略：有移出、移回、下架，还有一段结束的时候进程正好没开着。回测的行情只有在名单里的
+// 那几段，网关的一直都有。两边看到的输入、每一刻算数的目标，要逐位相同。
+TEST(EndToEnd, MembersComeAndGoExactlyAsInTheBacktest) {
+    const std::int64_t start = kNoon + 3 * kHourNs + 30 * kMinuteNs; // 中间跨过 16:00 的资金费
+    const std::int64_t first = start - kHourNs;
+    auto at = [&](int minute) { return start + minute * kMinuteNs; };
+    const std::int64_t stopped = at(40), restarted = at(45), end = at(53);
+    const std::map<std::uint32_t, std::vector<Member>> members = {
+        {2, {{at(-30), at(10)}, {at(20), INT64_MAX}}}, // 移出，又移回
+        {3, {{at(-9000), at(30)}}},                    // 下架，从此没有行情
+        {4, {{at(-9000), at(42)}}},                    // 移出的时候进程没开着，行情还有
+        {5, {{at(-9000), at(42)}}},                    // 下架的时候进程没开着
+        {6, {{at(-90'000), at(-9000)}}},               // 早就走了，配置里没有它，也没有行情
+    };
+    const std::int64_t alone = at(15); // 这一分钟只有品种 2 有线，它又不在名单里：不该为它调用一次
+
+    World w(start);
+    json ref = json::parse(read_all((w.root / "refdata.json").string()));
+    for (int id : {3, 4, 5, 6}) {
+        json more = ref["instruments"][1];
+        more["id"] = id;
+        more["symbol"] = "COIN" + std::to_string(id);
+        ref["instruments"].push_back(more);
+    }
+    for (auto& i : ref["instruments"])
+        if (const auto m = members.find(i["id"]); m != members.end())
+            for (const auto& [from, to] : m->second)
+                i["members"].push_back({from, to == INT64_MAX ? json() : json(to)});
+    put(w.root / "refdata.json", ref.dump());
+    w.config["venues"][0]["instruments"] = {1, 2, 3, 4, 5};
+    auto dropped = [&](std::uint32_t id, std::int64_t t) {
+        return (id == 3 && t >= at(30)) || (id == 5 && t >= at(42)) || (id != 2 && t == alone);
+    };
+    w.before_start = [&](FakeGateway& g) {
+        for (std::uint32_t id = 1; id <= 5; ++id)
+            for (std::int64_t t = first; t < end; t += kMinuteNs)
+                if (dropped(id, t))
+                    g.drop_bar(id, t);
+    };
+    const auto wasm = share_strategy(6, 0.5);
+    w.strategy(3, 101, wasm, {1, 2, 3, 4, 5, 6});
+    w.start();
+    w.advance(stopped - start);
+    for (std::uint32_t id : {1, 2, 4, 5})
+        EXPECT_GT(std::stod(w.position(101, id)), 0) << id;
+    EXPECT_EQ(std::stod(w.position(101, 3)), 0);
+    w.stop();
+    *w.now = restarted;
+    w.start();
+    w.advance(end - restarted);
+    EXPECT_EQ(std::stod(w.position(101, 4)), 0);
+    EXPECT_GT(std::stod(w.position(101, 5)), 0); // 没有行情，平不掉；也不能拖累别的
+    w.stop();
+    EXPECT_TRUE(w.events("strategy_trapped").empty());
+    EXPECT_TRUE(w.events("bar_too_late").empty());
+
+    const Config c = w.load();
+    for (const auto& i : c.refdata) {
+        if (i.id == 6)
+            continue; // 要跑的这段时间它一直不在名单里，回测不要求有它的目录
+        write_columns(w, i, first, end,
+                      [&](std::int64_t t) { return i.next_listed(t) == t && !dropped(i.id, t); });
+    }
+    put(w.root / "share.wasm", {wasm.begin(), wasm.end()});
+    backtest::Params p;
+    p.strategy = w.root / "share.wasm";
+    p.data = w.root / "col";
+    p.refdata = w.root / "refdata.json";
+    p.capital = 10'000 * kMoneyOne;
+    p.input_log = w.root / "back.log";
+    const auto back = backtest::run(p);
+
+    auto input = [](World::Call call) { // 持仓比例不比：成交的时刻不一样
+        for (auto& b : call.bars)
+            b.position_weight = 0;
+        return std::string(reinterpret_cast<const char*>(call.bars.data()),
+                           call.bars.size() * sizeof call.bars[0]);
+    };
+    std::map<std::int64_t, std::string> theirs;
+    for (auto& call : World::calls_in(p.input_log))
+        theirs[call.head.now_ns] = input(std::move(call));
+    std::set<std::int64_t> seen;
+    for (const auto& call : w.calls()) {
+        const std::int64_t now = call.head.now_ns;
+        ASSERT_TRUE(theirs.contains(now)) << (now - start) / kMinuteNs;
+        EXPECT_TRUE(input(call) == theirs[now]) << (now - start) / kMinuteNs;
+        seen.insert(now);
+    }
+    EXPECT_EQ(seen.size(), theirs.size()); // 停着的那几分钟，重启后预热时也看到了
+    EXPECT_FALSE(seen.contains(alone + kMinuteNs));
+
+    // 回测只记变化的，核心线程每次都收到。把两边都展开成「这一刻每个品种的目标」再比
+    using Standing = std::map<std::uint32_t, std::uint64_t>;
+    std::map<std::int64_t, Standing> changes, sent;
+    for (const auto& t : back.targets)
+        changes[t.ts_ns][t.instrument_id] = std::bit_cast<std::uint64_t>(t.weight);
+    std::int64_t now = 0;
+    for (const auto& log : w.core_logs())
+        for (const auto& m : read_log(log))
+            if (auto* tick = std::get_if<Tick>(&m))
+                now = tick->now_ns;
+            else if (auto* t = std::get_if<TargetWeight>(&m)) {
+                sent[t->bar_close_ns][t->instrument_id] = std::bit_cast<std::uint64_t>(t->weight);
+                // 名单里的都齐了就算，不等名单外的
+                EXPECT_LT(now, t->bar_close_ns + c.bar_wait_ns);
+                EXPECT_FALSE(t->instrument_id == 5 && t->bar_close_ns > restarted);
+            }
+    Standing backtest;
+    std::size_t compared = 0;
+    auto next = changes.begin();
+    for (const auto& [t, legs] : sent) {
+        for (; next != changes.end() && next->first <= t; ++next)
+            for (const auto& [id, weight] : next->second)
+                backtest[id] = weight;
+        for (const auto& [id, weight] : legs) {
+            EXPECT_EQ(weight, backtest.at(id)) << id << " " << (t - start) / kMinuteNs;
+            ++compared;
+        }
+        // 回测这一刻有变化的，这边也要说到
+        if (const auto change = changes.find(t); change != changes.end())
+            for (const auto& [id, weight] : change->second)
+                EXPECT_TRUE(legs.contains(id)) << id << " " << (t - start) / kMinuteNs;
+    }
+    EXPECT_GT(compared, 150u);
+    EXPECT_TRUE(sent.at(at(10)).contains(2) && sent.at(at(30)).contains(3));
+    EXPECT_FALSE(sent.at(at(19)).contains(2)); // 平完了就不再说
+    EXPECT_TRUE(sent.at(at(46)).contains(4));  // 停机时走掉的，重启后补的 0
+
+    // 重放的结果带上成员段，对齐测试靠它知道 0 该不该少
+    backtest::write(backtest::replay(p.strategy, w.input_logs().at(0), p.refdata), w.root / "re");
+    const json doc = json::parse(read_all((w.root / "re/replay.json").string()));
+    EXPECT_EQ(doc["members"].size(), 5u);
+    EXPECT_EQ(doc["members"]["2"], (json{{at(-30), at(10)}, {at(20), nullptr}}));
     w.check_replays();
 }
 

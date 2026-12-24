@@ -1,6 +1,7 @@
 """Hyperliquid 的同期回测数据：自己录的分钟线和资金费按天转成列文件，一直走到门 5。行情是造的，不联网。"""
 
 import json
+import shutil
 from datetime import UTC, date, datetime, timedelta
 
 import httpx
@@ -191,6 +192,13 @@ def test_a_hyperliquid_strategy_passes_the_paper_gate_on_recorded_days_only(root
     assert got["passed"], got["detail"]["failures"]
     assert got["detail"]["paper_fills"] > 20
     assert REPO not in cfg.data_dir.parents  # 用的是造的行情，不是本机那份
+
+    # 同一份行情，但没有「从哪天起是自己录的」这个标记：查的必须是回测读的那个目录，不是默认的那个
+    cfg.data_dir = tmp_path / "unmarked"
+    shutil.copytree(root / "align/col", cfg.data_dir, ignore=shutil.ignore_patterns("recorded_from"))  # fmt: skip
+    with pytest.raises(load.AlignError, match="整份借自"):
+        gate.run_paper_gate(cfg, conn, cid, gate.aligned, now)
+    cfg.data_dir = root / "align/col"
 
     # 录制要是 1 月 12 日傍晚才开始，比的 14 天里有 12 天是币安的价格。只差 3 个基点，五个指标都在阈值以内，
     # 所以不能靠它们拦，一开始就不给比
