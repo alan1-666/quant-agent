@@ -52,7 +52,7 @@ private:
         core::Funding at_settlement{};    // 结算那一刻之前的最后一次
         std::int64_t next_funding_ms = 0; // 还没发过的最早一次结算（整点）
         bool funding_busy = false;
-        bool funding_done = false; // 启动时的历史费率补完了，或者确定没有了，K 线不用再等
+        bool funding_done = false; // 最近那次确定没有，启动时的 K 线不用再等它
         std::int64_t funding_at = 0;
     };
     void load();
