@@ -39,15 +39,15 @@ if(DEFINED ENV{QUANT_DEPS})
 endif()
 FetchContent_Declare(googletest
     GIT_REPOSITORY https://github.com/google/googletest.git
-    GIT_TAG v1.17.0
-    GIT_SHALLOW ON)
+    GIT_TAG 52eb8108c5bdec04579160ae17225d66034bd723) # v1.17.0。标签能被改指别处，提交号不能
 set(INSTALL_GTEST OFF CACHE BOOL "" FORCE)
 FetchContent_MakeAvailable(googletest)
 include(GoogleTest)
 
-# JSON：只用在冷路径上（数据集的 meta.json、配置）。行情解析这类热路径以后用 simdjson。
+# JSON：只用在冷路径上（数据集的 meta.json、配置）。行情解析这类热路径用 simdjson。
 FetchContent_Declare(json
-    URL https://github.com/nlohmann/json/releases/download/v3.12.0/json.tar.xz)
+    URL https://github.com/nlohmann/json/releases/download/v3.12.0/json.tar.xz
+    URL_HASH SHA256=42f6e95cad6ec532fd372391373363b62a14af6d771056dbfc86160e6dfff7aa)
 FetchContent_MakeAvailable(json)
 
 # 大整数：只用来算 Uniswap 的兑换公式（要 400 多位）。用 Boost 的单独发布版，只有头文件。
@@ -148,12 +148,16 @@ add_subdirectory(libs/sim)
 add_subdirectory(libs/risk)
 add_subdirectory(libs/oms)
 add_subdirectory(apps/backtest)
-# 有就编。各模块分头开发，合进来之前目录还不存在。
-foreach(_dir libs/net libs/evm libs/md libs/approval libs/venues apps/common apps/trader apps/risk_guard apps/mdbench fuzz)
-    if(EXISTS ${CMAKE_SOURCE_DIR}/${_dir}/CMakeLists.txt)
-        add_subdirectory(${_dir})
-    endif()
-endforeach()
+add_subdirectory(libs/net)
+add_subdirectory(libs/evm)
+add_subdirectory(libs/md)
+add_subdirectory(libs/approval)
+add_subdirectory(libs/venues)
+add_subdirectory(apps/common)
+add_subdirectory(apps/trader)
+add_subdirectory(apps/risk_guard)
+add_subdirectory(apps/mdbench)
+add_subdirectory(fuzz)
 
 # 微基准只在 release 里编。
 option(QUANT_BENCH "编微基准" OFF)

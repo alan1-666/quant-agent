@@ -1,10 +1,13 @@
 name: cpp
 # C++：交易和回测的库。测试要加载真实的策略模块，所以 Rust 那边改了也要跑。
+# 交易机直接用这里编的程序，它们读得到交易所的 Key。同一次运行里的任何 action 都能把产物换掉，
+# 所以这个文件里只用 GitHub 自己的、钉到提交号的 action；格式检查要用别人的，单独放在 format.yml。
 on:
+  workflow_dispatch: # 产物 90 天过期，C++ 一直没改的话，手动跑一次才有得部署
   push:
-    paths: ['libs/**', 'apps/**', 'bench/**', 'fuzz/**', 'config/**', 'CMakeLists.txt', 'CMakePresets.json', '.clang-format', 'sdk/**', 'strategies/**', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'scripts/build_strategy.sh', 'scripts/check_wasm.py', '.github/workflows/cpp.yml']
+    paths: ['libs/**', 'apps/**', 'bench/**', 'fuzz/**', 'config/**', 'CMakeLists.txt', 'CMakePresets.json', 'sdk/**', 'strategies/**', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'scripts/build_strategy.sh', 'scripts/check_wasm.py', '.github/workflows/cpp.yml']
   pull_request:
-    paths: ['libs/**', 'apps/**', 'bench/**', 'fuzz/**', 'config/**', 'CMakeLists.txt', 'CMakePresets.json', '.clang-format', 'sdk/**', 'strategies/**', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'scripts/build_strategy.sh', 'scripts/check_wasm.py', '.github/workflows/cpp.yml']
+    paths: ['libs/**', 'apps/**', 'bench/**', 'fuzz/**', 'config/**', 'CMakeLists.txt', 'CMakePresets.json', 'sdk/**', 'strategies/**', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'scripts/build_strategy.sh', 'scripts/check_wasm.py', '.github/workflows/cpp.yml']
 jobs:
   cpp:
     runs-on: ubuntu-24.04 # 要和交易机一样：交易机直接用这里编好的程序
@@ -16,7 +19,7 @@ jobs:
       CC: clang
       CXX: clang++
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - run: sudo apt-get update -q && sudo apt-get install -y -q ninja-build clang libssl-dev
       - run: cmake --preset ${{ matrix.preset }}
       - run: cmake --build --preset ${{ matrix.preset }}
@@ -25,16 +28,8 @@ jobs:
       - if: matrix.preset == 'release'
         run: mkdir -p out && cp build/release/apps/trader/trader build/release/apps/risk_guard/risk_guard out/
       - if: matrix.preset == 'release'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: trade-binaries
           path: out
           if-no-files-found: error
-
-  format:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
-      - run: uv sync --locked
-      - run: git ls-files '*.cpp' '*.hpp' | xargs uv run clang-format --dry-run --Werror
