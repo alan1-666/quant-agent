@@ -38,8 +38,8 @@ for f in /etc/quant/secrets/*; do # 只看有没有、权限对不对，不看�
         *) die "$f 要属于 quant-trader 或 quant-guard，权限 600" ;;
     esac
 done
-# 有实盘账户，就必须有守护进程看着同一个账户。只有模拟盘时可以没有 guard.json
-guard=$(python3 "$here/guarded.py" /etc/quant) || die "实盘账户没有守护进程看着"
+# 有实盘账户，就必须有守护进程看着同一个账户，两份配置逐项比。只有模拟盘时可以没有 guard.json
+guard=$(python3 "$here/guarded.py" /etc/quant) || die "实盘账户没有守护进程看着，原因在上面"
 # 用目标版本自己的检查，以运行时的用户去查：权限不对在这里就会露出来。不联网，不碰正在跑的进程
 runuser -u quant-trader -- "$release/bin/trader" --config /etc/quant/trader.json --check || die "trader --check 没过"
 [ -z "$guard" ] || runuser -u quant-guard -- "$release/bin/risk_guard" --config /etc/quant/guard.json --check || die "risk_guard --check 没过"

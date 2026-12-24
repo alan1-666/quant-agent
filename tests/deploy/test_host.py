@@ -244,6 +244,33 @@ def test_live_accounts_must_be_guarded(tmp_path, trader, guard, ok, said):
     assert (r.returncode == 0) == ok and r.stdout == said
 
 
+OTHER = "0x" + "Ab" * 20
+MISMATCHES = {
+    "nothing": lambda t, g: None,  # 两份样例自己要对得上
+    "case": lambda t, g: (t["accounts"][1]["gateway"].update(master=OTHER.lower()), g["accounts"][1]["gateway"].update(master=OTHER)),
+    "venue": lambda t, g: g["accounts"][0].update(venue="hyperliquid"),
+    "network": lambda t, g: g["accounts"][1]["options"].update(network="testnet"),
+    "master": lambda t, g: g["accounts"][1]["gateway"].update(master=OTHER),
+    "sub_account": lambda t, g: t["accounts"][1]["gateway"].update(sub_account=OTHER),
+    "sub_account的另一边": lambda t, g: g["accounts"][1]["gateway"].update(sub_account=OTHER),
+    "trader_port": lambda t, g: g.update(trader_port=8087),
+}  # fmt: skip
+
+
+@pytest.mark.parametrize("what", MISMATCHES, ids=[f"case{i}" for i in range(len(MISMATCHES))])
+def test_the_guard_must_watch_the_very_same_account(tmp_path, what):
+    """账户号一样，看的却是另一个账户：守护进程不会报错，只会一直看着一个空账户。"""
+    trader, guard = (json.loads((REPO / f"config/{f}.example.json").read_text()) for f in ("trader.live", "guard"))  # fmt: skip
+    MISMATCHES[what](trader, guard)
+    (tmp_path / "trader.json").write_text(json.dumps(trader))
+    (tmp_path / "guard.json").write_text(json.dumps(guard))
+    r = subprocess.run(["python3", HERE / "guarded.py", tmp_path], capture_output=True, text=True)
+    if what in ("nothing", "case"):
+        assert (r.returncode, r.stdout) == (0, "yes\n"), r.stderr
+    else:
+        assert r.returncode == 1 and r.stdout == "" and what.removesuffix("的另一边") in r.stderr
+
+
 # ---- 换完以后，账户真的接管了吗 ----
 
 
@@ -293,6 +320,8 @@ def test_ready_wants_the_guard_to_have_seen_every_account():
     assert "[201]" in ready.guard(fresh + equity % 101, config)
     assert ready.guard(fresh + equity % 101 + equity % 201, config) == ""
     assert "[201]" in ready.guard(ok % (101, 1) + ok % (201, 0) + equity % 101 + equity % 201, config)  # fmt: skip
+    empty = (equity % 201).replace("9000.5", "0.00000000")  # 看的是一个空账户
+    assert "[201]" in ready.guard(fresh + equity % 101 + empty, config)
 
 
 # ---- deploy.sh 和 activate.sh：假的 ssh 在一个临时目录里真的执行那些命令 ----
