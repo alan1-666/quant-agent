@@ -2,10 +2,13 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstddef>
+#include <cstdint>
 #include <filesystem>
 #include <iterator>
 #include <stdexcept>
 #include <thread>
+#include <utility>
 
 #include "quant/core/clock.hpp"
 #include "quant/wasm/strategy_module.hpp"

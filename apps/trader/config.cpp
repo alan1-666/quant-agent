@@ -2,11 +2,13 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <initializer_list>
 #include <set>
 #include <span>
 #include <stdexcept>
 #include <string_view>
+#include <utility>
 
 #include "json_object.hpp"
 #include "quant/wasm/input_log.hpp"
@@ -155,8 +157,9 @@ Config load_config(const std::string& path) {
         if (const json* options = v.find("options"))
             s.options = *options;
         for (const auto& id : array(v, "instruments")) {
-            const Instrument* i =
-                id.is_number_unsigned() && id <= INT32_MAX ? c.instrument(id) : nullptr;
+            const Instrument* i = id.is_number_unsigned() && id.get<std::uint64_t>() <= INT32_MAX
+                                      ? c.instrument(id)
+                                      : nullptr;
             if (!i || venue_from(i->venue) != s.venue)
                 bad_config(v.at("instruments"), "refdata 里 " + std::string(to_string(s.venue)) +
                                                     " 没有品种 " + id.dump());

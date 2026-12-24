@@ -6,6 +6,7 @@
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
+#include <set>
 #include <string_view>
 #include <sys/socket.h>
 #include <sys/time.h>
@@ -171,6 +172,9 @@ TEST(TraderConfig, MistakesAreRefused) {
     bad("hyperliquid 没有品种 1", [](json& c) { c["venues"][0]["name"] = "hyperliquid"; });
     bad("venues[0].instruments", [](json& c) { c["venues"][0].erase("instruments"); });
     bad("至少要有一个品种", [](json& c) { c["venues"][0]["instruments"] = json::array(); });
+    // 2^63+1：转成有符号数是负的，再截成 32 位就成了品种 1
+    bad("没有品种 9223372036854775809",
+        [](json& c) { c["venues"][0]["instruments"] = json::array({9223372036854775809ull}); });
     bad("品种 2 写了两次", [](json& c) { c["venues"][0]["instruments"] = {1, 2, 2}; });
     for (const json& id : {json(3), json(-1), json("1"), json(1.0), json(4'294'967'297)})
         bad("没有品种 " + id.dump(), [&](json& c) { c["venues"][0]["instruments"] = {1, id}; });
