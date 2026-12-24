@@ -264,7 +264,9 @@ def test_losing_a_worker_does_not_end_the_search(loop, model, how):
     loop.start(10, workers=2)
     loop.until(lambda: len(model.requests) >= 5)
     if "内存" in how:
-        table = subprocess.check_output(["ps", "-axo", "pid=,ppid=,command="], text=True)
+        table = subprocess.check_output(
+            ["ps", "-axwwo", "pid=,ppid=,command="], text=True
+        )  # ww：Linux 上不加会截成 80 列
         ours = [x.split() for x in table.splitlines() if "spawn_main" in x]
         os.kill(next(int(x[0]) for x in ours if x[1] == str(loop.proc.pid)), signal.SIGKILL)
         code, state = 1, "failed"

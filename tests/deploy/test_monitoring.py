@@ -242,6 +242,7 @@ def test_rules_ring_when_they_should_and_only_then(uid, ring, quiet):
 @pytest.mark.skipif(not shutil.which("promtool"), reason="没有 promtool")
 def test_promtool_gets_the_same_answers(tmp_path):
     """promql.py 是照着文档写的，这里让真的 Prometheus 引擎把同样的例子再算一遍。"""
+    # evaluation_interval 要写：promtool 按它一步步装样本，默认 1 分钟，几秒内的例子就只装得进第一个
     tests = []
     for uid, *both in CASES:
         for samples in both:
@@ -249,7 +250,9 @@ def test_promtool_gets_the_same_answers(tmp_path):
             want = [{"labels": "{" + ",".join(f'{k}="{v}"' for k, v in sorted(have)) + "}", "value": value} for have, value in evaluate(expr, samples).items()]  # fmt: skip
             tests.append({"interval": f"{STEP}s", "input_series": [{"series": k, "values": " ".join(map(str, v))} for k, v in samples.items()],
                           "promql_expr_test": [{"expr": expr, "eval_time": f"{(n - 1) * STEP}s", "exp_samples": want}]})  # fmt: skip
-    (tmp_path / "test.json").write_text(json.dumps({"rule_files": [], "tests": tests}))
+    (tmp_path / "test.json").write_text(
+        json.dumps({"rule_files": [], "evaluation_interval": f"{STEP}s", "tests": tests})
+    )
     subprocess.run(["promtool", "test", "rules", tmp_path / "test.json"], check=True)
 
 
