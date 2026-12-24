@@ -3,10 +3,12 @@
 // 策略线程：同步策略目录、加载模块、预热、等齐同一分钟的线、调用策略、把目标发给核心线程。
 //
 // 每分钟扫一遍目录（docs/notes/approval.md 的约定）：
-//   新的            核对签名和账户，加载，用留着的历史线预热，建账户
+//   新的 核对签名和账户，加载，用留着的历史线预热，建账户。没有签名的先在子进程里试编一遍，
+//                   编的时候别的策略照常，过一会儿再来看结果（trial_compile.hpp）
 //   没了、或者变了   先让核心线程平仓。收到「平完了」的回信，才卸载或者按新的清单加载
 //   核对不过        不加载新的一版，告警。已经在跑的那一版不动
 //   签名到期        当成降级：记一笔降级，平仓，卸载
+//   降级了          本机的降级记录晚于在跑的签名：平仓，卸载，不管清单现在写的是什么
 //
 // 正在用的账户另外存一份 loaded.json。进程死的时候策略可能还有持仓，重启后目录里却没有它了：
 // 没有这份记录，就没人知道这个账户还有仓位要平。
@@ -27,6 +29,7 @@
 #include "quant/approval/approval.hpp"
 #include "quant/wasm/input_log.hpp"
 #include "strategy_host.hpp"
+#include "trial_compile.hpp"
 
 namespace quant::trader {
 
@@ -76,7 +79,7 @@ private:
         AccountSpec spec;
         std::string name, sha256;
         std::vector<std::uint8_t> wasm;
-        std::int64_t expires_at_ns = 0;
+        std::int64_t issued_at_ns = 0, expires_at_ns = 0; // 模拟盘都是 0
         State state = State::Running;
         std::unique_ptr<wasm::InputLogWriter> log;
         std::unique_ptr<backtest::StrategyHost> host;
@@ -87,10 +90,25 @@ private:
         std::int64_t owed_since_ns = 0;
     };
 
+    // 没有签名的模块正在试编的那一个。一次只试一个，占不满机器
+    struct Trial {
+        std::string name, what;
+        std::unique_ptr<TrialCompile> run;
+    };
+    // 没有签名的模块试过的结果。what 是模块和清单的内容，变了才再试；why 空着表示可以加载
+    struct Tried {
+        std::string what, why;
+    };
+
     void scan(std::int64_t now);
+    bool passed_trial(const std::string& name, const std::string& what,
+                      const approval::Strategy& m);
+    bool poll_trial(std::int64_t now);
     void consider(const std::string& name, std::int64_t now);
+    bool demoted_since(std::uint32_t strategy, std::int64_t issued_ns) const;
     void adopt_orphan(const AccountSpec& spec, std::int64_t now);
     void retire(Instance& s, std::int64_t now, const std::string& why);
+    void load_module(Instance& s) const;
     void open_module(Instance& s, std::int64_t now);
     void close_module(Instance& s);
     void trap(Instance& s, std::int64_t now, const std::string& why);
@@ -116,6 +134,9 @@ private:
     std::map<std::pair<std::uint32_t, std::uint32_t>, double> weights_; // (策略, 品种) → 持仓比例
     std::vector<AccountSpec> orphans_;            // 上次退出时还在用、这次目录里还没见到的账户
     std::map<std::string, std::string> rejected_; // 目录名 → 上次为什么不收，同样的原因只告警一次
+    std::optional<Trial> trial_;
+    std::map<std::string, Tried> tried_; // 目录名 →
+    std::set<std::uint32_t> waiting_;    // 这一遍扫描里还在等试编结果的策略
     std::int64_t next_scan_ns_ = 0;
 };
 

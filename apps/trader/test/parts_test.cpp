@@ -2,6 +2,8 @@
 
 #include "world.hpp"
 
+#include <cerrno>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <string_view>
@@ -16,6 +18,7 @@
 #include "recorder.hpp"
 #include "results.hpp"
 #include "strategies.hpp"
+#include "trial_compile.hpp"
 
 using namespace quant;
 using namespace quant::core;
@@ -709,7 +712,8 @@ TEST(TraderStrategies, BarsOutOfOrderAreRefusedAndReported) {
             s.on_market({.msg = FakeGateway::bar(i, open), .mono_ns = 0}, *w.now);
             s.step(*w.now);
         };
-        s.step(*w.now);
+        while (s.step(*w.now)) { // 等模块试编完、装上
+        }
         for (std::int64_t t = kNoon - 5 * kMinuteNs; t < kNoon; t += kMinuteNs)
             feed(t);
         *w.now = kNoon + kMinuteNs;
@@ -730,6 +734,73 @@ TEST(TraderStrategies, BarsOutOfOrderAreRefusedAndReported) {
     ASSERT_EQ(calls.size(), 6u);
     for (std::size_t k = 1; k < calls.size(); ++k)
         EXPECT_EQ(calls[k].head.now_ns, calls[k - 1].head.now_ns + kMinuteNs);
+}
+
+// 一个每次调用都把指令数额度快用满的模块，预热要跑很久。别的策略不能等它跑完。
+TEST(TraderStrategies, ASlowWarmUpDoesNotStarveTheOthers) {
+    World w;
+    w.strategy(3, 101, slow_to_run_strategy(0.5));
+    w.strategy(4, 102, constant_strategy(0.25));
+    const Config c = w.load();
+    Events events;
+    std::vector<std::uint32_t> sent; // 每个目标是哪个策略给的
+    Strategies s(
+        c, events, {},
+        [&](const FromStrategy& m) {
+            delete m.spec;
+            if (auto* t = std::get_if<TargetWeight>(&m.msg))
+                sent.push_back(t->strategy_id);
+        },
+        [] {});
+    while (s.step(*w.now)) {
+    }
+    const Instrument& i = c.refdata.at(0);
+    for (std::int64_t t = kNoon - 60 * kMinuteNs; t < kNoon; t += kMinuteNs)
+        s.on_market({.msg = FakeGateway::bar(i, t), .mono_ns = 0}, *w.now);
+    s.step(*w.now); // 都开始预热。慢的那个还没跑完
+    *w.now = kNoon + kMinuteNs;
+    s.on_market({.msg = FakeGateway::bar(i, kNoon), .mono_ns = 0}, *w.now);
+    s.step(*w.now);
+    EXPECT_EQ(sent, std::vector<std::uint32_t>{4});
+    while (s.step(*w.now)) {
+    }
+    EXPECT_EQ(sent, (std::vector<std::uint32_t>{4, 3})); // 慢的那个最后也跑完了，一根不少
+    EXPECT_TRUE(std::ranges::none_of(events.take(),
+                                     [](const Event& e) { return e.kind != "strategy_loaded"; }));
+}
+
+// ---- 试编 ----
+
+TEST(TraderTrial, PassesGoodModulesAndNamesBadOnes) {
+    const auto good = constant_strategy(0.5);
+    EXPECT_EQ(TrialCompile(QUANT_TRADER, good).wait(), "");
+    EXPECT_EQ(TrialCompile(QUANT_TRADER, bytes_of(QUANT_SEED_WASM)).wait(), "");
+    const std::vector<std::uint8_t> junk{'n', 'o', 't', ' ', 'w', 'a', 's', 'm'};
+    EXPECT_NE(TrialCompile(QUANT_TRADER, junk).wait().find("不是合法的 wasm"), std::string::npos);
+    EXPECT_NE(TrialCompile(QUANT_TRADER, {}).wait(), "");
+    EXPECT_THROW(TrialCompile("/no/such/trader", good), std::system_error);
+}
+
+// 退出的时候正好在试编：杀掉它，不等。
+TEST(TraderTrial, AnUnfinishedTrialIsKilled) {
+    World w;
+    const fs::path stuck = w.root / "stuck";
+    put(stuck, "#!/bin/sh\necho $$ > '" + (w.root / "pid").string() + "'\nexec sleep 1000\n");
+    fs::permissions(stuck, fs::perms::owner_all);
+    pid_t pid = 0;
+    {
+        TrialCompile t(stuck.string(), constant_strategy(0.5));
+        World::wait_until(
+            [&] {
+                std::ifstream in(w.root / "pid");
+                return static_cast<bool>(in >> pid);
+            },
+            "子进程跑起来");
+        EXPECT_FALSE(t.result());
+        EXPECT_EQ(::kill(pid, 0), 0);
+    }
+    EXPECT_EQ(::kill(pid, 0), -1);
+    EXPECT_EQ(errno, ESRCH);
 }
 
 // ---- 录制 ----

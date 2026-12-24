@@ -1,12 +1,16 @@
 # trader：交易进程。全部做成库，方便测试；main.cpp 只管命令行和信号。
 # 接一家新场所：apps/common/venue_config 里加配置解析，gateway_factory.cpp 里加一个分支。
 add_library(quant_trader common.cpp config.cpp state.cpp core_engine.cpp strategies.cpp
-    paper_gateway.cpp fake_gateway.cpp gateway_factory.cpp recorder.cpp results.cpp admin.cpp check.cpp trader.cpp)
+    paper_gateway.cpp fake_gateway.cpp gateway_factory.cpp recorder.cpp results.cpp admin.cpp check.cpp
+    trial_compile.cpp trader.cpp)
 target_include_directories(quant_trader PUBLIC .)
 target_link_libraries(quant_trader
     PUBLIC quant_core quant_risk quant_oms quant_sim quant_wasm quant_strategy_host quant_approval
         quant_app quant_gateway nlohmann_json::nlohmann_json Boost::asio
     PRIVATE quant_options)
+
+# 试编模块的子进程要限内存，而检查工具要预留几 TB 地址，那两种构建里不限
+target_compile_definitions(quant_trader PRIVATE $<$<BOOL:${QUANT_SANITIZE}>:QUANT_SANITIZED>)
 
 add_executable(trader main.cpp)
 target_link_libraries(trader PRIVATE quant_options quant_trader)
@@ -36,3 +40,9 @@ add_dependencies(trader_live_test seed_wasm)
 quant_test(trader_alloc_test test/alloc_test.cpp
     LIBS quant_trader wasmtime Boost::beast OpenSSL::Crypto
     ENV TSAN_OPTIONS=report_signal_unsafe=0)
+
+# 测试程序自己不是 trader，试编模块时要拉起真的那一个
+foreach(_test trader_test trader_live_test trader_alloc_test)
+    target_compile_definitions(${_test} PRIVATE QUANT_TRADER="$<TARGET_FILE:trader>")
+    add_dependencies(${_test} trader)
+endforeach()

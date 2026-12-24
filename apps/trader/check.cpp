@@ -12,6 +12,7 @@
 #include "paper_gateway.hpp"
 #include "state.hpp"
 #include "strategies.hpp"
+#include "trial_compile.hpp"
 
 namespace quant::trader {
 
@@ -82,6 +83,9 @@ std::string check(const Config& config, std::int64_t now) {
         try {
             const auto m = approval::load(config.strategies_dir, name, policy, now);
             AccountSpec spec = spec_of(m);
+            if (m.issued_at_ns == 0) // 没签名的先试编，和 trader 加载时一样
+                if (const auto why = TrialCompile(config.program, m.wasm).wait(); !why.empty())
+                    throw std::invalid_argument(why);
             confirm(config, spec, backtest::StrategyHost(m.wasm, config.refdata));
             if (const auto [it, first] = owner.emplace(m.account_id, m.strategy_id); !first)
                 throw std::invalid_argument("账户 " + to_string(m.account_id) + " 已经被策略 " +

@@ -14,6 +14,7 @@
 
 #include <sys/wait.h>
 
+#include "check.hpp"
 #include "engine.hpp"
 #include "quant/core/colfile.hpp"
 #include "replay.hpp"
@@ -351,10 +352,7 @@ TEST(EndToEnd, EquityMarksSurviveARestart) {
 // 正常退出要撤掉挂单。用实盘账户加假网关：它收了单从不成交，挂单一定还在。
 TEST(EndToEnd, ShutdownCancelsRestingOrders) {
     World w;
-    w.config["accounts"][0] = {{"account_id", 101},
-                               {"venue", "binance_um"},
-                               {"mode", "live"},
-                               {"gateway", json::object()}};
+    w.go_live();
     w.strategy(3, 101, constant_strategy(0.5), {1}, true, kNoon + kDay);
     w.start();
     auto last_new = [&] {
@@ -886,10 +884,7 @@ TEST(EndToEnd, ManifestThatDisagreesWithTheModuleIsNotRun) {
 // 实盘账户要写 mode=live，要有签名；签名一过期就平仓下线，而且记一笔降级让同步程序带回去。
 TEST(EndToEnd, LiveAccountIsFlattenedWhenItsApprovalExpires) {
     World w;
-    w.config["accounts"][0] = {{"account_id", 101},
-                               {"venue", "binance_um"},
-                               {"mode", "live"},
-                               {"gateway", json::object()}};
+    w.go_live();
     const std::int64_t expires = kNoon + 6 * kMinuteNs + 10 * kSecondNs;
     w.strategy(3, 101, constant_strategy(0.5), {1}, true, expires);
     w.start();
@@ -906,10 +901,7 @@ TEST(EndToEnd, LiveAccountIsFlattenedWhenItsApprovalExpires) {
 // 续签在过期前 20 秒同步过来，而下一次扫描在过期之后。不能拿旧签名的期限把它平掉。
 TEST(EndToEnd, RenewalBetweenTwoScansIsHonoured) {
     World w;
-    w.config["accounts"][0] = {{"account_id", 101},
-                               {"venue", "binance_um"},
-                               {"mode", "live"},
-                               {"gateway", json::object()}};
+    w.go_live();
     w.strategy(3, 101, constant_strategy(0.5), {1}, true, kNoon + 6 * kMinuteNs + 30 * kSecondNs);
     w.start();
     w.advance(kNoon + 6 * kMinuteNs + 10 * kSecondNs - *w.now);
@@ -921,4 +913,195 @@ TEST(EndToEnd, RenewalBetweenTwoScansIsHonoured) {
     EXPECT_TRUE(fs::is_empty(w.root / "strategies/demotions"));
     EXPECT_TRUE(w.events("strategy_retiring").empty());
     EXPECT_TRUE(w.events("strategy_rejected").empty());
+}
+
+// ---- 模拟盘的模块谁都能塞进来，它再坏也只能停它自己 ----
+
+// 模块崩的时候留下一段不是 UTF-8 的说明，加载时、调用时各一个；另外一个实盘策略的 approval.json
+// 里钥匙号写的是汉字，报错时会从半个字中间切开。以前写日志时抛出去没人接，整个进程退出，
+// 坏模块还在目录里，重启又退。
+TEST(EndToEnd, GarbledTextFromAModuleOnlyStopsThatModule) {
+    World w;
+    w.go_live();
+    w.config["accounts"].push_back(
+        {{"account_id", 103}, {"venue", "binance_um"}, {"mode", "paper"}, {"paper_cash", "10000"}});
+    w.strategy(3, 101, constant_strategy(0.5), {1}, true, kNoon + kDay);
+    w.strategy(4, 102, garbled_strategy(true));
+    w.strategy(5, 103, garbled_strategy(false));
+    w.strategy(6, 101, constant_strategy(0.5), {1}, true, kNoon + kDay);
+    const fs::path file = w.root / "strategies/strategies.d/6/approval.json";
+    json bad = json::parse(read_all(file.string()));
+    bad["key_id"] = "汉字汉字汉字汉字";
+    put(file, bad.dump());
+    for (int boot = 0; boot < 2; ++boot) {
+        w.start();
+        w.advance(3 * kMinuteNs);
+        EXPECT_EQ(w.account(101)["state"], "active");
+        EXPECT_TRUE(w.account(102).is_null());
+        EXPECT_EQ(w.account(103)["state"], "reduce_only");
+        w.stop();
+    }
+    EXPECT_EQ(w.events("strategy_rejected").size(), 4u); // 两次启动，每次 4 号和 6 号各一条
+    EXPECT_EQ(w.events("strategy_trapped").size(), 2u);
+}
+
+// 两个没有签名、编译要十秒的模块。以前直接在策略线程上编：心跳停住，看门狗把整个进程杀掉，实盘的
+// 仓位没人管，重启以后又是同一个模块。而且编完才发现不对的话，下一分钟还要再编。
+TEST(EndToEnd, ModulesThatTakeForeverToCompileDoNotTouchLiveTrading) {
+    World w;
+    w.go_live();
+    w.count_trials();
+    w.strategy(3, 101, flip_strategy(0.5), {1}, true, kNoon + kDay);
+    w.start();
+    w.advance(2 * kMinuteNs);
+
+    std::atomic<bool> stop{false};
+    double worst = 0; // 策略线程的心跳最久多少秒没动，看门狗看的就是它
+    std::thread watch([&] {
+        while (!stop) {
+            worst =
+                std::max(worst, metric(w.http("GET", "/metrics").body,
+                                       "quant_trader_heartbeat_age_seconds{thread=\"strategy\"}"));
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+    });
+    w.strategy(1, 102, slow_to_compile_strategy(1)); // 目录里排在实盘策略前面
+    w.strategy(2, 102, slow_to_compile_strategy(2));
+    w.advance(8 * kMinuteNs);
+    stop = true;
+    watch.join();
+    EXPECT_LT(worst, 5.0) << "超过 5 秒就不喂看门狗了";
+    EXPECT_EQ(w.account(101)["state"], "active");
+    EXPECT_TRUE(w.account(102).is_null());
+    EXPECT_EQ(metric(w.http("GET", "/metrics").body,
+                     "quant_trader_late_targets_total{account=\"101\",strategy=\"3\"}"),
+              0);
+    w.stop();
+    EXPECT_EQ(w.trials(), 2); // 扫了八九遍目录，每个模块只试一次；实盘的有签名，不用试
+    const auto refused = w.events("strategy_rejected");
+    ASSERT_EQ(refused.size(), 2u);
+    for (const auto& e : refused)
+        EXPECT_NE(e["detail"]["why"].get<std::string>().find("编译太慢"), std::string::npos) << e;
+    // 部署前的检查也说得出来，不会自己陷进去
+    const std::string list = check(w.load(), *w.now);
+    EXPECT_NE(list.find("策略 1：不会加载。模块编译太慢"), std::string::npos) << list;
+    EXPECT_NE(list.find("策略 3：账户 101"), std::string::npos) << list;
+}
+
+// 编得过、但和清单对不上的，记住结果，不用每分钟再编一遍；清单改对了要能装上。
+TEST(EndToEnd, ARefusedModuleIsTriedAgainOnlyWhenItChanges) {
+    World w;
+    w.count_trials();
+    w.strategy(3, 101, constant_strategy(0.5), {1, 2}); // 模块只声明了品种 1
+    w.start();
+    w.advance(4 * kMinuteNs);
+    EXPECT_TRUE(w.account(101).is_null());
+    EXPECT_EQ(w.trials(), 1);
+    EXPECT_TRUE(fs::is_empty(w.root / "state/inputs")); // 没装上的不留日志
+    w.strategy(3, 101, constant_strategy(0.5));
+    ASSERT_TRUE(w.advance_until([&] { return w.holds(101); }));
+    EXPECT_EQ(w.trials(), 2);
+    w.stop();
+    EXPECT_EQ(w.events("strategy_rejected").size(), 1u);
+}
+
+// 子进程拉不起来：模拟盘的装不上，说清楚；实盘的不受影响。
+TEST(EndToEnd, LiveStrategiesLoadEvenWhenNoTrialCanRun) {
+    World w;
+    w.go_live();
+    w.program = (w.root / "no-such-program").string();
+    w.strategy(3, 101, constant_strategy(0.5), {1}, true, kNoon + kDay);
+    w.strategy(4, 102, constant_strategy(0.5));
+    w.start();
+    w.advance(3 * kMinuteNs);
+    EXPECT_EQ(w.account(101)["state"], "active");
+    EXPECT_TRUE(w.account(102).is_null());
+    w.stop();
+    const auto refused = w.events("strategy_rejected");
+    ASSERT_EQ(refused.size(), 1u);
+    EXPECT_EQ(refused[0]["scope"], "strategy:4");
+}
+
+// ---- 降级 ----
+
+namespace {
+// 实盘策略 3 在账户 101 上跑着，已经在发单。
+struct DemotedWorld : World {
+    DemotedWorld() {
+        go_live();
+        strategy(3, 101, constant_strategy(0.5), {1}, true, kNoon + 90 * kDay);
+        start();
+        EXPECT_TRUE(advance_until([&] {
+            const auto got = fake->received();
+            return std::ranges::any_of(
+                       got, [](const auto& c) { return c.kind == GatewayCmd::Kind::New; }) &&
+                   account(101)["state"] == "active";
+        }));
+    }
+    void demote(std::int64_t ts) const { // 同步程序就是这么记的：一个空文件
+        put(root / "strategies/demotions" / ("3." + std::to_string(ts)), "");
+    }
+    // 两分钟之内一定扫过一遍目录。之后账户要平仓、卸载，再也没有新单
+    void expect_closed_down() {
+        ASSERT_TRUE(advance_until([&] { return account(101).is_null(); }, 2 * kMinuteNs));
+        const auto before = fake->received().size();
+        advance(20 * kMinuteNs);
+        EXPECT_EQ(fake->received().size(), before) << "下线以后还在给真账户发命令";
+        EXPECT_EQ(fake->open_orders(), 0u);
+        EXPECT_TRUE(account(101).is_null());
+        stop();
+        EXPECT_EQ(events("strategy_retiring").size(), 1u);
+        EXPECT_EQ(events("strategy_unloaded").size(), 1u);
+        check_replays();
+    }
+};
+} // namespace
+
+// 降级回模拟盘，而模拟盘当初用的就是这个账户号，本机后来把它改成了实盘。
+// 新清单和本机配置对不上，load 不收；在跑的那一版也不能因此接着给真账户下单。
+TEST(EndToEnd, DemotionToTheSameAccountStopsLiveTrading) {
+    DemotedWorld w;
+    w.demote(*w.now);
+    w.strategy(3, 101, constant_strategy(0.5));
+    w.expect_closed_down();
+}
+
+// 降级记录先写，清单后换。中间断了电，清单还是旧的，也要停。
+TEST(EndToEnd, DemotionRecordAloneStopsLiveTrading) {
+    DemotedWorld w;
+    w.demote(*w.now);
+    w.expect_closed_down();
+}
+
+// 停用着的实盘策略也一样要下线：账户还占着，一启用就又跑起来了。
+TEST(EndToEnd, DemotionAlsoRemovesADisabledLiveStrategy) {
+    DemotedWorld w;
+    ASSERT_EQ(w.cmd("disable", "strategy:3").status, 200u);
+    w.advance(kMinuteNs);
+    w.demote(*w.now);
+    w.expect_closed_down();
+}
+
+// 降级以后又批准了一次：新签名晚于降级，接着跑，不平仓。
+TEST(EndToEnd, ApprovalIssuedAfterTheDemotionKeepsRunning) {
+    DemotedWorld w;
+    w.demote(*w.now);
+    w.issued_ago_ns = -1; // 比降级晚一纳秒。下一次扫描在几秒之后，不会嫌它在将来
+    w.strategy(3, 101, constant_strategy(0.5), {1}, true, kNoon + 90 * kDay);
+    w.advance(5 * kMinuteNs);
+    EXPECT_EQ(w.account(101)["state"], "active");
+    w.stop();
+    EXPECT_TRUE(w.events("strategy_retiring").empty());
+    EXPECT_TRUE(w.events("strategy_rejected").empty());
+}
+
+// 降级目录里多了一个看不懂的文件。新的不收，在跑的不动：不能因为一个文件名平掉全部实盘。
+TEST(EndToEnd, UnreadableDemotionsDoNotFlattenLiveStrategies) {
+    DemotedWorld w;
+    put(w.root / "strategies/demotions/README", "");
+    w.advance(5 * kMinuteNs);
+    EXPECT_EQ(w.account(101)["state"], "active");
+    w.stop();
+    EXPECT_TRUE(w.events("strategy_retiring").empty());
+    EXPECT_EQ(w.events("strategy_rejected").size(), 1u); // 但要说出来
 }

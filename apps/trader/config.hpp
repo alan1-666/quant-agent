@@ -68,6 +68,9 @@ struct Config {
     std::vector<VenueSettings> venues;
     std::map<std::uint32_t, AccountSettings> accounts;
 
+    // 试编模块时拉起的程序，就是 trader 自己。不从配置文件里读；测试程序不是 trader，才要另外指定
+    std::string program = self_path();
+
     std::string sha256; // 配置文件和 refdata 一起算。重放核心日志时要求相同
 
     const core::Instrument* instrument(std::uint32_t id) const;

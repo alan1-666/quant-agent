@@ -18,6 +18,7 @@
 #include <iterator>
 #include <memory>
 #include <optional>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -30,9 +31,6 @@
 #include <spawn.h>
 #include <unistd.h>
 #include <wasmtime.hh>
-#ifdef __APPLE__
-#include <mach-o/dyld.h>
-#endif
 
 #include <boost/asio/connect.hpp>
 #include <boost/asio/io_context.hpp>
@@ -104,6 +102,40 @@ inline std::vector<std::uint8_t> constant_strategy(double weight, std::uint32_t 
     return wasmtime::wat2wasm(wat).unwrap();
 }
 
+// 出错时留下的说明不是合法 UTF-8 的模块。at_load：一加载就崩；不然第一次调用才崩。
+inline std::vector<std::uint8_t> garbled_strategy(bool at_load) {
+    const std::string text = "i32.const 0", trap = "unreachable";
+    return wasmtime::wat2wasm(R"((module (memory (export "memory") 1)
+        (data (i32.const 0) "\02\00\00\00\01\00\00\00\01\00\00\00\01\00\00\00\00\00\00\00\01\00\00\00")
+        (data (i32.const 64) "\02\00\00\00\ff\fe")
+        (func (export "qs_input") (param i32) (result i32) i32.const 128)
+        (func (export "qs_panic_buf") (result i32) i32.const 64)
+        (func (export "qs_on_bar") (param i32) (result i32) unreachable)
+        (func (export "qs_spec") (result i32) )" +
+                              (at_load ? trap : text) + "))")
+        .unwrap();
+}
+
+// 合法、三百多 KB，但编译要十秒上下、好几个 GB 的模块：一个大函数，几千个局部变量，两万个分支。
+inline std::vector<std::uint8_t> slow_to_compile_strategy(unsigned seed) {
+    constexpr unsigned kLocals = 2000;
+    std::mt19937 rng(seed);
+    auto local = [&] { return " " + std::to_string(1 + static_cast<unsigned>(rng()) % kLocals); };
+    std::string wat = R"((module (memory (export "memory") 1)
+        (data (i32.const 0) "\02\00\00\00\01\00\00\00\01\00\00\00\01\00\00\00\00\00\00\00\01\00\00\00")
+        (func (export "qs_spec") (result i32) i32.const 0)
+        (func (export "qs_input") (param i32) (result i32) i32.const 128)
+        (func (export "qs_panic_buf") (result i32) i32.const 64)
+        (func (export "qs_on_bar") (param i32) (result i32) (local)";
+    for (unsigned i = 0; i < kLocals; ++i)
+        wat += " i64";
+    wat += ")";
+    for (int i = 0; i < 20'000; ++i)
+        wat += "(if (i32.wrap_i64 (local.get" + local() + ")) (then (local.set" + local() +
+               " (i64.add (local.get" + local() + ") (local.get" + local() + ")))))";
+    return wasmtime::wat2wasm(wat + " i32.const 512))").unwrap();
+}
+
 // 1 分钟线。双数分钟给 weight，单数分钟给 -weight：每分钟都要换仓。
 inline std::vector<std::uint8_t> flip_strategy(double weight) {
     char wat[4096];
@@ -120,6 +152,27 @@ inline std::vector<std::uint8_t> flip_strategy(double weight) {
                             (i64.div_s (i64.load (i32.const 128)) (i64.const 60000000000))))))
             i32.const 512)))",
                   weight, -weight);
+    return wasmtime::wat2wasm(wat).unwrap();
+}
+
+// 1 分钟线，目标不变，但每次调用先空转两百万圈，用掉大半的指令数额度。
+inline std::vector<std::uint8_t> slow_to_run_strategy(double weight) {
+    char wat[4096];
+    std::snprintf(wat, sizeof wat, R"((module (memory (export "memory") 1)
+        (data (i32.const 0) "\02\00\00\00\01\00\00\00\01\00\00\00\01\00\00\00\00\00\00\00\01\00\00\00")
+        (data (i32.const 512) "\01\00\00\00\00\00\00\00\01\00\00\00\00\00\00\00")
+        (func (export "qs_spec") (result i32) i32.const 0)
+        (func (export "qs_input") (param i32) (result i32) i32.const 128)
+        (func (export "qs_panic_buf") (result i32) i32.const 64)
+        (func (export "qs_on_bar") (param i32) (result i32) (local $i i32)
+            (loop $again
+                (f64.store (i32.const 1024)
+                    (f64.sqrt (f64.add (f64.load (i32.const 1024)) (f64.const 1))))
+                (br_if $again (i32.lt_u (local.tee $i (i32.add (local.get $i) (i32.const 1)))
+                                        (i32.const 2000000))))
+            (f64.store (i32.const 528) (f64.const %.17g))
+            i32.const 512)))",
+                  weight);
     return wasmtime::wat2wasm(wat).unwrap();
 }
 
@@ -226,6 +279,8 @@ struct World {
     // 在假网关外面再包一层
     std::function<std::unique_ptr<venues::Gateway>(std::unique_ptr<FakeGateway>)> wrap;
     std::int64_t step_ns = 5 * kSecondNs;
+    std::string program = QUANT_TRADER;   // 试编模块时拉起的程序
+    std::int64_t issued_ago_ns = kHourNs; // 实盘签名是多久以前签的
 
     explicit World(std::int64_t start = kNoon, fs::path where = {})
         : now(std::make_shared<std::atomic<std::int64_t>>(start)) {
@@ -282,10 +337,20 @@ struct World {
 
     Config load() const {
         put(root / "trader.json", config.dump(2));
-        return load_config((root / "trader.json").string());
+        Config c = load_config((root / "trader.json").string());
+        c.program = program;
+        return c;
     }
     Clock clock() const {
         return [now = now] { return now->load(); };
+    }
+
+    // 把 config 里的第 k 个账户改成实盘，接假网关：它收了单从不成交
+    void go_live(std::size_t k = 0) {
+        config["accounts"][k] = {{"account_id", config["accounts"][k]["account_id"]},
+                                 {"venue", "binance_um"},
+                                 {"mode", "live"},
+                                 {"gateway", json::object()}};
     }
 
     void strategy(std::uint32_t id, std::uint32_t account, const std::vector<std::uint8_t>& wasm,
@@ -317,7 +382,7 @@ struct World {
                 {"account_id", account},
                 {"max_capital", capital},
                 {"max_leverage_bp", 10'000},
-                {"issued_at_ns", now->load() - kHourNs},
+                {"issued_at_ns", now->load() - issued_ago_ns},
                 {"expires_at_ns",
                  expires}}.dump();
             put(tmp / "approval.json",
@@ -388,6 +453,17 @@ struct World {
             *now = std::min(end, *now + step_ns);
             settle();
         }
+    }
+    // 以后每试编一次就记一笔。返回到现在为止试编过几次。
+    void count_trials() {
+        program = (root / "counting-trader").string();
+        put(program, "#!/bin/sh\necho x >> '" + (root / "trials").string() + "'\nexec '" +
+                         QUANT_TRADER + "' \"$@\"\n");
+        fs::permissions(program, fs::perms::owner_all);
+        put(root / "trials", "");
+    }
+    std::ptrdiff_t trials() const {
+        return std::ranges::count(read_all((root / "trials").string()), 'x');
     }
     // 往前走，直到条件成立，最多走 limit。
     template <class Pred> bool advance_until(Pred pred, std::int64_t limit = 10 * kMinuteNs) {
@@ -529,16 +605,6 @@ inline std::vector<Msg> read_log(const std::string& path) {
     while (auto m = r.next())
         out.push_back(*m);
     return out;
-}
-
-inline std::string self_path() {
-#ifdef __APPLE__
-    char buf[4096];
-    std::uint32_t size = sizeof buf;
-    return ::_NSGetExecutablePath(buf, &size) == 0 ? buf : "";
-#else
-    return fs::read_symlink("/proc/self/exe");
-#endif
 }
 
 // 在另一个进程里跑一条测试。那条测试平时跳过，只有给了 QUANT_TRADER_CHILD_DIR 才干活。

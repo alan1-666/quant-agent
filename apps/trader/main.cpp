@@ -1,6 +1,7 @@
 // trader --config config/trader.json
 // trader --config config/trader.json --check
 // trader --config config/trader.json --replay-core <state_dir>/core-<启动时刻>.rec
+// trader --try-compile < strategy.wasm
 //
 // 收到 SIGTERM 或 SIGINT 干净退出：撤掉全部挂单，不平仓。要平仓先发 flatten 命令。
 // 退出码：0 正常；2 配置或者启动条件不对，再起一次还是一样，systemd 不要反复拉
@@ -10,6 +11,7 @@
 //        策略的清单，返回 0，否则 2。查不到的情况见 check.hpp。
 // --replay-core 用同一个程序、同一份配置重放核心线程的输入日志，把每条命令和熔断事件打到标准输出，
 // 再和当时的输出逐条比。退出码：0 一致，1 不一致，2 重放不了。
+// --try-compile 是 trader 自己拉起来用的，见 trial_compile.hpp。人不用跑。
 
 #include <csignal>
 #include <cstdio>
@@ -21,10 +23,13 @@
 #include "core_engine.hpp"
 #include "quant/core/clock.hpp"
 #include "trader.hpp"
+#include "trial_compile.hpp"
 
 using namespace quant::trader;
 
 int main(int argc, char** argv) {
+    if (argc == 2 && std::strcmp(argv[1], "--try-compile") == 0)
+        return TrialCompile::run();
     std::string config, rec;
     bool check_only = false;
     for (int i = 1; i < argc; ++i) {

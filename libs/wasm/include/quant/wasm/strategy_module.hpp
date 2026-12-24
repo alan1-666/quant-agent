@@ -31,11 +31,18 @@ struct StrategyError : std::runtime_error {
     using std::runtime_error::runtime_error;
 };
 
+// 只编译，编完就扔。不是合法的 wasm 抛 LoadError。
+// 编译没有耗时和内存的上限，几百 KB 的模块就能编上十几秒、占几个
+// GB。来路不明的模块，先在一个限了额的 进程里用它试一遍（apps/trader/trial_compile.hpp）。
+void check_compiles(std::span<const std::uint8_t> wasm);
+
 struct Limits {
     // 每次调用最多执行的指令数（wasmtime 的 fuel，大致一条指令一个单位）。
     std::uint64_t fuel_per_call = 50'000'000;
     // 线性内存上限，字节。
     std::uint64_t memory_bytes = 64ull << 20;
+    // 函数表最多几项。种子策略只有几十项。
+    std::int64_t table_elements = 100'000;
     // 声明里最多几个品种。
     std::uint32_t max_instruments = 1024;
 };

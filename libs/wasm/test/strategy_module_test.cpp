@@ -225,6 +225,13 @@ TEST(Load, RejectsGarbage) {
     EXPECT_CONTAINS(load_error({1, 2, 3}), "不是合法的 wasm");
 }
 
+TEST(Load, CompilingAloneNeitherLinksNorRuns) {
+    Toy toy;
+    toy.imports = "(import \"env\" \"now\" (func (result i64)))";
+    EXPECT_NO_THROW(check_compiles(toy.build()));
+    EXPECT_THROW(check_compiles({}), LoadError);
+}
+
 TEST(Load, RejectsAnyImport) {
     Toy toy;
     toy.imports = "(import \"env\" \"now\" (func (result i64)))";
@@ -295,6 +302,19 @@ TEST(Run, GrowingMemoryPastTheLimitFails) {
     Toy toy; // memory.grow 失败返回 -1，模块把它当地址返回，宿主会发现越界
     toy.on_bar_body = "i32.const 100 memory.grow";
     EXPECT_CONTAINS(run_error(toy, {.memory_bytes = 1 << 20}), "越界");
+}
+
+// 函数表占的也是宿主的内存，而且调用之间不会还回去。
+TEST(Run, GrowingATablePastTheLimitFails) {
+    Toy toy;
+    toy.memory += "(table $t 1 funcref)";
+    toy.on_bar_body =
+        "(if (i32.eq (table.grow $t (ref.null func) (i32.const 200000)) (i32.const -1)) "
+        "(then unreachable)) i32.const 512";
+    EXPECT_CONTAINS(run_error(toy), "unreachable");
+    toy.on_bar_body = "i32.const 512";
+    toy.memory = "(memory (export \"memory\") 1)(table 200000 funcref)";
+    EXPECT_CONTAINS(load_error(toy.build()), "实例化失败");
 }
 
 TEST(Run, RejectsAddressesOutsideMemory) {

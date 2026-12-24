@@ -28,7 +28,8 @@ using Bytes = std::vector<std::uint8_t>;
 
 constexpr std::size_t kManifestMax = 64 << 10;
 constexpr std::size_t kApprovalMax = 16 << 10;
-constexpr std::size_t kWasmMax = 16 << 20;                                // 种子策略只有几十 KB
+// 种子策略只有几十 KB。这只是第一道：几百 KB 的模块也能编上十几秒，见 apps/trader/trial_compile.hpp
+constexpr std::size_t kWasmMax = 1 << 20;
 constexpr std::int64_t kIdMax = std::numeric_limits<std::int32_t>::max(); // 库里的列是 integer
 constexpr std::string_view kPurpose = "quant-strategy-approval";
 
@@ -160,7 +161,7 @@ std::string_view as_text(const Bytes& b) {
     return {reinterpret_cast<const char*>(b.data()), b.size()};
 }
 
-// 核对签名，把过期时间填进 s。stage 是清单里的写法。
+// 核对签名，把签发和过期的时间填进 s。stage 是清单里的写法。
 void check_approval(const fs::path& root, int dir, const std::string& stage, const Policy& policy,
                     std::int64_t now_ns, Strategy& s) {
     auto file = read_file(dir, "approval.json", kApprovalMax);
@@ -204,13 +205,13 @@ void check_approval(const fs::path& root, int dir, const std::string& stage, con
         reject("清单里的资金超过批准的上限");
     if (s.leverage_bp > integer(p, "max_leverage_bp"))
         reject("清单里的杠杆超过批准的上限");
-    std::int64_t issued = integer(p, "issued_at_ns");
+    s.issued_at_ns = integer(p, "issued_at_ns");
     s.expires_at_ns = integer(p, "expires_at_ns");
-    if (issued > now_ns)
+    if (s.issued_at_ns > now_ns)
         reject("签发时间在将来，两台机器的时钟可能不一致");
     if (s.expires_at_ns <= now_ns)
         reject("批准已经过期，要重新批准");
-    if (issued <= last_demotion(root, s.strategy_id))
+    if (s.issued_at_ns <= last_demotion(root, s.strategy_id))
         reject("签名早于最近一次降级，要重新批准");
 }
 

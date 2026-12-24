@@ -208,7 +208,9 @@ private:
 void need_writable_dir(const std::string& dir);
 void need_writable_file(const std::string& path);
 
-// 正在运行的这个程序文件的 sha256。两次运行这个值相同，就一定是同一份代码。
+// 正在运行的这个程序文件。
+std::string self_path();
+// 它的 sha256。两次运行这个值相同，就一定是同一份代码。
 std::string build_hash();
 
 std::string scope_name(core::AdminCmd::Scope scope,

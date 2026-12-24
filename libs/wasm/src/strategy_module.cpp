@@ -38,7 +38,20 @@ wasmtime::Engine make_engine() {
     return wasmtime::Engine(std::move(config));
 }
 
+wasmtime::Module compile(wasmtime::Engine& engine, std::span<const std::uint8_t> wasm) {
+    std::vector<std::uint8_t> bytes(wasm.begin(), wasm.end());
+    auto compiled = wasmtime::Module::compile(engine, bytes);
+    if (!compiled)
+        throw LoadError("不是合法的 wasm 模块：" + compiled.err().message());
+    return compiled.ok();
+}
+
 } // namespace
+
+void check_compiles(std::span<const std::uint8_t> wasm) {
+    wasmtime::Engine engine = make_engine();
+    compile(engine, wasm);
+}
 
 struct StrategyModule::Impl {
     Limits limits;
@@ -60,7 +73,9 @@ struct StrategyModule::Impl {
     InputLogWriter* log = nullptr;
 
     explicit Impl(Limits l) : limits(l), engine(make_engine()), store(engine) {
-        store.limiter(static_cast<std::int64_t>(limits.memory_bytes), -1, 1, -1, 1);
+        // 表也占宿主的内存，一项 8 字节，不限的话模块每次调用都能再长几百 MB
+        store.limiter(static_cast<std::int64_t>(limits.memory_bytes), limits.table_elements, 1, -1,
+                      1);
     }
 
     std::span<std::uint8_t> mem() {
@@ -116,11 +131,7 @@ struct StrategyModule::Impl {
 StrategyModule::StrategyModule(std::span<const std::uint8_t> wasm, Limits limits)
     : impl_(std::make_unique<Impl>(limits)) {
     auto& s = *impl_;
-    std::vector<std::uint8_t> bytes(wasm.begin(), wasm.end());
-    auto compiled = wasmtime::Module::compile(s.engine, bytes);
-    if (!compiled)
-        throw LoadError("不是合法的 wasm 模块：" + compiled.err().message());
-    auto module = compiled.ok();
+    auto module = compile(s.engine, wasm);
 
     for (const auto& import : module.imports())
         throw LoadError("模块不允许有导入，但它导入了 " + std::string(import.module()) + "." +
