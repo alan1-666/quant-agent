@@ -387,8 +387,8 @@ TEST(EndToEnd, ASettlementMissedWhileStoppedIsReported) {
     EXPECT_EQ(w.saved_paper(101)["funding"], 0);
 }
 
-// 重启以后，启动之前的费率要补回来。只看得到下一次结算的话，在那之前策略看到的都是
-// 0，看费率定仓位的 策略会把仓位平掉，行情没变就白付一来一回。补的是历史，不能再扣一次钱。
+// 重启以后，启动之前的费率要补回来。只看得到下一次结算的话，在那之前策略看到的都是 0，
+// 看费率定仓位的策略会把仓位平掉，行情没变就白付一来一回。补的是历史，不能再扣一次钱。
 TEST(EndToEnd, ARestartShowsTheStrategyTheSameFundingRates) {
     World w(kNoon + kHourNs);
     w.config["history_minutes"] = 10 * 60; // 里面有 8:00 的那一次

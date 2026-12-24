@@ -32,8 +32,8 @@ struct StrategyError : std::runtime_error {
 };
 
 // 只编译，编完就扔。不是合法的 wasm 抛 LoadError。
-// 编译没有耗时和内存的上限，几百 KB 的模块就能编上十几秒、占几个
-// GB。来路不明的模块，先在一个限了额的 进程里用它试一遍（apps/trader/trial_compile.hpp）。
+// 编译没有耗时和内存的上限，几百 KB 的模块就能编上十几秒、占几个 GB。
+// 来路不明的模块，先在一个限了额的进程里用它试一遍（apps/trader/trial_compile.hpp）。
 void check_compiles(std::span<const std::uint8_t> wasm);
 
 struct Limits {

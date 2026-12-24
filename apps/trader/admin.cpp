@@ -249,9 +249,9 @@ void Admin::take(const CoreOut& m) {
                                 {"position", format_fixed(l->position, i ? i->qty_exp : 0)},
                                 {"why", "小于最小名义价值，交易所不收，留在账户里了"}}});
     } else if (auto* e = std::get_if<EquityView>(&m)) {
-        // 链上实盘的权益是「现金加持仓市值」，gas 用 ETH
-        // 付，不在里面；回测和模拟盘是从现金里扣掉的。
-        // 衰减监控拿两边的日收益比，所以写结果时补扣。下单和风控用的权益不动
+        // 链上实盘的权益是「现金加持仓市值」，gas 另用 ETH 付，不在里面；
+        // 回测和模拟盘是从现金里扣掉的。衰减监控拿两边的日收益比，所以写结果时补扣。
+        // 下单和风控用的权益不动
         const auto& saved = saved_.accounts[e->account_id];
         EquityView row = *e;
         row.equity -= saved.gas;
