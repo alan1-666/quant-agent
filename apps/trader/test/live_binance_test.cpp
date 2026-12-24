@@ -1,5 +1,8 @@
 // 端到端：真的币安网关，接本机的假币安。
 
+#include <algorithm>
+#include <cstdint>
+
 #include "live_world.hpp"
 
 #include "libs/venues/binance/test/fake_exchange.hpp"
@@ -260,6 +263,34 @@ TEST_F(LiveBinance, StopCancelsTheRestingOrder) {
     EXPECT_EQ(open_order(), nullptr);
     EXPECT_EQ(ex->position(0, "BTCUSDT"), 1000);
     w->check_replays();
+}
+
+TEST_F(LiveBinance, SettledFundingAcrossThreeStarts) {
+    w->feed = [this, usual = w->feed] {
+        next_funding = (venue_now() / kHourNs + 1) * kHourNs;
+        usual();
+    };
+    w->settled_funding_across_three_starts(
+        {.name = "binance_um",
+         .held = 5'000,
+         .value = notional(100'123, 2, 5'000, 3),
+         .strategy = constant_strategy(0.5),
+         .clock =
+             [&](std::int64_t at) {
+                 ex->skew_ns = at - core::utc_now_ns();
+                 if (!w->trader) // 启动前已经收盘的由 REST 给
+                     last_bar = at - at % kMinuteNs - kMinuteNs;
+             },
+         .settle =
+             [&](std::int64_t hour, std::int64_t rate) {
+                 ex->settle_funding("BTCUSDT", hour / 1'000'000, rate);
+             },
+         .asked =
+             [&] {
+                 return std::ranges::count_if(ex->log, [](const Req& r) {
+                     return r.path == "/fapi/v1/fundingRate" && r.get("symbol") == "BTCUSDT";
+                 });
+             }});
 }
 
 TEST(LiveChild, Binance) {

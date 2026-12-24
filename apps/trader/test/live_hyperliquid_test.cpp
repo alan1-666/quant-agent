@@ -2,6 +2,10 @@
 //
 // 种子策略要 168 根小时线，Hyperliquid 只留最近 5000 根分钟线，跑不起来，所以这里用测试策略。
 
+#include <cstdint>
+#include <map>
+#include <optional>
+
 #include "live_world.hpp"
 
 #include "libs/venues/hyperliquid/test/fake_exchange.hpp"
@@ -242,6 +246,34 @@ TEST_F(LiveHyperliquid, StopCancelsTheRestingOrder) {
     EXPECT_EQ(open_order(), nullptr);
     EXPECT_EQ(position(), 500);
     w->check_replays();
+}
+
+TEST_F(LiveHyperliquid, SettledFundingAcrossThreeStarts) {
+    std::map<std::int64_t, std::int64_t> settled; // 毫秒 → 费率
+    ex->hook = [&](const auto& q) -> std::optional<FakeExchange::Reply> {
+        if (q["type"] != "fundingHistory")
+            return {};
+        json rows = json::array();
+        for (auto it = settled.lower_bound(q["startTime"].template get<std::int64_t>());
+             it != settled.end(); ++it)
+            rows.push_back({{"coin", "BTC"},
+                            {"fundingRate", format_fixed(it->second, kMoneyExp)},
+                            {"premium", "0.0"},
+                            {"time", it->first + 43}});
+        return FakeExchange::Reply{.body = rows.dump()};
+    };
+    w->settled_funding_across_three_starts(
+        {.name = "hyperliquid",
+         .held = 10'000,
+         .value = notional(FakeExchange::kMark, 1, 10'000, 5),
+         .strategy = constant_strategy(0.5, kBtc),
+         .clock =
+             [&](std::int64_t at) {
+                 skew_ms = (at - core::utc_now_ns()) / 1'000'000;
+                 w->feed();
+             },
+         .settle = [&](std::int64_t hour, std::int64_t rate) { settled[hour / 1'000'000] = rate; },
+         .asked = [&] { return asked("fundingHistory"); }});
 }
 
 TEST(LiveChild, Hyperliquid) {

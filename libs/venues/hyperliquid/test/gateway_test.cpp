@@ -612,11 +612,49 @@ TEST_F(HyperliquidGateway, SettledFundingComesBeforeHistoryBars) {
     EXPECT_EQ(sink.get<Funding>().size(), 32u); // 加上推来的那条
 }
 
+// 刚过整点启动，而这个点交易所一直没有给结算。K 线等到过了一分钟、再问一次还是没有，就放：
+// 一直等的话，要到下一个整点场所才能用。
+TEST_F(HyperliquidGateway, HourWithoutSettlementHoldsBarsForAMinuteOnly) {
+    const std::int64_t hour = ex.chain_ms / kHourMs * kHourMs;
+    from_ms = hour - 10 * kMinuteMs;
+    ex.chain_ms = hour + 55'000;
+    ex.settle_lag_ms = kHourMs; // 只查得到上一个整点的
+    start(config(0));
+    ASSERT_TRUE(wait([&] { return logged("还没给全"); }));
+    EXPECT_EQ(asked("candleSnapshot"), 0);
+    ex.chain_ms = hour + kMinuteMs + 5'000;
+    ASSERT_TRUE(wait_ok());
+    expect_contiguous(minute());
+    EXPECT_EQ(sink.get<Funding>().size(), 1u);
+}
+
+// 本机的钟慢，以为还没到整点；按交易所的钟，启动时这个整点已经结算过了，是历史，账户不能记。
+// 推送里的「下一次」也按交易所的钟，不能还说是这个整点。
+TEST_F(HyperliquidGateway, StartIsJudgedByTheExchangeClock) {
+    const std::int64_t hour = (now_ms() / kHourMs + 1) * kHourMs;
+    ex.chain_ms = hour + 5'000;
+    start(config(0));
+    ASSERT_TRUE(wait_ok());
+    const auto history = sink.get<Funding>();
+    ASSERT_FALSE(history.empty());
+    EXPECT_EQ(history.back().next_ns, hour * 1'000'000);
+    EXPECT_EQ(history.back().settled, 2u);
+    ex.ctx();
+    ASSERT_TRUE(wait([&] { return last_predicted().has_value(); }));
+    EXPECT_EQ(last_predicted()->next_ns, (hour + kHourMs) * 1'000'000);
+    EXPECT_EQ(last_predicted()->exch_ts, ex.chain_ms * 1'000'000);
+}
+
 // 补历史时正好过了整点，标记价格还没推来过。这一次账户要记账，没有价格就会记成 0 元，而且不会再记，
 // 所以等第一条推送来了再给，K 线也等着。历史的那些照给。
 TEST_F(HyperliquidGateway, LiveSettlementWaitsForMarkPrice) {
     const std::int64_t hour = (now_ms() / kHourMs + 1) * kHourMs; // 启动后的第一个整点
-    ex.chain_ms = hour + 5'000;
+    ex.chain_ms = hour - 5'000;
+    ex.hook = [&](const json& q) -> std::optional<FakeExchange::Reply> {
+        if (q["type"] == "fundingHistory")
+            ex.chain_ms = hour + 5'000;
+        return {};
+    };
     start(config(0));
     ASSERT_TRUE(wait([&] { return logged("等标记价格推来"); }));
     const auto history = sink.get<Funding>();
