@@ -9,6 +9,9 @@ import { reply } from "../src/agent.ts";
 import { micros, pricer } from "../src/ledger.ts";
 import { sandbox, until } from "./helpers.ts";
 
+// 用英文：Linux 上单个命令行参数最长 128 KB，同样字数的中文是三倍字节，进程起不来
+const LONG = "Long. ";
+
 const run = (id: string, ...rest: string[]) => ["run", "--skill", "test-skill", "--run", id, ...rest];
 const EXAMPLES = JSON.parse(readFileSync(join(import.meta.dirname, "../model.example.json"), "utf8"));
 type Sandbox = Awaited<ReturnType<typeof sandbox>>;
@@ -212,7 +215,7 @@ test("压缩上下文的模型调用也过预算门、也入账", async (t) => {
   const s = await sandbox(t, ["第一个回答", "摘要", "第二个回答"], {}, { model: { contextWindow: 110_000 } });
   assert.equal((await s.cli(...run("r1", "--cap", "0.5", "第一问"))).code, 0);
   // 第二问很长，上下文放不下，内核要先调一次模型把旧内容压成摘要。
-  const stopped = await s.cli(...run("r1", "很长的背景。".repeat(20_000)));
+  const stopped = await s.cli(...run("r1", LONG.repeat(20_000)));
   assert.equal(stopped.code, 3, stopped.out);
   assert.equal(s.llm.requests().length, 1); // 压缩的请求也没发
   const ok = await s.cli("allow", "r1", "--limit", "100");
@@ -353,7 +356,7 @@ test("后台压缩：答完等它做完再退出，花费入账，摘要用得�
   assert.equal(summaries(), 0);
   // 上次报了 10.1 万 token，加上这句约 2 万，过了后台线（145000 - 16384 - 32768），没到阻塞线（145000 - 16384）：
   // 发对话请求的同时，另发一个压缩请求
-  const second = await s.cli(...run("r1", "很长的背景。".repeat(14_000)));
+  const second = await s.cli(...run("r1", LONG.repeat(14_000)));
   assert.equal(second.code, 0, second.out);
   assert.match(second.out, /已花 1\.5750 美元/); // 两次对话加一次压缩
   assert.equal(summaries(), 1);
