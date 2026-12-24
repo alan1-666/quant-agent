@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -195,8 +196,30 @@ inline std::vector<std::uint8_t> exit_once_strategy(double weight, std::int64_t 
     return wasmtime::wat2wasm(wat).unwrap();
 }
 
+// 1 分钟线，目标是品种 1 最近一次结算的资金费率乘上 scale。
+inline std::vector<std::uint8_t> funding_strategy(double scale) {
+    char wat[4096];
+    std::snprintf(wat, sizeof wat, R"((module (memory (export "memory") 1)
+        (data (i32.const 0) "\02\00\00\00\01\00\00\00\01\00\00\00\01\00\00\00\00\00\00\00\01\00\00\00")
+        (data (i32.const 512) "\01\00\00\00\00\00\00\00\01\00\00\00\00\00\00\00")
+        (func (export "qs_spec") (result i32) i32.const 0)
+        (func (export "qs_input") (param i32) (result i32) i32.const 128)
+        (func (export "qs_panic_buf") (result i32) i32.const 64)
+        (func (export "qs_on_bar") (param i32) (result i32)
+            (f64.store (i32.const 528)
+                (f64.mul (f64.load (i32.const %zu)) (f64.const %.17g)))
+            i32.const 512)))",
+                  128 + sizeof(wasm::layout::InputHeader) +
+                      offsetof(wasm::layout::BarInput, funding_rate),
+                  scale);
+    return wasmtime::wat2wasm(wat).unwrap();
+}
+
 // 1 分钟线，品种 1 到 n，每分钟给每个品种同一个目标，不管这一分钟谁有线。
-inline std::vector<std::uint8_t> basket_strategy(std::uint32_t n, double weight) {
+// declared 比 n 大：成员会变，n 之后的品种只声明，从不给目标，和 SDK 对待没上线的品种一样。
+inline std::vector<std::uint8_t> basket_strategy(std::uint32_t n, double weight,
+                                                 std::uint32_t declared = 0) {
+    declared = std::max(declared, n);
     auto escaped = [](const auto&... parts) { // WAT 里的字节串
         std::string out;
         auto add = [&](const auto& v) {
@@ -207,12 +230,13 @@ inline std::vector<std::uint8_t> basket_strategy(std::uint32_t n, double weight)
         (add(parts), ...);
         return out;
     };
-    std::string spec = escaped(wasm::layout::SpecHeader{wasm::layout::kAbiVersion, 1, 1, n, 0});
+    std::string spec = escaped(wasm::layout::SpecHeader{wasm::layout::kAbiVersion, 1, 1, declared,
+                                                        declared > n ? 1u : 0u});
     std::string output = escaped(wasm::layout::OutputHeader{n, 0});
-    for (std::uint32_t id = 1; id <= n; ++id) {
+    for (std::uint32_t id = 1; id <= declared; ++id)
         spec += escaped(id);
+    for (std::uint32_t id = 1; id <= n; ++id)
         output += escaped(wasm::layout::Target{id, 0, weight});
-    }
     return wasmtime::wat2wasm("(module (memory (export \"memory\") 1) (data (i32.const 0) \"" +
                               spec + "\") (data (i32.const 1024) \"" + output + R"(")
         (func (export "qs_spec") (result i32) i32.const 0)
@@ -311,23 +335,22 @@ struct World {
                                    {"taker_fee", "0.0005"},
                                    {"slippage", "0.0002"}});
         put(root / "refdata.json", json{{"instruments", instruments}}.dump());
-        config = {{"refdata", root / "refdata.json"},
-                  {"strategies_dir", root / "strategies"},
-                  {"state_dir", root / "state"},
-                  {"record_dir", root / "record"},
-                  {"results_dir", root / "results"},
-                  {"public_keys", {key->public_hex()}},
-                  {"admin_port", 0},
-                  {"history_minutes", 60},
-                  {"tick_ms", 500},
-                  {"min_free_gb", 0},
-                  {"venues", {{{"name", "binance_um"}, {"gateway", "fake"}}}},
-                  {"accounts", json::array()}};
+        config = {
+            {"refdata", root / "refdata.json"},
+            {"strategies_dir", root / "strategies"},
+            {"state_dir", root / "state"},
+            {"record_dir", root / "record"},
+            {"results_dir", root / "results"},
+            {"public_keys", {key->public_hex()}},
+            {"admin_port", 0},
+            {"history_minutes", 60},
+            {"tick_ms", 500},
+            {"min_free_gb", 0},
+            {"venues", {{{"name", "binance_um"}, {"gateway", "fake"}, {"instruments", {1, 2}}}}},
+            {"accounts", json::array()}};
         for (int id : {101, 102})
-            config["accounts"].push_back({{"account_id", id},
-                                          {"venue", "binance_um"},
-                                          {"mode", "paper"},
-                                          {"paper_cash", "10000"}});
+            config["accounts"].push_back(
+                {{"account_id", id}, {"venue", "binance_um"}, {"mode", "paper"}});
     }
     ~World() {
         trader.reset();

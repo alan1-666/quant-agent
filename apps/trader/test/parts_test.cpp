@@ -41,40 +41,13 @@ template <class F> void throws_with(const std::string& why, F f) {
 
 // ---- 配置 ----
 
-// 三家场所的品种表，给样例配置用。
-json three_venues() {
-    json out = json::array();
-    auto add = [&](int id, const char* venue, const char* kind, int price_exp, int qty_exp) {
-        out.push_back({{"id", id},
-                       {"venue", venue},
-                       {"kind", kind},
-                       {"symbol", id == 1   ? "BTCUSDT"
-                                  : id == 5 ? "ETH"
-                                            : "WETHUSDC_500"},
-                       {"price_exp", price_exp},
-                       {"qty_exp", qty_exp},
-                       {"tick", format_fixed(1, price_exp)},
-                       {"lot", format_fixed(1, qty_exp)},
-                       {"min_notional", "10"},
-                       {"maker_fee", "0.0002"},
-                       {"taker_fee", "0.0005"},
-                       {"slippage", "0.0002"}});
-    };
-    add(1, "binance_um", "perp", 2, 3);
-    add(5, "hyperliquid", "perp", 2, 4);
-    add(3, "uniswap_v3_arb", "spot", 4, 4);
-    out.back()["pool"] = {{"base_decimals", 18},
-                          {"quote_decimals", 6},
-                          {"gas_units", 300'000},
-                          {"max_impact", "0.001"}};
-    return {{"instruments", out}};
-}
+// 三家场所的品种都有。样例要一克隆下来就能跑，所以它用的品种表也在仓库里。
+constexpr const char* kThreeVenues = QUANT_REPO "/config/trader.refdata.example.json";
 
 // 仓库里的样例，路径换到临时目录里。
 void use_example(World& w, const char* name) {
     w.config = json::parse(read_all(std::string(QUANT_REPO "/config/") + name));
-    put(w.root / "refdata.json", three_venues().dump());
-    w.config["refdata"] = w.root / "refdata.json";
+    w.config["refdata"] = kThreeVenues;
     for (const char* d : {"strategies", "state", "record", "results"})
         w.config[d + std::string("_dir")] = w.root / d;
 }
@@ -82,18 +55,16 @@ void use_example(World& w, const char* name) {
 TEST(TraderConfig, ExampleLoads) {
     World w;
     use_example(w, "trader.example.json");
-    // 样例要一克隆下来就能跑，所以品种表用它自己写的那一份，不能指着没入库的文件
     const json example = json::parse(read_all(QUANT_REPO "/config/trader.example.json"));
-    w.config["refdata"] = std::string(QUANT_REPO "/") + example["refdata"].get<std::string>();
+    EXPECT_EQ(std::string(QUANT_REPO "/") + example["refdata"].get<std::string>(), kThreeVenues);
     const Config c = w.load();
     ASSERT_EQ(c.venues.size(), 3u);
     ASSERT_EQ(c.accounts.size(), 3u);
-    for (const auto& [id, a] : c.accounts) { // 样例里不许有实盘
+    for (const auto& [id, a] : c.accounts) // 样例里不许有实盘
         EXPECT_EQ(a.mode, approval::Mode::Paper) << id;
-        EXPECT_EQ(a.paper_cash, 10'000 * kMoneyOne) << id;
-    }
-    // 种子策略要 168 根小时线；Hyperliquid 只给最近 5000 根分钟线
-    EXPECT_GE(c.venues[0].history_minutes, 169 * 60);
+    // 要得最多的日线策略声明 81 根，开始被调用以后自己还要再攒 95 天；Hyperliquid 只给最近
+    // 5000 根分钟线
+    EXPECT_GE(c.venues[0].history_minutes, (81 + 95) * 1440);
     EXPECT_LT(c.venues[1].history_minutes, 5000);
     EXPECT_EQ(c.market_of(c.venues[1], kNoon).bars_from_ns,
               kNoon - c.venues[1].history_minutes * kMinuteNs);
@@ -158,7 +129,7 @@ TEST(TraderCheck, LiveExampleAndItsMistakes) {
             fs::remove_all(w.root / left);
         }
     }
-    bad("history_minutes", [&] { w.config["venues"][1]["history_minutes"] = 20'000; });
+    bad("history_minutes", [&] { w.config["venues"][1]["history_minutes"] = 300'000; });
     secret("uni.json", {{"private_key", "12"}});
     bad("uniswap_v3_arb", [] {});
     secret("uni.json", {{"private_key", key}});
@@ -173,7 +144,6 @@ TEST(TraderCheck, LiveExampleAndItsMistakes) {
     EXPECT_NO_THROW(check(w.load(), now)); // 这个账户现在是实盘，用不到它
     bad("paper-101.json 用不了", [&] {
         w.config["accounts"][0]["mode"] = "paper";
-        w.config["accounts"][0]["paper_cash"] = "10000";
         w.config["accounts"][0].erase("gateway");
     });
     put(w.root / "state/state.json", "{}");
@@ -192,21 +162,65 @@ TEST(TraderConfig, MistakesAreRefused) {
     bad("accounts[0].mode", [](json& c) { c["accounts"][0].erase("mode"); });
     bad("只能是 paper 或 live", [](json& c) { c["accounts"][0]["mode"] = "LIVE"; });
     bad("模拟账户不许配交易所凭证", [](json& c) { c["accounts"][0]["gateway"] = json::object(); });
-    bad("accounts[0].gateway", [](json& c) {
-        c["accounts"][0].erase("paper_cash");
-        c["accounts"][0]["mode"] = "live";
-    });
-    bad("不认识这个字段", [](json& c) { // 实盘账户写了模拟资金，多半是模式写错了
-        c["accounts"][0]["mode"] = "live";
-        c["accounts"][0]["gateway"] = json::object();
-    });
-    bad("accounts[0].paper_cash", [](json& c) { c["accounts"][0]["paper_cash"] = 10000; });
-    bad("accounts[0].paper_cash", [](json& c) { c["accounts"][0]["paper_cash"] = "0.123456789"; });
+    bad("accounts[0].gateway", [](json& c) { c["accounts"][0]["mode"] = "live"; });
+    bad("accounts[0].day_loss", [](json& c) { c["accounts"][0]["day_loss"] = 0.03; });
+    bad("accounts[0].day_loss", [](json& c) { c["accounts"][0]["day_loss"] = "0.123456789"; });
     bad("重复", [](json& c) { c["accounts"][1]["account_id"] = 101; });
     bad("场所没有配置", [](json& c) { c["accounts"][0]["venue"] = "hyperliquid"; });
     bad("写了两次", [](json& c) { c["venues"].push_back(c["venues"][0]); });
-    bad("没有品种", [](json& c) { c["venues"][0]["name"] = "hyperliquid"; });
+    bad("hyperliquid 没有品种 1", [](json& c) { c["venues"][0]["name"] = "hyperliquid"; });
+    bad("venues[0].instruments", [](json& c) { c["venues"][0].erase("instruments"); });
+    bad("至少要有一个品种", [](json& c) { c["venues"][0]["instruments"] = json::array(); });
+    bad("品种 2 写了两次", [](json& c) { c["venues"][0]["instruments"] = {1, 2, 2}; });
+    for (const json& id : {json(3), json(-1), json("1"), json(1.0), json(4'294'967'297)})
+        bad("没有品种 " + id.dump(), [&](json& c) { c["venues"][0]["instruments"] = {1, id}; });
     bad("tick_ms", [](json& c) { c["tick_ms"] = 18446744073709551615ull; });
+}
+
+// refdata
+// 里有研究用过的几十个品种，早就下架的也在。都交给网关的话，它逐个去核对，查不到一个就整个不启动。
+TEST(TraderConfig, TheGatewayOnlySeesTheInstrumentsWeTrade) {
+    World w;
+    json ref = json::parse(read_all((w.root / "refdata.json").string()));
+    for (int id = 3; id <= 63; ++id) {
+        ref["instruments"].push_back(ref["instruments"][0]);
+        ref["instruments"].back()["id"] = id;
+        ref["instruments"].back()["symbol"] = "GONE" + std::to_string(id) + "USDT";
+    }
+    put(w.root / "refdata.json", ref.dump());
+    const Config c = w.load();
+    const auto market = c.market_of(c.venues[0], kNoon);
+    ASSERT_EQ(market.instruments.size(), 2u);
+    EXPECT_EQ(market.instruments[0].id, 1u);
+    EXPECT_EQ(market.instruments[1].id, 2u);
+    EXPECT_NE(c.instrument(63), nullptr); // 编号还认得：滚动名单的策略会声明它
+}
+
+// 装上了也永远不会开口的策略，不能让它静静地占着账户。交易进程加载时走的是同一处检查。
+TEST(TraderCheck, RefusesAStrategyThatCouldNeverSpeak) {
+    World w;
+    auto said = [&] { return check(w.load(), *w.now); };
+    auto expect = [&](const std::string& want) {
+        const std::string got = said();
+        EXPECT_NE(got.find(want), std::string::npos) << want << "\n" << got;
+    };
+    // 种子策略要 168 根小时线
+    w.strategy(3, 101, bytes_of(QUANT_SEED_WASM));
+    w.config["history_minutes"] = 20'000;
+    w.config["venues"][0]["history_minutes"] = 168 * 60 - 1; // 看的是它那个场所补多少
+    expect("策略 3：不会加载。预热要 10080 分钟的历史，配置里 binance_um 的 history_minutes 只有 "
+           "10079");
+    w.config["venues"][0]["history_minutes"] = 168 * 60;
+    expect("策略 3：账户 101，");
+
+    // 品种没有写进配置，收不到行情
+    w.config["venues"][0]["instruments"] = json::array({2});
+    expect("策略 3：不会加载。配置里 binance_um 的 instruments 没有这些品种，收不到行情：1");
+    w.strategy(3, 101, basket_strategy(1, 0.5, 2), {1, 2}); // 成员会变，还有一个能用
+    expect("策略 3：账户 101，");
+    w.config["venues"][0]["instruments"] = {1, 2};
+    w.strategy(3, 101, pair_strategy(), {1, 2});
+    expect("策略 3：账户 101，");
 }
 
 // 配置里不该有密钥，但总有人会写进去。语法错误的报错会进日志，不能把原文带出来。
@@ -441,9 +455,11 @@ struct Paper : ::testing::Test, venues::EventSink {
         gw.reset();
         gw = std::make_unique<PaperGateway>(
             std::make_unique<StubGateway>(&feed, &inner), std::move(instruments),
-            std::vector<PaperAccount>{{101, 10'000 * kMoneyOne}}, std::set<std::uint32_t>{7},
-            dir.string(), [this] { return now; }, told);
+            std::vector<std::uint32_t>{101}, std::set<std::uint32_t>{7}, dir.string(),
+            [this] { return now; }, told);
         gw->start(*this);
+        gw->assign(101, 3, 10'000 * kMoneyOne); // 每次启动都会说一遍，同一个策略接着用
+        told.take();
     }
     void on_event(const Msg& m) override { events.push_back(m); }
 
@@ -682,6 +698,72 @@ TEST_F(Paper, RestartKeepsTheMoneyAndWaitsForAPrice) {
     throws_with("用不了", [&] { open(); }); // 不能当成新账户重新发钱
 }
 
+// 账户换了策略：没有持仓就从新的资金重新开始，前一个的手续费、还没结的资金费都不带过来。
+TEST_F(Paper, ANewStrategyStartsWithItsOwnCapital) {
+    const std::int64_t at = kNoon + 4 * kHourNs;
+    funding(at, false, 5'000'000);
+    quote(5'000'000, 5'000'010);
+    send(GatewayCmd::Kind::New, order(1, Side::Buy, OrderKind::Ioc, 5'050'000, 100));
+    now = at + kSecondNs; // 刚过结算时刻就平掉，结果还没来
+    send(GatewayCmd::Kind::New, order(2, Side::Sell, OrderKind::Ioc, 4'950'000, 100, true));
+    const json before = saved();
+    EXPECT_LT(before["cash"].get<Money>(), 10'000 * kMoneyOne);
+    gw->assign(101, 3, 5'000 * kMoneyOne); // 还是它，不动
+    EXPECT_EQ(saved(), before);
+    EXPECT_TRUE(told.take().empty());
+
+    gw->assign(101, 4, 5'000 * kMoneyOne);
+    const auto e = told.take();
+    ASSERT_EQ(e.size(), 1u);
+    EXPECT_EQ(e[0].kind, "paper_reset");
+    EXPECT_EQ(e[0].scope, "account:101");
+    EXPECT_EQ(e[0].detail["from_strategy"], 3);
+    EXPECT_EQ(e[0].detail["to_strategy"], 4);
+    EXPECT_EQ(e[0].detail["cash"], before["cash"]);
+    now = at + 2 * kMinuteNs;
+    funding(at, true, 5'000'000); // 上一个策略那时候的持仓，不能让新来的付
+    EXPECT_EQ(saved()["cash"], 5'000 * kMoneyOne);
+    EXPECT_EQ(saved()["fees"], 0);
+    EXPECT_EQ(saved()["funding"], 0);
+
+    // 还有零头：平不掉，也不能凭空抹掉。钱不动，但要说出来还有多少
+    quote(5'000'000, 5'000'010);
+    send(GatewayCmd::Kind::New, order(3, Side::Buy, OrderKind::Ioc, 5'050'000, 1));
+    const json dust = saved();
+    gw->assign(101, 5, 10'000 * kMoneyOne);
+    const auto kept = told.take();
+    ASSERT_EQ(kept.size(), 1u);
+    EXPECT_EQ(kept[0].kind, "paper_not_reset");
+    EXPECT_EQ(kept[0].detail["cash"], dust["cash"]);
+    EXPECT_EQ(saved()["cash"], dust["cash"]);
+    EXPECT_EQ(saved()["positions"], dust["positions"]);
+    EXPECT_EQ(saved()["strategy_id"], 5); // 只说一次
+}
+
+// 启动时补的历史费率要照样往外给，但不能拿来记账：那几次结算早就过去了。
+TEST_F(Paper, PastFundingNeverTouchesTheMoney) {
+    const std::int64_t at = kNoon + 4 * kHourNs;
+    funding(at, false, 5'000'000);
+    quote(5'000'000, 5'000'010);
+    send(GatewayCmd::Kind::New, order(1, Side::Buy, OrderKind::Ioc, 5'050'000, 100));
+    now = at + kMinuteNs; // 停着的时候跨过了结算
+    open();
+    const json before = saved();
+    events.clear();
+    for (const std::int64_t past : {at - 8 * kHourNs, at})
+        feed->on_event(Funding{.exch_ts = past,
+                               .recv_ts = now,
+                               .instrument_id = 1,
+                               .settled = 2,
+                               .mark = 5'000'000,
+                               .rate = 10'000,
+                               .next_ns = past});
+    EXPECT_EQ(events.size(), 2u);
+    EXPECT_EQ(saved(), before);
+    funding(at, true, 5'000'000); // 真的结算消息来了，照样记
+    EXPECT_EQ(saved()["cash"].get<Money>(), before["cash"].get<Money>() - 50'000'000);
+}
+
 // 只有名单里的实盘账户，命令才会往里传。
 TEST_F(Paper, OnlyListedLiveAccountsReachTheVenue) {
     const auto o = order(1, Side::Buy, OrderKind::Ioc, 5'050'000, 100);
@@ -692,8 +774,8 @@ TEST_F(Paper, OnlyListedLiveAccountsReachTheVenue) {
     send(GatewayCmd::Kind::New, o, 7);
     EXPECT_EQ(inner.size(), 1u);
     EXPECT_THROW(PaperGateway(
-                     std::make_unique<StubGateway>(&feed, &inner), {perp()}, {{7, kMoneyOne}}, {7},
-                     dir.string(), [] { return kNoon; }, told),
+                     std::make_unique<StubGateway>(&feed, &inner), {perp()}, {7}, {7}, dir.string(),
+                     [] { return kNoon; }, told),
                  std::invalid_argument); // 同一个账户不能既是模拟又是实盘
 }
 
@@ -936,17 +1018,14 @@ TEST(TraderAdmin, AFillInAnUnknownInstrumentBecomesAnEvent) {
 // 链上实盘的权益里没有 gas，回测和模拟盘是扣过的。不扣的话，衰减监控拿实盘和回测比，永远偏好看。
 TEST(TraderAdmin, OnChainEquityRowsHaveTheGasTakenOut) {
     World w;
-    json ref = three_venues();
-    put(w.root / "refdata.json", ref.dump());
-    w.config["venues"] = {{{"name", "uniswap_v3_arb"}, {"gateway", "fake"}}};
+    w.config["refdata"] = kThreeVenues;
+    w.config["venues"] = {
+        {{"name", "uniswap_v3_arb"}, {"gateway", "fake"}, {"instruments", json::array({3})}}};
     w.config["accounts"] = {{{"account_id", 301},
                              {"venue", "uniswap_v3_arb"},
                              {"mode", "live"},
                              {"gateway", json::object()}},
-                            {{"account_id", 302},
-                             {"venue", "uniswap_v3_arb"},
-                             {"mode", "paper"},
-                             {"paper_cash", "10000"}}};
+                            {{"account_id", 302}, {"venue", "uniswap_v3_arb"}, {"mode", "paper"}}};
     // 一个 ETH 3000 美元，池子收 0.05%。gas 每次 0.01 美元
     constexpr Money kGas = 1'000'000, kEquity = 5'000 * kMoneyOne;
     // 卖一个：3000 × 0.0005 = 1.5；买一个：3000 × 0.0005 / 0.9995 = 1.500750375…

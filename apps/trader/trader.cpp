@@ -36,7 +36,7 @@ struct Trader::Venue final : venues::EventSink {
     core::Venue id{};
     int cpu = -1;
     Clock clock;
-    std::unique_ptr<venues::Gateway> gateway;
+    std::unique_ptr<PaperGateway> gateway;
     Queue<Stamped, kMarketQueue> to_core{"io→core"}, to_strategy{"io→strategy"};
     Queue<Msg, kMarketQueue> to_recorder{"io→recorder"};
     byte_ring raw{std::size_t{1} << 24};
@@ -46,26 +46,25 @@ struct Trader::Venue final : venues::EventSink {
     void on_event(const Msg& msg) override {
         const std::int64_t mono = mono_now_ns(), utc = clock();
         const auto* bar = std::get_if<Kline>(&msg);
-        const bool live = !bar || !bar->backfill; // 补的历史线不算延迟
+        const auto* funding = std::get_if<Funding>(&msg);
+        // 启动时补的历史：线和已经结算过的费率。只给策略预热，不算延迟，也不能让核心线程再记一次账
+        const bool past = (bar && bar->backfill) || (funding && funding->settled == 2);
         std::int64_t frame_mono = 0;
         bool market = false;
         std::visit(
             [&]<class M>(const M& m) {
                 if constexpr (requires { m.recv_ts; })
-                    if (live)
+                    if (!past)
                         frame_mono = mono - std::clamp<std::int64_t>(utc - m.recv_ts, 0, kMinuteNs);
                 market = std::is_same_v<M, Bbo> || std::is_same_v<M, Kline> ||
                          std::is_same_v<M, Funding> || std::is_same_v<M, MdStatus>;
             },
             msg);
         const Stamped s{msg, frame_mono};
-        if (bar) {
+        if (bar || funding)
             to_strategy.push(s);
-        } else {
+        if (!bar && !past)
             to_core.push(s);
-            if (std::holds_alternative<Funding>(msg))
-                to_strategy.push(s);
-        }
         if (market)
             to_recorder.try_push(msg); // 满了就丢，计在 dropped 里
         if (frame_mono)
@@ -112,10 +111,10 @@ Trader::Trader(Config config, Clock clock, Factory factory)
             live_ids.insert(a.account_id);
             log("main", "账户 " + std::to_string(a.account_id) + " 是实盘，会真的下单");
         }
-        std::vector<PaperAccount> paper;
+        std::vector<std::uint32_t> paper;
         for (const auto& [id, a] : config_.accounts)
             if (a.venue == settings.venue && a.mode == approval::Mode::Paper)
-                paper.push_back({id, a.paper_cash});
+                paper.push_back(id);
         auto instruments = market.instruments;
         auto inner = factory(settings, std::move(market), live, clock_);
         // 不管有没有模拟账户都包一层：没有实盘账户时，命令没有路能走到真网关
@@ -324,7 +323,7 @@ void Trader::run_core() {
     core_log_->finish();
 }
 
-venues::Gateway& Trader::gateway_of(std::uint32_t account) {
+PaperGateway& Trader::gateway_of(std::uint32_t account) {
     const auto venue = config_.accounts.at(account).venue;
     return *(*std::ranges::find(venues_, venue, [](const auto& v) { return v->id; }))->gateway;
 }
@@ -350,6 +349,9 @@ void Trader::process(const FromStrategy& in) {
             spec->leftovers = it->second;
         strategy_of_[spec->account_id] = spec->strategy_id;
         core_log_->account(*spec);
+        // 赶在 engine 发撤单、要快照之前。投递和命令走同一条路，先后不会乱
+        if (config_.accounts.at(spec->account_id).mode == approval::Mode::Paper)
+            gateway_of(spec->account_id).assign(spec->account_id, spec->strategy_id, spec->capital);
     }
     engine_->on(in.msg, spec ? &*spec : nullptr);
     for (const auto& c : engine_->commands()) {

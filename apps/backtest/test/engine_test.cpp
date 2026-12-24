@@ -1,6 +1,6 @@
 #include "engine.hpp"
-#include "strategy_host.hpp"
 #include "quant/wasm/strategy_module.hpp"
+#include "strategy_host.hpp"
 
 #include <algorithm>
 #include <fstream>

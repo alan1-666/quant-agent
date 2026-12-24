@@ -11,7 +11,8 @@
 //            最高价可能是别人吃单吃出来的，盘口未必真的到过那里。
 //   池子     回测按上一分钟收盘的状态成交，并看这一分钟有没有越过保护价；这里按最近一次的价格。
 //   资金费   回测按每分钟末的持仓结；这里按结算那一刻的持仓结，结算消息晚到也一样。
-//            进程停着的时候错过的结算补不回来：网关不发，也就不知道费率。能发现，会记一条事件。
+//            进程停着的时候错过的结算补不回来：网关启动时会补发历史费率，但那是给策略预热用的，没有
+//            结算价，这里不记账。能发现，会记一条事件。
 //   保证金   两边都不模拟强平，快照里的维持保证金和强平价填 0。
 //
 // 线程：撮合都在里面那个网关的 io 线程上做（靠 post），和行情同线程，不用加锁。
@@ -31,23 +32,23 @@
 
 namespace quant::trader {
 
-struct PaperAccount {
-    std::uint32_t account_id{};
-    Money initial_cash{};
-};
-
 class PaperGateway final : public venues::Gateway, private venues::EventSink {
 public:
-    // instruments：这个场所的全部品种。dir：存盘的目录，一个账户一个文件。
-    // 存盘的内容读不懂，或者里面有不认识的品种，抛 std::runtime_error。
+    // instruments：这台机器在这个场所交易的品种。dir：存盘的目录，一个账户一个文件。
+    // 存盘的内容读不懂，或者里面有这些品种之外的持仓，抛 std::runtime_error。
     PaperGateway(std::unique_ptr<venues::Gateway> inner, std::vector<core::Instrument> instruments,
-                 const std::vector<PaperAccount>& paper, std::set<std::uint32_t> live,
+                 const std::vector<std::uint32_t>& paper, std::set<std::uint32_t> live,
                  std::string dir, Clock clock, Events& events);
 
     // 这个账户存在哪个文件里。
     static std::string path_of(const std::string& dir, std::uint32_t account_id) {
         return dir + "/paper-" + std::to_string(account_id) + ".json";
     }
+
+    // 账户分给了哪个策略。换了策略就把钱重置成清单里的 capital：不然接着用上一个剩下的钱，现货的
+    // 仓位会按剩下的算，权益也和同期的回测对不上。还有平不掉的零头就不重置，凭空抹掉持仓的话，
+    // 核心线程对账会对不上。可以在任何线程上调，和 send 排在一起。
+    void assign(std::uint32_t account, std::uint32_t strategy, Money capital);
 
     core::Venue venue() const override { return inner_->venue(); }
     void start(venues::EventSink& sink) override;
@@ -69,6 +70,7 @@ private:
     };
     struct Account {
         std::uint32_t id{};
+        std::uint32_t strategy_id{}; // 钱是哪个策略的。0：还没有分给过谁
         sim::Sim sim;
         std::string path;
         std::map<std::uint32_t, Funding> funding;

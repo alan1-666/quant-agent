@@ -41,6 +41,8 @@
 
 namespace quant::trader {
 
+class PaperGateway;
+
 class Trader {
 public:
     using Factory = std::function<std::unique_ptr<venues::Gateway>(
@@ -74,7 +76,7 @@ private:
     void publish_fill(const core::Exec& e);
     void forget(std::uint64_t cl_id); // 这张单结束了
     void shut_down_orders();
-    venues::Gateway& gateway_of(std::uint32_t account);
+    PaperGateway& gateway_of(std::uint32_t account);
 
     void write_metrics(std::string& out) const;
     bool healthy() const;

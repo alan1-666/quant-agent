@@ -46,6 +46,7 @@ struct HyperliquidWorld : LiveWorld {
                                        .dump());
         config["venues"][0] = {{"name", "hyperliquid"},
                                {"gateway", "hyperliquid"},
+                               {"instruments", json::array({kBtc})},
                                {"options", {{"network", "testnet"}}}};
         config["accounts"] = {{{"account_id", 101},
                                {"venue", "hyperliquid"},

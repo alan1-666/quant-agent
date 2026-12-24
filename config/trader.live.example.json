@@ -6,16 +6,17 @@
   "results_dir": "/var/lib/quant/results",
   "public_keys": [],
   "admin_port": 8088,
-  "history_minutes": 10200,
+  "history_minutes": 288000,
   "record_raw": false,
   "idle_strategy": "backoff",
   "cpu": {"core": -1, "strategy": -1, "recorder": -1, "admin": -1},
   "venues": [
-    {"name": "binance_um", "gateway": "binance", "options": {"network": "mainnet"}, "cpu": -1},
-    {"name": "hyperliquid", "gateway": "hyperliquid", "options": {"network": "mainnet"}, "history_minutes": 4900, "cpu": -1},
+    {"name": "binance_um", "gateway": "binance", "instruments": [1, 2], "options": {"network": "mainnet"}, "cpu": -1},
+    {"name": "hyperliquid", "gateway": "hyperliquid", "instruments": [4, 5], "options": {"network": "mainnet"}, "history_minutes": 4900, "cpu": -1},
     {
       "name": "uniswap_v3_arb",
       "gateway": "uniswap_v3",
+      "instruments": [3],
       "options": {"nodes_file": "/etc/quant/secrets/arbitrum-nodes.json", "journal_dir": "/var/lib/quant/journal", "max_funds": "500"},
       "history_minutes": 60,
       "cpu": -1

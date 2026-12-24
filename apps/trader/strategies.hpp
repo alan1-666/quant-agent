@@ -37,7 +37,8 @@ namespace quant::trader {
 approval::Policy policy_of(const Config& config);
 // 按清单要什么样的账户。K 线周期写在模块里，加载以后由 confirm 填。
 AccountSpec spec_of(const approval::Strategy& manifest);
-// 模块加载以后再核一遍：声明的品种要和清单一样，账户要配得出来。不行就抛异常。
+// 模块加载以后再核一遍：声明的品种要和清单一样，账户要配得出来，品种在这台机器上有行情，补的历史够
+// 预热。不行就抛异常。
 void confirm(const Config& config, AccountSpec& spec, const backtest::StrategyHost& host);
 
 // loaded.json：上次退出时还在用的账户。没有这个文件是空的，读不懂就抛 std::runtime_error。
@@ -83,6 +84,7 @@ private:
         State state = State::Running;
         std::unique_ptr<wasm::InputLogWriter> log;
         std::unique_ptr<backtest::StrategyHost> host;
+        std::vector<core::Instrument> feeds;        // 声明的品种里，这台机器有行情的
         std::int64_t created_ns = 0, cursor_ns = 0; // 下一根要处理的线不早于 cursor
         std::int64_t warm_until_ns = 0;             // 收盘不晚于它的线算预热。0：还没开始预热
         std::size_t warm_minutes = 0;

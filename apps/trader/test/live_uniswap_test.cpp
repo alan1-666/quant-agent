@@ -56,6 +56,7 @@ struct UniswapWorld : LiveWorld {
         config["venues"][0] = {
             {"name", "uniswap_v3_arb"},
             {"gateway", "uniswap_v3"},
+            {"instruments", json::array({kWeth})},
             {"options", {{"journal_dir", root / "journal"}, {"calls_per_second", 1'000}}}};
         config["accounts"] = {{{"account_id", 101},
                                {"venue", "uniswap_v3_arb"},

@@ -60,6 +60,26 @@ void confirm(const Config& config, AccountSpec& spec, const backtest::StrategyHo
     spec.instruments = host.spec().instruments;
     // 在这里先配一遍：配不出来的，不能等到核心线程上才发现
     oms::Desk({make_account(config, spec)});
+
+    const VenueSettings& venue = config.venue_of(spec.account_id);
+    const std::string where = " " + std::string(to_string(venue.venue)) + " ";
+    std::string missing;
+    const std::size_t traded = std::ranges::count_if(spec.instruments, [&](std::uint32_t id) {
+        if (std::ranges::find(venue.instruments, id) != venue.instruments.end())
+            return true;
+        missing += " " + std::to_string(id);
+        return false;
+    });
+    // 成员会变的策略声明的是历次名单的合集，里面有早就下架的。没列出的当作没有行情，它自己会跳过
+    if (!missing.empty() && (!host.spec().rolling || traded == 0))
+        throw std::invalid_argument("配置里" + where + "的 instruments 没有这些品种，收不到行情：" +
+                                    missing.substr(1));
+    // 历史不够的策略一次都不会被调用，要一直等到攒够。而进程隔几天就会重启，又从头攒
+    const std::int64_t need = std::int64_t{host.spec().warmup_bars} * spec.bar_minutes;
+    if (need > venue.history_minutes)
+        throw std::invalid_argument("预热要 " + std::to_string(need) + " 分钟的历史，配置里" +
+                                    where + "的 history_minutes 只有 " +
+                                    std::to_string(venue.history_minutes));
 }
 
 std::vector<AccountSpec> load_orphans(const std::string& state_dir) {
@@ -357,6 +377,11 @@ void Strategies::retire(Instance& s, std::int64_t now, const std::string& why) {
 void Strategies::load_module(Instance& s) const {
     s.host = std::make_unique<backtest::StrategyHost>(s.wasm, config_.refdata);
     confirm(config_, s.spec, *s.host);
+    const auto& traded = config_.venue_of(s.spec.account_id).instruments;
+    s.feeds = s.host->instruments();
+    std::erase_if(s.feeds, [&](const Instrument& i) {
+        return std::ranges::find(traded, i.id) == traded.end();
+    });
 }
 
 // 核对过了才开输入日志：装不上的不留文件。
@@ -475,7 +500,7 @@ void Strategies::on_market(const Stamped& m, std::int64_t now) {
                 s.due_ns = s.next_ns;
             s.next_ns = f->next_ns;
         }
-    } else if (f) {
+    } else if (f) { // 刚结算的，和启动时补的历史。补的那些网关先从旧到新发完，再开始补线
         auto& rates = series_[f->instrument_id].rates;
         if (rates.empty() || f->next_ns > rates.back().first)
             rates.emplace_back(f->next_ns, f->rate);
@@ -512,7 +537,7 @@ bool Strategies::step(std::int64_t now) {
 // 不同的是回测知道「没有」，这里只能等：一根线到了以后，再等 bar_wait 别的品种还没来，就当它没有。
 // 断线后补的线，各个品种补完的先后能差很多，等得更久。
 bool Strategies::pump(Instance& s, std::int64_t now) {
-    const auto& instruments = s.host->instruments();
+    const auto& instruments = s.feeds;
     if (s.warm_until_ns == 0) {
         // 刚启动，网关还在补历史线。补到最近一两分钟才算补完
         const bool caught_up = std::ranges::all_of(instruments, [&](const Instrument& i) {
@@ -563,7 +588,7 @@ const Strategies::Bar* Strategies::bar_at(std::uint32_t id, std::int64_t open_ti
 bool Strategies::wait_for_funding(const Instance& s, std::int64_t open_time,
                                   std::int64_t first_arrival, std::int64_t now) {
     const std::int64_t close = open_time + kMinuteNs;
-    for (const auto& i : s.host->instruments()) {
+    for (const auto& i : s.feeds) {
         Series& x = series_[i.id];
         const std::int64_t due = x.next_ns > 0 && close >= x.next_ns ? x.next_ns : x.due_ns;
         const std::int64_t known =

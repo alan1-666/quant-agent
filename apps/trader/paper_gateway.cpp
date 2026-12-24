@@ -21,17 +21,17 @@ bool finished(OrderStatus s) {
 
 PaperGateway::PaperGateway(std::unique_ptr<venues::Gateway> inner,
                            std::vector<Instrument> instruments,
-                           const std::vector<PaperAccount>& paper, std::set<std::uint32_t> live,
+                           const std::vector<std::uint32_t>& paper, std::set<std::uint32_t> live,
                            std::string dir, Clock clock, Events& events)
     : inner_(std::move(inner)), instruments_(std::move(instruments)), live_(std::move(live)),
       clock_(std::move(clock)), events_(events) {
-    for (const auto& p : paper) {
-        if (live_.contains(p.account_id))
-            throw std::invalid_argument("账户 " + std::to_string(p.account_id) +
-                                        " 不能既是模拟又是实盘");
-        Account a{.id = p.account_id,
-                  .sim = sim::Sim(instruments_, {.initial_cash = p.initial_cash}),
-                  .path = path_of(dir, p.account_id),
+    for (std::uint32_t id : paper) {
+        if (live_.contains(id))
+            throw std::invalid_argument("账户 " + std::to_string(id) + " 不能既是模拟又是实盘");
+        Account a{.id = id,
+                  .strategy_id = 0,
+                  .sim = sim::Sim(instruments_, {}),
+                  .path = path_of(dir, id),
                   .funding = {},
                   .open = {},
                   .done = {}};
@@ -39,7 +39,7 @@ PaperGateway::PaperGateway(std::unique_ptr<venues::Gateway> inner,
             load(a);
         else
             save(a);
-        accounts_.emplace(p.account_id, std::move(a));
+        accounts_.emplace(id, std::move(a));
     }
 }
 
@@ -63,10 +63,39 @@ void PaperGateway::send(const GatewayCmd& cmd) {
     inner_->send(cmd);
 }
 
+void PaperGateway::assign(std::uint32_t account, std::uint32_t strategy, Money capital) {
+    inner_->post([this, &a = accounts_.at(account), strategy, capital] {
+        if (a.strategy_id == strategy)
+            return;
+        json detail = {{"from_strategy", a.strategy_id},
+                       {"to_strategy", strategy},
+                       {"cash", a.sim.cash()},
+                       {"capital", capital}};
+        const bool flat = std::ranges::all_of(
+            instruments_, [&](const Instrument& i) { return a.sim.position(i.id) == 0; });
+        a.strategy_id = strategy;
+        if (flat) {
+            a.sim.restore(capital, 0, 0, {});
+            for (auto& [id, f] : a.funding) // 还没等到结果的那次结算，是上一个策略的持仓
+                for (auto& [at, due] : f.held)
+                    due.position = 0;
+        } else {
+            detail["why"] = "上一个策略留下了平不掉的零头，钱没有重置，还是 cash 这么多";
+        }
+        save(a);
+        events_.add("paper", {.ts = clock_(),
+                              .kind = flat ? "paper_reset" : "paper_not_reset",
+                              .scope = scope_name(AdminCmd::Scope::Account, a.id),
+                              .detail = std::move(detail)});
+    });
+}
+
 // ---- 以下都在 io 线程上 ----
 
 void PaperGateway::on_event(const Msg& msg) {
     sink_->on_event(msg); // 先把行情给出去，再给它引起的成交：core 看到的先后和因果一致
+    if (auto* f = std::get_if<core::Funding>(&msg); f && f->settled == 2)
+        return; // 启动时补的历史，是给策略预热用的，不记账
     std::vector<ExecReport> reports;
     if (auto* m = std::get_if<Bbo>(&msg)) {
         venue_ns_ = m->exch_ts;
@@ -283,9 +312,10 @@ void PaperGateway::save(const Account& a) const {
                                {"next_ns", f.next_ns},
                                {"held", held}});
     }
-    json doc = {{"account_id", a.id},        {"cash", a.sim.cash()},
-                {"fees", a.sim.fees_paid()}, {"funding", a.sim.funding_paid()},
-                {"positions", positions},    {"settlements", settlements}};
+    json doc = {
+        {"account_id", a.id},        {"strategy_id", a.strategy_id},    {"cash", a.sim.cash()},
+        {"fees", a.sim.fees_paid()}, {"funding", a.sim.funding_paid()}, {"positions", positions},
+        {"settlements", settlements}};
     try {
         write_atomically(a.path, doc.dump(2) + "\n");
     } catch (const std::exception& e) {
@@ -299,6 +329,7 @@ void PaperGateway::load(Account& a) {
         const json j = json::parse(read_all(a.path));
         if (j.at("account_id").get<std::uint32_t>() != a.id)
             throw std::runtime_error("账户号对不上");
+        a.strategy_id = j.value("strategy_id", 0u); // 后来加的。以前的存盘里没有，当成换过策略
         std::vector<sim::Sim::Holding> held;
         for (const auto& p : j.at("positions"))
             held.push_back({p.at("instrument_id"), p.at("position"), 0});
