@@ -1,6 +1,7 @@
 """三项比对各造出已知的差异，要精确报出是哪一条。"""
 
 import json
+from dataclasses import replace
 
 import numpy as np
 import polars as pl
@@ -345,6 +346,23 @@ def test_a_position_gap_that_changes_size_is_one_run():
 def test_a_day_without_trades_still_compares_equity():
     report = fills_report([], [], equity=(10_000, 10_000))
     assert report.ok and report.summary["live_fills"] == 0 and report.summary["unmatched"] == 0.0
+
+
+def test_borrowed_prices_are_not_the_market_the_paper_account_saw():
+    """ETH 只当信号，两边都没有它的成交，一样要查。"""
+    source = {"ETH": "binance_um/ETHUSDT"}
+
+    def run(price_proxy=source, **recorded):
+        eth = INFO[1] | {"symbol": "ETH", "price_from": source["ETH"]} | recorded
+        back = replace(book(BACK, (1, 1)), price_proxy=price_proxy)
+        return c.compare_fills(book(LIVE, (1, 1)), back, INFO | {2: eth}, 10_000 * USD, START, END, RULES)  # fmt: skip
+
+    assert run(recorded_from_ns=START).summary["live_fills"] == 2  # 比对的起点正好从自己录的开始
+    with pytest.raises(c.AlignError, match="2026-01-02 起才是自己录的.*最早 2026-01-03"):
+        run(recorded_from_ns=START + c.DAY_NS)
+    with pytest.raises(c.AlignError, match="整份借自 binance_um/ETHUSDT"):
+        run()
+    assert run(price_proxy={}).summary["live_fills"] == 2  # 策略没用到 ETH，不关它的事
 
 
 def test_missing_equity_or_config_stops_the_comparison(tmp_path):

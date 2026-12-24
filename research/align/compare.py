@@ -240,12 +240,14 @@ class Book:
 
     fills  列 ts_ns、instrument_id、side（1 买、-1 卖）、price、qty（raw）、fee（10^-8）
     equity 列 ts_ns、equity（10^-8）
+    price_proxy 只有回测有：策略用到的品种里，价格借自别家的，品种名 → 来源。不交易、只当信号的也在里面
 
     一笔成交要么已经算进同一时刻的那条权益，要么时间比它晚：按天切的时候，成交和权益才会切在同一处。
     """
 
     fills: dict[str, np.ndarray]
     equity: dict[str, np.ndarray]
+    price_proxy: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass
@@ -267,6 +269,9 @@ def compare_fills(
     """
     if not start_ns < end_ns or capital <= 0:
         raise AlignError("时间范围或资金不合理")
+    for info in instruments.values():
+        if info.get("price_from") and info["symbol"] in backtest.price_proxy:
+            _refuse_borrowed(info, start_ns, end_ns)
     match_ns = int(rules["match_minutes"] * MINUTE_NS)
     a, b = _by_instrument(live.fills, end_ns), _by_instrument(backtest.fills, end_ns)
     diffs: list[dict] = []
@@ -328,6 +333,24 @@ def compare_fills(
     }  # fmt: skip
     diffs.sort(key=lambda d: d["ts_ns"])
     return Report("fills", not breaches, summary, diffs, breaches)
+
+
+def _refuse_borrowed(info: dict, start_ns: int, end_ns: int) -> None:
+    """价格会借自别家的品种，比的这段时间必须全是自己录的。
+
+    模拟盘看到的是这个场所自己的行情。借来的只差几个基点，五个阈值拦不住，比过了也说明不了什么。
+    """
+    name, since = f"{info['symbol']} 的行情", info.get("recorded_from_ns")
+    if since is None:
+        raise AlignError(f"{name}整份借自 {info['price_from']}，不是模拟盘看到的。先用 research.align.fetch 取自己录的，"
+                         "再让回测读它写的那份（门 5 是把 QUANT_DATA_DIR 指过去）")  # fmt: skip
+    if start_ns < since:
+        raise AlignError(f"{name} {_day(since)} 起才是自己录的，之前借自 {info['price_from']}，比对却要从 {_day(start_ns)} 开始。"
+                         f"最早 {_day(since + end_ns - start_ns)} 才能比")  # fmt: skip
+
+
+def _day(ns: int) -> np.datetime64:
+    return np.datetime64(ns, "ns").astype("datetime64[D]")
 
 
 def _by_instrument(fills, end_ns: int) -> dict[int, list[_Fill]]:

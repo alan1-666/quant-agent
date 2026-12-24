@@ -1,4 +1,6 @@
-"""Hyperliquid 永续：行情录制，以及回测用的数据（价格用币安替代，资金费用真实的）。
+"""Hyperliquid 永续：行情录制，以及三年回测用的数据（价格和成交量用币安替代，资金费用真实的）。
+
+最近的日子用录制的行情回测，由 research.align.fetch 转，不在这里。
 
 公开接口只留最近 5,000 根 1 分钟线（约 3.5 天），过期补不回来，所以要自己录。
 
@@ -7,7 +9,7 @@
     python -m research.data.hyperliquid backfill --from 2024-01        # 补资金费的全部历史，存品种精度
     python -m research.data.hyperliquid convert  --from 2024-01 --to 2026-11   # 生成回测数据和品种信息
 
-backfill 和 convert 只处理 config/instruments.json 里登记过的品种。
+backfill 和 convert 只处理 config/instruments.json 里登记过的品种；backfill 也可以用 --coins 指定。
 
 目录（都在 data/ 下，不进仓库）：
     data/lake/hyperliquid/klines_1m/<COIN>/<UTC 日期>.parquet
@@ -321,14 +323,18 @@ def main(argv: list[str] | None = None) -> None:
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     p.add_argument("command", choices=["record", "check", "backfill", "convert"])
     p.add_argument("--root", type=Path, default=Path("data"))
-    p.add_argument("--coins", help="逗号分隔；不给就录全部未下架的永续")
+    p.add_argument(
+        "--coins", help="逗号分隔；不给的话，record 录全部未下架的永续，backfill 补登记过的品种"
+    )
     p.add_argument("--from", dest="first", default="2024-01", help="起始月份")
     p.add_argument("--to", dest="last", help="结束月份，convert 要给")
     args = p.parse_args(argv)
     lake = args.root / "lake" / "hyperliquid"
     now_ms = int(time.time() * 1000)
     if args.command in ("backfill", "convert"):
-        coins = json.loads(Path("config/instruments.json").read_text())["hyperliquid"]
+        # 录制的那台机器上没有 config 目录，在那边补资金费要给 --coins
+        given = args.command == "backfill" and args.coins
+        coins = given.split(",") if given else json.loads(Path("config/instruments.json").read_text())["hyperliquid"]  # fmt: skip
         if args.command == "convert":
             if not args.last:
                 p.error("convert 要给 --to")

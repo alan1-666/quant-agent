@@ -10,7 +10,6 @@ dependencies = [
     "numpy>=2.5.5",
     "polars>=2.2.0",
     "psycopg[binary]>=3.3.10",
-    "websockets>=17.4",
 ]
 
 [dependency-groups]
