@@ -218,7 +218,7 @@
           "noDataState": "OK",
           "execErrState": "KeepLast",
           "labels": {"from": "trader", "severity": "page"},
-          "annotations": {"summary": "账户 {{ $labels.account }}（策略 {{ $labels.strategy }}）锁在停机或平仓：回撤超限、对不上账、离强平太近、人工命令，或者策略被停用。", "action": "qctl.sh status 看「熔断」那张表的范围和原因。原因查清之前不要 resume，要放开就照表里的范围写。是自己停的，在 Grafana 里静音；长期停用的策略，在登记库里下线。"},
+          "annotations": {"summary": "账户 {{ $labels.account }}（策略 {{ $labels.strategy }}）锁在停机或平仓：回撤超限、对不上账、离强平太近、人工命令，或者策略被停用。", "action": "qctl.sh status 看「熔断」那张表的范围和原因。原因查清之前不要 resume，要放开就照表里的范围写。原因是 drawdown 的，resume 会把最高点改成现在的权益，等于认下已经亏的，从这里再数 10%。刚出过金也会这样，见 trade-host.md「出入金」。是自己停的，在 Grafana 里静音；长期停用的策略，在登记库里下线。"},
           "data": [
             {
               "refId": "A",

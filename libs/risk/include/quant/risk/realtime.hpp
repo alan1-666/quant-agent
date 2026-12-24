@@ -34,7 +34,8 @@ struct RealtimeLimits {
 void validate(const RealtimeLimits& limits);
 
 // 当日亏损和回撤的参照点。外层要存盘并在重启后填回来，否则重启一次就等于重新开始算。
-// ponytail: 不认识出入金。提走 10% 会被当成回撤而停机（偏安全）；转入会抬高参照点。
+// 峰值只涨不跌，唯一的例外是人恢复一个因为回撤锁住的策略：从那时的权益重新算起，见 Desk::on。
+// ponytail: 不认识出入金。提走 10% 会被当成回撤而停机（偏安全），人恢复一次就好；转入会抬高参照点。
 // 要常态出入金时，加一个按转账金额平移参照点的入口。
 struct EquityMarks {
     std::int64_t day = -1; // UTC 的第几天，-1 表示还没有

@@ -93,6 +93,13 @@ CircuitState Circuits::level(Scope scope, std::uint32_t id) const {
     return CircuitState::Active;
 }
 
+bool Circuits::tripped(Scope scope, std::uint32_t id, Reason why) const {
+    const std::uint32_t bit = 1u << static_cast<unsigned>(why);
+    return std::any_of(levels_.begin(), levels_.end(), [&](const Level& l) {
+        return l.scope == scope && l.id == id && (l.reasons & bit);
+    });
+}
+
 CircuitState Circuits::effective(Venue venue, std::uint32_t account, std::uint32_t strategy) const {
     CircuitState s = CircuitState::Active;
     for (const auto& l : levels_) {

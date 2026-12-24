@@ -667,6 +667,13 @@ void Desk::on(const Msg& msg, std::vector<GatewayCmd>& out) {
             ++bad_admin_cmds_;
             return;
         }
+        // 峰值不会自己降下来。不重置的话，回撤停机以后怎么恢复都会马上又锁上。别的原因的锁不动它：
+        // 恢复一次断线不该顺手把已经亏掉的一笔勾销。要在 on_admin 之前看，它会清掉原因
+        if (cmd->kind == AdminCmd::Kind::Resume && cmd->scope == Scope::Strategy &&
+            circuits_.tripped(cmd->scope, cmd->scope_id, Reason::Drawdown))
+            for (auto& a : accounts_)
+                if (a->config().oms.strategy_id == cmd->scope_id)
+                    a->reset_peak();
         circuits_.on_admin(*cmd);
         // 恢复之后，原因还成立的要先降回去，再让任何账户动手。否则恢复一家场所时，
         // 第一个账户会赶在第二个账户把场所重新降级之前发出加仓单

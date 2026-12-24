@@ -164,7 +164,7 @@ main() {
             flatten) confirm "${host:+在 $host 上}平掉 $scope 的全部持仓，并锁住不再开仓。" ;;
             disable) confirm "${host:+在 $host 上}停用 ${scope}。它的持仓会先平掉。" ;;
             trip) confirm "${host:+在 $host 上}让守护进程绕过 trader，撤掉 $scope 的全部挂单、平掉全部持仓，并锁住。" ;;
-            resume) confirm "${host:+在 $host 上}放开 $scope 这一级的熔断（锁在别的范围上的不动），策略会重新开仓。先确认触发它的原因已经查清。" ;;
+            resume) confirm "${host:+在 $host 上}放开 $scope 这一级的熔断（锁在别的范围上的不动），策略会重新开仓。因为回撤锁住的，最高点会改成现在的权益，从这里重新算。先确认触发它的原因已经查清。" ;;
             reset) confirm "${host:+在 $host 上}解开守护进程对 $scope 的锁，当日亏损从现在的权益重新算。先确认原因已经查清。" ;;
         esac
     fi
