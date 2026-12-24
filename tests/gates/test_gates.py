@@ -4,9 +4,7 @@
 """
 
 import json
-import os
 import re
-import uuid
 from dataclasses import replace
 from datetime import date
 
@@ -22,13 +20,12 @@ from research.registry import build, store
 
 LOCKBOX, END = date(2026, 6, 1), date(2026, 12, 1)
 RULES = ev.rules()
-needs_db = pytest.mark.skipif("QUANT_DATABASE_URL" not in os.environ, reason="需要 Postgres")
 
 
 def source(**knobs) -> str:
     """好策略的默认样子；改一个常量就多一种毛病。"""
     base = {"EDGE": 0.004, "LOCK_EDGE": 0.004, "LAST_YEAR_EDGE": 0.004, "COST": 0.0002, 
-            "FRAGILE": 0.0, "SEED": 1.0, "STUCK": 0.0, "FILLS": 80.0, "PANIC": 0.0} | knobs  # fmt: skip
+            "FRAGILE": 0.0, "SEED": 1.0, "STUCK": 0.0, "FILLS": 80.0, "PANIC": 0.0, "LATE": 0.0} | knobs  # fmt: skip
     fixed = "\n".join(f"const {k}: f64 = {v}; // 固定" for k, v in base.items())
     return f"{fixed}\nconst N: usize = 50;\n"
 
@@ -49,7 +46,9 @@ def fake_run(cfg, wasm, p, out):
         edge[:] = 0.0
     edge -= (float(p["fee_mult"]) - 1) * k["COST"]
     noise = np.random.default_rng(int(k["SEED"])).normal(0, 0.02, 4000)[:days]
-    equity = 10_000 * (1 + np.cumsum(edge + noise))  # 固定本金，和真策略一样
+    pnl = edge + noise
+    pnl[: int(k["LATE"])] = 0  # 攒 K 线的那些天
+    equity = 10_000 * (1 + np.cumsum(pnl))  # 固定本金，和真策略一样
     t0 = (start - date(1970, 1, 1)).days * DAY_NS
     n = int(k["FILLS"])
     # 每两笔是一次「买 1 个、卖 1 个」
@@ -76,10 +75,7 @@ def fake_build(src):
 
 
 @pytest.fixture
-def world(tmp_path):
-    schema, base = f"test_{uuid.uuid4().hex[:12]}", os.environ["QUANT_DATABASE_URL"]
-    with store.connect(base) as c:
-        c.execute(f"create schema {schema}")
+def world(tmp_path, database_url):
     refdata = tmp_path / "refdata.json"
     refdata.write_text(json.dumps({"instruments": [
         {"id": 1, "venue": "binance_um", "symbol": "BTCUSDT", "price_exp": 2, "qty_exp": 3}]}))  # fmt: skip
@@ -88,16 +84,12 @@ def world(tmp_path):
     colfile.write_dataset(tmp_path / "data/binance_um/BTCUSDT/bars", {
         "open_time_ns": t0 + np.arange(n, dtype="<i8") * DAY_NS, "close": np.full(n, 10_000, dtype="<i8")})  # fmt: skip
     cfg = Config(
-        database_url=base, lockbox_start=LOCKBOX, data_dir=tmp_path / "data", refdata=refdata,
+        database_url=database_url, lockbox_start=LOCKBOX, data_dir=tmp_path / "data", refdata=refdata,
         runs_dir=tmp_path / "runs", build=fake_build, run_backtest=fake_run,
     )  # fmt: skip
-    with store.connect(
-        f"{base}{'&' if '?' in base else '?'}options=-csearch_path%3D{schema}"
-    ) as conn:
+    with store.connect(database_url) as conn:
         store.init_schema(conn)
         yield cfg, conn
-    with store.connect(base) as c:
-        c.execute(f"drop schema {schema} cascade")
 
 
 def submit(world, **knobs) -> int:
@@ -116,12 +108,10 @@ def stopped_at(world, **knobs) -> tuple[int, str, str]:
 # ---- 四道门
 
 
-@needs_db
 def test_a_good_strategy_passes_all_four(world):
     assert stopped_at(world) == (4, "", "DEDUP")
 
 
-@needs_db
 @pytest.mark.parametrize(
     "knobs, gate, why, stage",
     [
@@ -129,6 +119,7 @@ def test_a_good_strategy_passes_all_four(world):
         ({"STUCK": 1.0}, 1, "只许减仓", "CANDIDATE"),
         ({"FILLS": 20.0}, 1, "只成交了 20 笔", "CANDIDATE"),
         ({"PANIC": 1.0}, 1, "index out of bounds", "CANDIDATE"),
+        ({"LATE": 2230.0}, 1, "真正开始交易以后只有 113 天，至少要 365 天", "CANDIDATE"),
         ({"COST": 0.006}, 2, "成本乘 2", "CANDIDATE"),
         ({"EDGE": 0.008, "LAST_YEAR_EDGE": 0.002}, 2, "最近一年夏普", "CANDIDATE"),
         ({"FRAGILE": 1.0}, 2, "N 50 → 40", "CANDIDATE"),
@@ -140,7 +131,6 @@ def test_each_flaw_is_caught_by_its_gate(world, knobs, gate, why, stage):
     assert (got[0], got[2]) == (gate, stage) and why in got[1], got
 
 
-@needs_db
 def test_profit_from_a_few_trades_is_caught(world):
     cfg, conn = world
 
@@ -162,7 +152,6 @@ def test_profit_from_a_few_trades_is_caught(world):
     )
 
 
-@needs_db
 def test_loose_numbers_cannot_be_perturbed_so_they_fail(world):
     cfg, conn = world
     i = store.submit(conn, source() + "fn f() -> usize { 37 }\n", build=cfg.build)["id"]
@@ -170,7 +159,6 @@ def test_loose_numbers_cannot_be_perturbed_so_they_fail(world):
     assert last["gate"] == 2 and "的 37" in last["detail"]["failures"][0]
 
 
-@needs_db
 def test_the_lockbox_opens_once_per_source(world):
     cfg, conn = world
     opened = []
@@ -189,17 +177,73 @@ def test_the_lockbox_opens_once_per_source(world):
     assert first[-1]["detail"]["lockbox"] == again[-1]["detail"]["lockbox"]
 
 
-@needs_db
+def test_the_same_strategy_in_other_words_does_not_reopen_the_lockbox(world):
+    cfg, conn = world
+    opened = []
+
+    def spy(cfg_, wasm, p, out):
+        opened.append(p["to"])
+        return fake_run(cfg_, wasm, p, out)
+
+    cfg = replace(cfg, run_backtest=spy)
+    text = source(LOCK_EDGE=-0.003)
+    late = source(LOCK_EDGE=-0.003, LATE=900.0)  # 多攒两年半的 K 线，之后一模一样
+    ids = [
+        store.submit(conn, s, build=cfg.build)["id"]
+        for s in (text, text.replace("\n", "\n\n", 1), text + "// 换个说法\n", late)
+    ]
+    first = gates.run_gates(cfg, conn, ids[0], date(2026, 10, 1))[-1]["detail"]
+    assert first["opened_by"] == ids[0] and "同一个策略" not in first["failures"][0]
+    for i in ids[1:]:  # 行情变长以后再来
+        got = gates.run_gates(cfg, conn, i, END)[-1]
+        assert got["gate"] == 3 and got["detail"]["lockbox"] == first["lockbox"]
+        assert f"和候选 {ids[0]} 是同一个策略" in got["detail"]["failures"][0]
+    assert [d for d in opened if d > LOCKBOX.isoformat()] == ["2026-10-01"]
+
+    other = gates.run_gates(cfg, conn, submit(world, LOCK_EDGE=-0.003, SEED=2.0), END)[-1]
+    assert other["detail"]["opened_by"] not in ids and opened.count(END.isoformat()) == 1
+
+
+def test_a_short_lockbox_stays_shut_until_there_is_enough_of_it(world):
+    cfg, conn = world
+    i = submit(world)
+
+    def last(cfg, end):
+        got = gates.run_gates(cfg, conn, i, end)[-1]
+        return got["gate"], got["detail"]["failures"]
+
+    gate, [why] = last(cfg, date(2026, 6, 6))
+    assert gate == 3 and "只有 5 天行情，至少要 90 天，还差 85 天。锁箱没有打开" in why
+    # 别的品种够长，它自己的先断了
+    gate, [why] = last(replace(cfg, run_backtest=ends_early(date(2026, 7, 1), b"")), END)
+    assert gate == 3 and "只有 30 天行情" in why
+    assert conn.execute("select count(*) as n from lockbox_opening").fetchone()["n"] == 0
+    assert last(cfg, date(2026, 8, 30)) == (4, [])  # 正好 90 天
+
+
+def test_an_opened_candidate_that_no_longer_runs_keeps_the_lockbox_shut(world):
+    """比不了，不等于不是同一个策略。"""
+    cfg, conn = world
+    first = submit(world)
+    gates.run_gates(cfg, conn, first)
+    conn.execute("update candidate set wasm = %s where id = %s", (source(PANIC=1.0).encode(), first))  # fmt: skip
+    last = gates.run_gates(cfg, conn, submit(world, SEED=2.0))[-1]
+    assert last["gate"] == 3 and not last["detail"]["opened"]
+    assert f"候选 {first} 开过锁箱，现在却跑不了" in last["detail"]["failures"][0]
+
+
 def test_stopping_before_the_lockbox_leaves_it_shut(world):
     cfg, conn = world
     i = submit(world)
     out = gates.run_gates(cfg, conn, i, last_gate=2)
     assert [g["passed"] for g in out] == [True, True] and store.get(conn, i)["stage"] == "ROBUST"
+    # 起跑的月份从 2020-02 到 2025-06；会被锁住也照样过
+    circuit = out[1]["detail"]["circuit"]
+    assert circuit["starts"] == 65 and circuit["within_365_days"] > 0.5
     assert conn.execute("select count(*) as n from lockbox_opening").fetchone()["n"] == 0
     assert "锁箱没开" in describe(i, out)
 
 
-@needs_db
 def test_many_tries_raise_the_bar_and_keep_the_lockbox_shut(world):
     cfg, conn = world
     # 夏普两点几，不算突出；种子挑的是能过前两道门的
@@ -216,7 +260,6 @@ def test_many_tries_raise_the_bar_and_keep_the_lockbox_shut(world):
     assert conn.execute("select count(*) as n from lockbox_opening").fetchone()["n"] == 1
 
 
-@needs_db
 def test_the_better_of_two_twins_is_kept(world):
     cfg, conn = world
     worse, better = submit(world), submit(world, EDGE=0.0045)
@@ -228,12 +271,12 @@ def test_the_better_of_two_twins_is_kept(world):
     assert "停在门 4（去重）" in describe(worse, out[worse])
 
 
-def ends_early(day: date):
-    """和 fake_run 一样，但源码里带 SHORT 的策略只有到 day 为止的行情：它用的币先下架了。"""
+def ends_early(day: date, mark: bytes = b"SHORT"):
+    """和 fake_run 一样，但源码里带 mark 的策略只有到 day 为止的行情：它用的币先下架了。"""
 
     def run(cfg, wasm, p, out):
         code = fake_run(cfg, wasm, p, out)
-        if b"SHORT" in wasm.read_bytes():
+        if mark in wasm.read_bytes():
             e = {k: np.array(v) for k, v in colfile.read_dataset(out / "equity").items()}
             keep = e["time_ns"] <= (day - date(1970, 1, 1)).days * DAY_NS
             colfile.write_dataset(out / "equity", {k: v[keep] for k, v in e.items()})
@@ -242,7 +285,6 @@ def ends_early(day: date):
     return run
 
 
-@needs_db
 @pytest.mark.parametrize("early", ["candidate", "selected"])
 def test_a_twin_whose_coins_were_delisted_is_still_a_twin(world, early):
     cfg, conn = world
@@ -256,7 +298,6 @@ def test_a_twin_whose_coins_were_delisted_is_still_a_twin(world, early):
     assert not ok and detail["correlations"] == {chosen: 1.0}  # 按末尾对齐的话接近 0
 
 
-@needs_db
 def test_strategies_that_never_overlap_are_left_to_a_person(world):
     cfg, conn = world
     chosen = store.submit(conn, source() + "// SHORT\n", build=cfg.build)["id"]
@@ -270,13 +311,12 @@ def test_strategies_that_never_overlap_are_left_to_a_person(world):
 
 
 def test_common_days_line_up_by_date():
-    run = lambda first, last: ev.Run({}, np.arange(first, last + 1.0), np.array([]), last * DAY_NS + DAY_NS // 2)  # noqa: E731 # fmt: skip
+    run = lambda first, last: ev.Run({}, np.arange(first, last + 1.0), np.array([]), last * DAY_NS + DAY_NS // 2, {})  # noqa: E731 # fmt: skip
     for a, b, days in (((0, 9), (0, 9), 10), ((0, 9), (3, 6), 4), ((3, 9), (0, 6), 4), ((0, 3), (5, 9), 0)):  # fmt: skip
         x, y = gates.common_days(run(*a), run(*b))
         assert len(x) == days and np.array_equal(x, y)
 
 
-@needs_db
 def test_broken_candidates_score_zero_with_the_original_message(world):
     cfg, conn = world
     bad = [
@@ -290,7 +330,6 @@ def test_broken_candidates_score_zero_with_the_original_message(world):
     assert ev.evaluate(cfg, conn, source()).score > 0.5
 
 
-@needs_db
 def test_a_broken_machine_is_not_blamed_on_the_strategy(world):
     cfg, conn = world
     broken = replace(cfg, run_backtest=lambda *a: (1, "打不开 bars/close.bin"))
@@ -323,6 +362,62 @@ def test_rolling_sharpe_is_the_plain_sharpe_of_each_window():
     got = ev.rolling_sharpe(d, 20)
     assert len(got) == 41
     assert got == pytest.approx([ev.sharpe(d[i : i + 20]) for i in range(41)])
+
+
+def hourly(equity: np.ndarray, start: str = "2024-01-01") -> ev.Run:
+    """每小时一个权益点，第一个正好在 start 的零点。单位是 10^-8 美元，本金 1 万。"""
+    t = np.datetime64(start, "ns").astype("i8") + np.arange(len(equity)) * (DAY_NS // 24)
+    return ev.Run({"equity": {"initial": "10000.0"}}, np.array([]), np.array([]), int(t[-1]), {"time_ns": t, "equity": equity})  # fmt: skip
+
+
+def locked_on(run: ev.Run, start_ns: int, day_loss: int, drawdown: int) -> float:
+    """照 libs/risk/src/realtime.cpp 逐点走一遍，比例是 10^-8，全程整数。"""
+    day, opened, peak, base = -1, 0, 0, None
+    for t, e in zip(run.equity["time_ns"].tolist(), run.equity["equity"].tolist(), strict=True):
+        if not start_ns <= t < start_ns + 365 * DAY_NS:
+            continue
+        base = e if base is None else base
+        own = 10_000 * 10**8 + e - base
+        if t // DAY_NS > day:
+            day, opened = t // DAY_NS, own
+        peak = max(peak, own)
+        for top, limit in ((opened, day_loss), (peak, drawdown)):
+            if (top - own) * 10**8 // top >= limit:
+                return day - start_ns // DAY_NS + 1
+    return np.inf
+
+
+def test_circuit_days_match_the_rules_of_the_trader():
+    steps = np.random.default_rng(13).normal(0.01, 0.25, 24 * 900)
+    run = hourly((10**12 + np.cumsum(steps * 1e10)).astype("<i8"))
+    # 行情到 2026-06-19 为止，后面还有一整年的
+    months = np.arange("2024-02", "2025-07", dtype="datetime64[M]")
+    want = [locked_on(run, int(m.astype("datetime64[ns]").astype("i8")), 3_000_000, 10_000_000) for m in months]  # fmt: skip
+    got = ev.circuit_days(run, RULES["circuit"])
+    assert got == want and np.inf in got and len(set(got)) > 5
+    both = ev.circuit(run, RULES["circuit"])
+    assert both["starts"] == 17 and both["within_365_days"] == round(np.isfinite(want).mean(), 3)
+    # 没交易过、交易不满一年：说不出来，不能说成「不会碰到」
+    assert ev.circuit(hourly(np.full(24 * 900, 10**12)), RULES["circuit"])["starts"] == 0
+    assert ev.circuit(hourly(run.equity["equity"][: 24 * 380]), RULES["circuit"])["starts"] == 0
+
+
+@pytest.mark.parametrize("dollars, day", [(300, 10), (299, np.inf)])
+def test_the_circuit_trips_exactly_at_its_limit(dollars, day):
+    equity = np.full(24 * 420, 10_000)
+    equity[1] = 10_001  # 一月就开始交易，二月是第一次上线
+    at = 24 * (31 + 9)  # 2 月 10 日零点
+    equity[at + 5 :] = 10_001 - dollars  # 上线那天的权益按本金重新算，所以正好跌 3%
+    equity[2:at] = 10_001
+    equity[at : at + 5] = 10_001
+    assert ev.circuit_days(hourly(equity * 10**8), RULES["circuit"])[0] == day
+
+
+def test_the_circuit_limits_are_the_ones_on_the_trade_host():
+    for name in ("config/trader.example.json", "config/trader.live.example.json", "deploy/trader/trader.example.json"):  # fmt: skip
+        accounts = json.loads((REPO / name).read_text())["accounts"]
+        for rule in ("day_loss", "drawdown"):
+            assert {float(a[rule]) for a in accounts if rule in a} == {RULES["circuit"][rule]}, name
 
 
 def test_trades_are_cut_at_flat_and_at_reversal():
@@ -381,10 +476,9 @@ real = pytest.mark.skipif(
 )
 
 
-@needs_db
 @real
 def test_real_run_adds_up():
-    cfg = replace(Config.from_env(), database_url="")
+    cfg = Config("", LOCKBOX)
     wasm = build.build((REPO / "strategies/seed/src/lib.rs").read_text()).wasm
     run = ev.backtest(cfg, wasm, ev.START, date(2025, 1, 1))
     assert run.daily.sum() == pytest.approx(run.total, abs=1e-9)

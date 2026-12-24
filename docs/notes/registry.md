@@ -39,7 +39,7 @@ submit(源码)
 
 ## 验证
 
-- 36 条测试。源码检查 22 条（被禁的写法逐一拒绝，种子策略和形似的词通过）；编译 4 条；入库 10 条（连真实的 Postgres）。阶段流转和隔离编译的测试在 `tests/approval/`、`tests/ops/`。
+- 源码检查：被禁的写法逐一拒绝，种子策略和形似的词通过。编译：真的调 cargo。入库：连真实的 Postgres。阶段流转和隔离编译的测试在 `tests/approval/`、`tests/ops/`。
 - 登记库编出的种子模块和 `scripts/build_strategy.sh` 编出的字节不同（源码路径不一样），但各跑一次三个月的回测，`result.json` 逐字节相同。
 
 ## 后来补上的

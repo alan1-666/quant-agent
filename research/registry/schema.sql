@@ -57,7 +57,8 @@ create table if not exists gate_result (
     primary key (candidate_id, gate, env_sha256)
 );
 
--- 锁箱对每份源码只开一次。引擎或数据变了也不重开，永远用第一次的结果。
+-- 锁箱对每个策略只开一次。引擎或数据变了也不重开，永远用第一次的结果。
+-- 换了源码、训练段的表现却几乎一样的，算同一个策略：另记一行，candidate_id 和 result 写第一次开的那个候选的。
 create table if not exists lockbox_opening (
     source_sha256 text primary key,
     candidate_id bigint not null references candidate,

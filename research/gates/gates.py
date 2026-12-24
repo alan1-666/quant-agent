@@ -23,6 +23,7 @@ from research.gates.evaluate import (
     Run,
     StrategyFailed,
     backtest,
+    circuit,
     data_range,
     grade_run,
     rules,
@@ -107,34 +108,84 @@ def robustness(cfg: Config, source: str, wasm: bytes, run: Run, r: dict) -> tupl
         "failures": failures, "double_cost_return": dear.total, "without_top_trades": without_top,
         "trades": len(run.trades), "last_year_sharpe": round(last_year, 3), "param_sharpes": shifted,
         "params": [f"{p.name}={p.text}" for p in params.find(source)], "fixed": params.fixed(source),
+        "circuit": circuit(run, r["circuit"]),
     }  # fmt: skip
 
 
-def open_lockbox(cfg: Config, conn, candidate: dict, wasm: bytes, end: date) -> dict:
-    """同一份源码只开一次，之后永远返回第一次的结果。"""
-    key = candidate["source_sha256"]
-    find = "select result from lockbox_opening where source_sha256 = %s"
-    if row := conn.execute(find, (key,)).fetchone():
-        return row["result"]
+class NotOpened(RuntimeError):
+    """锁箱现在不能开。没有记录，也不算用掉，条件够了可以再来。"""
+
+
+def same_strategy(a: Run, b: Run, r: dict) -> bool:
+    """两份源码是不是同一个策略：训练段里两边都开始交易以后，每天的盈亏几乎一样。
+
+    按行为认，不比文本，也不比编译出的字节：中间多一个空行，报错里的行号就变了，字节跟着变，策略还是那个策略。
+    开头还没交易的日子不比，否则把 warmup_bars 写大一点就成了「另一个策略」。
+    """
+    x, y = common_days(a, b)
+    both = (np.cumsum(x != 0) > 0) & (np.cumsum(y != 0) > 0)
+    x, y = x[both], y[both]
+    if len(x) < r["min_days"] or x.std() == 0 or y.std() == 0:
+        return False  # 两边交易的日子对不上，本来就不是一回事
+    return float(np.corrcoef(x, y)[0, 1]) >= r["lockbox_same"]
+
+
+def first_opening(cfg: Config, conn, run: Run, r: dict) -> dict | None:
+    """开过锁箱的候选里，和 run 是同一个策略的那一个。每个都要在训练段重跑一遍，走到这一步的候选很少。"""
+    # 沿用别人结果的那些行，源码和 candidate_id 对不上，不用再比一遍
+    rows = conn.execute(
+        "select o.candidate_id, o.result, c.wasm from lockbox_opening o join candidate c on c.id = o.candidate_id "
+        "and c.source_sha256 = o.source_sha256 order by o.opened"
+    ).fetchall()
+    for row in rows:
+        try:
+            other = backtest(cfg, row["wasm"], *train_range(cfg))
+        except StrategyFailed as e:
+            # 跑不了就比不了，但比不了不等于不是同一个，不能放过去
+            raise NotOpened(f"候选 {row['candidate_id']} 开过锁箱，现在却跑不了，没法判断是不是同一个策略，要人来看：{str(e)[:200]}") from e  # fmt: skip
+        if same_strategy(run, other, r):
+            return row
+    return None
+
+
+def enough_days(days: int, r: dict) -> None:
+    if (short := r["lockbox_min_days"] - days) > 0:
+        raise NotOpened(f"这个策略的品种在锁箱期里只有 {max(days, 0)} 天行情，至少要 {r['lockbox_min_days']} 天，还差 {short} 天。锁箱没有打开")  # fmt: skip
+
+
+def run_lockbox(cfg: Config, wasm: bytes, end: date, r: dict) -> dict:
+    enough_days((end - cfg.lockbox_start).days, r)  # 先粗看一眼，免得白跑
     try:
         # 连着训练段一起跑，只统计锁箱那几天。单独跑的话，要看 200 天均线的策略光攒 K 线就把锁箱用完了
         run = backtest(cfg, wasm, train_range(cfg)[0], end)
-        # 按实际跑到的那天数回去，不按 end 数：策略的品种比别的先断，照 end 数会把训练段算进来
-        opened = np.datetime64(cfg.lockbox_start, "ns").astype("i8")
-        if run.end_ns <= opened:
-            raise RuntimeError("这个策略的品种在锁箱期里没有行情，锁箱没有打开")
-        days = -((opened - run.end_ns) // DAY_NS)
-        daily = run.daily[-int(days) :]
-        curve = 1 + np.concatenate([[0.0], np.cumsum(daily)])
-        result = {"sharpe": sharpe(daily), "total_return": float(curve[-1] - 1), "days": len(daily),
-                  "max_drawdown": float((curve / np.maximum.accumulate(curve) - 1).min()), "stuck": stuck(run.result), "end": end.isoformat()}  # fmt: skip
     except StrategyFailed as e:
-        result = {"error": str(e)[:1000], "end": end.isoformat()}
+        return {"error": str(e)[:1000], "end": end.isoformat()}
+    # 按实际跑到的那天数回去，不按 end 数：策略的品种比别的先断，照 end 数会把训练段算进来
+    opened = np.datetime64(cfg.lockbox_start, "ns").astype("i8")
+    days = -int((opened - run.end_ns) // DAY_NS)
+    enough_days(days, r)
+    daily = run.daily[-days:]
+    curve = 1 + np.concatenate([[0.0], np.cumsum(daily)])
+    return {
+        "sharpe": sharpe(daily), "total_return": float(curve[-1] - 1), "days": len(daily),
+        "max_drawdown": float((curve / np.maximum.accumulate(curve) - 1).min()), "stuck": stuck(run.result), "end": end.isoformat(),
+    }  # fmt: skip
+
+
+def open_lockbox(cfg: Config, conn, candidate: dict, wasm: bytes, run: Run, end: date, r: dict) -> dict:  # fmt: skip
+    """同一个策略只开一次，之后永远返回第一次的结果，和当时开的是哪个候选。run 是这份源码在训练段的回测。"""
+    key = candidate["source_sha256"]
+    find = "select candidate_id, result from lockbox_opening where source_sha256 = %s"
+    if row := conn.execute(find, (key,)).fetchone():
+        return row
+    row = first_opening(cfg, conn, run, r) or {
+        "candidate_id": candidate["id"], "result": run_lockbox(cfg, wasm, end, r),
+    }  # fmt: skip
     conn.execute(
         "insert into lockbox_opening (source_sha256, candidate_id, result) values (%s, %s, %s) on conflict do nothing",
-        (key, candidate["id"], Jsonb(result)),
+        (key, row["candidate_id"], Jsonb(row["result"])),
     )
-    return conn.execute(find, (key,)).fetchone()["result"]
+    return conn.execute(find, (key,)).fetchone()
 
 
 def lockbox(cfg: Config, conn, candidate: dict, wasm: bytes, run: Run, end: date, r: dict) -> tuple[bool, dict]:  # fmt: skip
@@ -150,13 +201,20 @@ def lockbox(cfg: Config, conn, candidate: dict, wasm: bytes, run: Run, end: date
             f"它的 {run.sharpe:.2f} 是真本事的把握只有 {odds:.0%}。锁箱没有打开"
         )
         return False, detail
-    detail |= {"opened": True, "lockbox": (result := open_lockbox(cfg, conn, candidate, wasm, end))}
+    try:
+        row = open_lockbox(cfg, conn, candidate, wasm, run, end, r)
+    except NotOpened as e:
+        detail["failures"].append(str(e))
+        return False, detail
+    result, first = row["result"], row["candidate_id"]
+    detail |= {"opened": True, "opened_by": first, "lockbox": result}
+    whose = "" if first == candidate["id"] else f"（和候选 {first} 是同一个策略，沿用它那次的结果，没有重开）"  # fmt: skip
     if "error" in result:
-        detail["failures"].append(f"锁箱段跑不完：{result['error']}")
+        detail["failures"].append(f"锁箱段跑不完：{result['error']}{whose}")
     elif result["stuck"]:
-        detail["failures"].append(result["stuck"])
+        detail["failures"].append(result["stuck"] + whose)
     elif result["sharpe"] < r["lockbox_sharpe"]:
-        detail["failures"].append(f"锁箱段夏普 {result['sharpe']:.2f}")
+        detail["failures"].append(f"锁箱段夏普 {result['sharpe']:.2f}{whose}")
     return not detail["failures"], detail
 
 

@@ -91,6 +91,21 @@ def cautions(params: dict, result: dict) -> list[str]:
     return warnings_for(params, result) + ([f"{'、'.join(cheap)}算少了，绩效偏高"] if cheap else [])
 
 
+def circuit_line(detail: dict) -> str:
+    """回测里没有交易机的熔断，所以单独说一句：上线多久会被它锁住。detail 是门 2 的。"""
+    c = detail.get("circuit")
+    if c is None:
+        return "门 2 是旧版跑的，没有算上线多久会被熔断锁住。重跑一次 python -m research.gates 再批"
+    head = f"交易机的熔断（当日亏 {c['day_loss']:.1%} 只许减仓，回撤 {c['drawdown']:.1%} 停机）回测里没有算"
+    if not c["starts"]:
+        return f"{head}；训练段里交易不满一年，说不出多久会碰到"
+    middle = f"中位第 {c['median_day']} 天" if c["median_day"] else "中位数在一年以上"
+    return (
+        f"{head}。训练段里每月 1 号上线一次，{c['starts']} 次里 14 天内被锁住的 {c['within_14_days']:.0%}，"
+        f"60 天内 {c['within_60_days']:.0%}，一年内 {c['within_365_days']:.0%}，{middle}。锁住以后要人恢复，上面的收益和夏普就不是实际会跑出来的"
+    )
+
+
 def approve(
     cfg: Config, conn, candidate_id: int, *, stage: str, account_id: int, capital: int, leverage_bp: int, days: int,
     who: str, sign: Callable[[str], dict], ask: Callable[[str], str] = input, show: Callable[[str], None] = print,
@@ -139,6 +154,7 @@ def approve(
         f"{plain(str(p['from']))} 到 {plain(str(p['to']))}，收益 {m['total_return']:.1%}，夏普 {m['sharpe']:.2f}，最大回撤 {m['max_drawdown']:.1%}\n"
         f"全部参数 {plain(json.dumps(p, ensure_ascii=False))}"
     )
+    show(f"熔断：{plain(circuit_line(gates[2]['detail']))}")
     for w in cautions(p, job["result"]):
         show(f"！！注意：{plain(w)}")
     show(

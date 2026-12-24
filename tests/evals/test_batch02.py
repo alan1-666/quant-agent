@@ -5,11 +5,9 @@
 
 import asyncio
 import json
-import os
 import re
 import shutil
 import subprocess
-import uuid
 from dataclasses import replace
 from datetime import date
 
@@ -25,6 +23,7 @@ from research.gates import evaluate as ev
 from research.gates import gates, params
 from research.mcp_server.server import Config, create_server
 from research.registry import store
+from tests.conftest import temp_schema
 
 SOURCES = {p.stem: p.read_text() for p in sorted((grade.REPO / "research/batch02").glob("*.rs"))}
 IDS = synth.IDS
@@ -231,34 +230,27 @@ def test_strategy_matches_the_written_rules(name, data, table, tmp_path):
 
 # ---- 打分、过门、出表，都用真的回测程序
 
-LOCKBOX = date(2025, 3, 1)
-needs_db = pytest.mark.skipif("QUANT_DATABASE_URL" not in os.environ, reason="需要 Postgres")
+LOCKBOX = date(2025, 4, 1)  # 前面留够：攒完 K 线以后还要交易满一年
 
 
 @pytest.fixture(scope="module")
 def world(tmp_path_factory):
     """强者恒强的行情：动量应该走到第二道门，低波动不应该。"""
-    data = synth.write(tmp_path_factory.mktemp("trend"), trend=0.1)
-    schema, base = f"test_{uuid.uuid4().hex[:12]}", os.environ["QUANT_DATABASE_URL"]
-    with store.connect(base) as c:
-        c.execute(f"create schema {schema}")
-    yield Config(
-        database_url=f"{base}{'&' if '?' in base else '?'}options=-csearch_path%3D{schema}",
-        lockbox_start=LOCKBOX, data_dir=data, refdata=data.parent / "refdata.json",
-    )  # fmt: skip
-    with store.connect(base) as c:
-        c.execute(f"drop schema {schema} cascade")
+    with temp_schema() as url:
+        data = synth.write(tmp_path_factory.mktemp("trend"), trend=0.1)
+        yield Config(
+            database_url=url, lockbox_start=LOCKBOX, data_dir=data, refdata=data.parent / "refdata.json",
+        )  # fmt: skip
 
 
 @needs_engine
-@needs_db
 def test_scoring_adds_up_with_dozens_of_coins(world):
     assert ev.train_range(world) == (date(2024, 1, 1), LOCKBOX)  # 起点来自数据，不是写死的 2020
     wasm = grade.compiled(SOURCES["mom-28"]).wasm
     run = ev.backtest(world, wasm, *ev.train_range(world))
     t = run.result["trading"]
     assert run.result["rolling"]["close_outs"] >= 3 and ev.stuck(run.result) == ""
-    assert run.end_ns == np.datetime64(LOCKBOX, "ns").astype("i8") and len(run.daily) == 425
+    assert run.end_ns == np.datetime64(LOCKBOX, "ns").astype("i8") and len(run.daily) == 456
     # 每笔交易的盈亏、资金费加起来就是总账：中途下线强平的、锁箱那天还拿着的都算对了
     e = {k: float(v) for k, v in run.result["equity"].items()}
     assert run.trades.sum() - e["funding"] == pytest.approx(e["final"] - e["initial"], abs=0.01)
@@ -272,7 +264,6 @@ def test_scoring_adds_up_with_dozens_of_coins(world):
 
 
 @needs_engine
-@needs_db
 def test_the_lockbox_covers_only_its_own_days(world):
     """名单里的币可能比别的品种先断，倒着数天数会把训练段算进来。"""
     wasm = grade.compiled(SOURCES["mom-28"]).wasm
@@ -282,15 +273,16 @@ def test_the_lockbox_covers_only_its_own_days(world):
         store.init_schema(conn)
         cand = store.submit(conn, SOURCES["mom-28"], build=lambda s: grade.compiled(s))
         # 假装别的场所的数据还要长一个月
-        got = gates.open_lockbox(world, conn, cand, wasm, date(2025, 5, 25))
+        train = ev.backtest(world, wasm, *ev.train_range(world))
+        rules = ev.rules() | {"lockbox_min_days": 24}
+        got = gates.open_lockbox(world, conn, cand, wasm, train, date(2025, 5, 25), rules)["result"]
         conn.execute("delete from lockbox_opening")
     whole = ev.backtest(world, wasm, date(2024, 1, 1), end)
-    assert got["days"] == (end - LOCKBOX).days == 55
-    assert got["sharpe"] == pytest.approx(ev.sharpe(whole.daily[-55:]))
+    assert got["days"] == (end - LOCKBOX).days == 24
+    assert got["sharpe"] == pytest.approx(ev.sharpe(whole.daily[-24:]))
 
 
 @needs_engine
-@needs_db
 def test_one_command_scores_the_batch_and_leaves_the_lockbox_shut(world, tmp_path):
     out = tmp_path / "table.md"
     text = batch.main(world, ["mom-28", "low-vol"], out)
@@ -305,7 +297,6 @@ def test_one_command_scores_the_batch_and_leaves_the_lockbox_shut(world, tmp_pat
     assert batch.main(world, ["mom-28"], out).splitlines()[-1] == rows["mom-28"]
 
 
-@needs_db
 def test_a_coin_without_data_stops_the_batch(world, tmp_path):
     few = replace(world, refdata=tmp_path / "refdata.json")
     doc = json.loads(world.refdata.read_text())
@@ -323,7 +314,6 @@ def test_removing_the_market_leaves_the_rest():
 
 
 @needs_engine
-@needs_db
 def test_a_fixed_strategy_cannot_probe_when_a_coin_was_listed(world, tmp_path):
     """真的回测程序加 MCP 服务：名单里的币用在普通策略里，报错里没有任何日期，也没有币名。"""
     ids = {i["symbol"]: i["id"] for i in json.loads(world.refdata.read_text())["instruments"]}

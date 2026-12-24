@@ -203,6 +203,25 @@ def test_the_human_sees_why_a_backtest_is_not_to_be_trusted(world):
     assert "实际只有 2025-01-01 到 2026-01-01" in text and "X<U+001B> 缺 9 分钟" in text
 
 
+def test_the_human_sees_how_soon_the_circuit_would_trip(world):
+    """回测里没有交易机的熔断。几天就会被锁住的策略，签的人要在夏普旁边看到这件事。"""
+    c = {"day_loss": 0.03, "drawdown": 0.1, "starts": 63, "median_day": 5, "within_14_days": 0.778, "within_60_days": 1.0, "within_365_days": 1.0}  # fmt: skip
+
+    def shown(detail):
+        world.conn.execute("update gate_result set detail = %s where gate = 2", (json.dumps(detail),))  # fmt: skip
+        world.shown.clear()
+        world.approve()
+        [line] = [s for s in world.shown if s.startswith("熔断：")]
+        return line
+
+    line = shown({"circuit": c})
+    assert "当日亏 3.0% 只许减仓，回撤 10.0% 停机" in line and "63 次里 14 天内被锁住的 78%" in line
+    assert "中位第 5 天" in line
+    assert "中位数在一年以上" in shown({"circuit": c | {"median_day": None}})
+    assert "不满一年" in shown({"circuit": {"day_loss": 0.03, "drawdown": 0.1, "starts": 0}})
+    assert "重跑一次" in shown({})
+
+
 @pytest.mark.parametrize(
     "more, why",
     [

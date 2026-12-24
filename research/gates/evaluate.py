@@ -31,6 +31,7 @@ class Run:
     daily: np.ndarray  # 每天的盈亏 ÷ 初始资金
     trades: np.ndarray  # 每笔交易的盈亏（美元，含手续费，不含资金费）
     end_ns: int  # 实际跑到哪一刻，最后一天的结束
+    equity: dict  # 每分钟的权益：time_ns 和 equity（10^-8 美元）
 
     @property
     def last_day(self) -> int:
@@ -124,7 +125,43 @@ def backtest(cfg: Config, wasm: bytes, start: date, end: date, cost_mult: float 
         trades += trade_pnl(
             (fills["side"] * fills["qty"])[mine], fills["price"][mine] * unit, fills["fee"][mine] / 1e8, last,
         )  # fmt: skip
-    return Run(result, daily, np.array(trades), int(equity["time_ns"][-1]))
+    return Run(result, daily, np.array(trades), int(equity["time_ns"][-1]), equity)
+
+
+def circuit_days(run: Run, limits: dict) -> list[float]:
+    """每月 1 号 UTC 零点拿初始资金上线一次，第几天会被交易机的熔断锁住；一年里没碰到是 inf。
+
+    规则和 libs/risk 的 realtime.cpp 一样：比当天第一个权益跌了 day_loss，或者比上线以来的最高点跌了 drawdown，
+    刚好等于也算。仓位按初始资金定，哪天上线都不影响每分钟赚赔多少钱，所以上线后的权益就是本金加上从那天起的盈亏。
+    """
+    t, equity = run.equity["time_ns"], run.equity["equity"]
+    moved = np.flatnonzero(np.diff(equity))
+    if not len(moved):
+        return []
+    capital = float(run.result["equity"]["initial"]) * 1e8
+    # 从开始交易的下个月起。后面不满一年的月份不算，否则「没碰到」可能只是还没来得及碰到
+    ends = (t[moved[0]], run.end_ns - YEAR_DAYS * DAY_NS)
+    after, end = (np.datetime64(int(x), "ns").astype("datetime64[M]") + np.timedelta64(1, "M") for x in ends)  # fmt: skip
+    out = []
+    for start in np.arange(after, end).astype("datetime64[ns]").astype("i8"):
+        a, b = np.searchsorted(t, [start, start + YEAR_DAYS * DAY_NS])
+        own = capital + (equity[a:b] - equity[a])
+        day = (t[a:b] - start) // DAY_NS
+        opened, peak = own[np.searchsorted(day, day)], np.maximum.accumulate(own)
+        hit = (opened - own >= limits["day_loss"] * opened) | (peak - own >= limits["drawdown"] * peak)  # fmt: skip
+        out.append(float(day[hit.argmax()] + 1) if hit.any() else np.inf)
+    return out
+
+
+def circuit(run: Run, limits: dict) -> dict:
+    """上线多久会被交易机的熔断锁住。回测里没有熔断，所以要告诉批准的人；只算和展示，不影响过不过门。"""
+    days = sorted(circuit_days(run, limits))
+    out = {"day_loss": limits["day_loss"], "drawdown": limits["drawdown"], "starts": len(days)}
+    if not days:
+        return out
+    middle = days[(len(days) - 1) // 2]
+    within = {f"within_{n}_days": round(float(np.mean(np.array(days) <= n)), 3) for n in (14, 60, YEAR_DAYS)}  # fmt: skip
+    return out | {"median_day": None if middle == np.inf else int(middle)} | within
 
 
 @dataclass
@@ -155,11 +192,14 @@ def grade_run(run: Run, source: str, r: dict) -> Evaluation:
     fills = run.result["trading"]["maker_fills"] + run.result["trading"]["taker_fills"]
     if why := stuck(run.result):
         return Evaluation(0.0, reason=why)
-    if len(run.daily) < r["min_days"]:
-        return Evaluation(0.0, reason=f"只有 {len(run.daily)} 天的数据，至少要 {r['min_days']} 天")
     if fills < r["min_fills"]:
         return Evaluation(0.0, reason=f"只成交了 {fills} 笔，至少要 {r['min_fills']} 笔")
-    live = run.daily[np.flatnonzero(run.daily)[0] :]  # 攒 K 线的那段没有仓位，不参加分段
+    # 攒 K 线的那段没有仓位，不参加打分，也不能算进天数：否则把 warmup_bars 写得很大，就能只在末尾一小段上被打分
+    live = run.daily[np.cumsum(run.daily != 0) > 0]
+    if len(live) < r["min_days"]:
+        return Evaluation(
+            0.0, reason=f"真正开始交易以后只有 {len(live)} 天，至少要 {r['min_days']} 天"
+        )
     base = float(np.quantile(rolling_sharpe(live, len(live) // r["folds"]), 0.25))
     volatility = float(run.daily.std(ddof=1) * np.sqrt(YEAR_DAYS))
     # 每笔再多付这么多成本，夏普会少多少。换手越高扣得越多。
@@ -172,7 +212,7 @@ def grade_run(run: Run, source: str, r: dict) -> Evaluation:
             "lower_quartile": round(base, 3),
             "folds": [round(sharpe(x), 3) for x in np.array_split(live, r["folds"])], "turnover_penalty": round(turnover, 3), "params": knobs,
             "sharpe": round(run.sharpe, 3), "total_return": run.total,
-            "max_drawdown": run.result["metrics"]["max_drawdown"], "fills": fills, "days": len(run.daily),
+            "max_drawdown": run.result["metrics"]["max_drawdown"], "fills": fills, "days": len(live),
         },
     )  # fmt: skip
 
