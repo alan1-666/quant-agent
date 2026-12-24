@@ -98,9 +98,9 @@ private:
         std::int64_t bid = 0, ask = 0, bbo_ns = 0;
         std::int64_t mark = 0, mark_ns = 0;
         std::int64_t snap_position = 0, liq_price = 0; // 上一次快照里的
-        std::int64_t last_activity_ns = 0;             // 最近一次发单或收到回报
-        // 上一次快照差了多少，还没确认。中间又发过单就清掉。确认过的差额在 Oms::venue_diff
-        std::int64_t suspect_diff = 0;
+        bool moved = false;                            // 最近一次要快照之后又收到过成交
+        // 快照差了多少，还没确认；从什么时候开始差这么多的。确认过的差额在 Oms::venue_diff
+        std::int64_t suspect_diff = 0, suspect_ns = 0;
         bool ready() const { return bid > 0 && ask > 0 && mark > 0; }
     };
     // 这两个每分钟、每次对账都要用，所以不用 optional：清空以后内存留着，下一次不再分配。

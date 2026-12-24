@@ -163,6 +163,7 @@ private:
         std::int64_t next_try_ns = 0; // 在这之前不发新单
         bool flattening = false;      // 这次熔断平仓的目标已经设好了
         int rejects = 0;              // 连续被事前风控拒了几次
+        int venue_rejects = 0;        // 连续被交易所拒了几次，越多歇得越久
         bool paused = false;          // 被拒太多次，等目标数量变了再试
         core::MdStatus::State md{};
         std::optional<Live> live;

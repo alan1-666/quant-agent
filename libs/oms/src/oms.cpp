@@ -12,6 +12,16 @@ using namespace core;
 using risk::CircuitState;
 using MdState = MdStatus::State;
 
+namespace {
+// 实盘里一个品种连着被交易所拒，多半是仓位已经被别人平掉了，再发也是被拒；而一直有单在途，
+// 对账就没法比，永远发现不了。所以越被拒越慢：第几张被拒，就歇它在路上那段时间的几倍再试。
+// 单子一张张排队发，品种一多，光排队就要好几秒，这样歇才总有一段时间没有单在途。
+// 连着这么多张以后，固定歇这么久。它比快照的超时（AccountConfig::step_timeout_ns）长，
+// 被拒时要的那份来得及在下一张之前回来。
+constexpr int kVenueRejectsInARow = 10;
+constexpr std::int64_t kVenueRejectPauseNs = 15'000'000'000;
+} // namespace
+
 Oms::Oms(std::span<const Instrument> instruments, Config config, risk::Circuits* circuits,
          risk::OrderWindow* venue_orders)
     : config_(std::move(config)), shared_circuits_(circuits), own_orders_(config_.rate_window_ns),
@@ -329,6 +339,8 @@ void Oms::apply(Leg& l, Event e, std::int64_t now_ns, std::vector<Command>& out)
     }
     l.live->state = *to;
     l.live->last_event_ns = now_ns;
+    if (e != Event::Reject)
+        l.venue_rejects = 0;
     if (!is_terminal(*to))
         return;
 
@@ -336,7 +348,14 @@ void Oms::apply(Leg& l, Event e, std::int64_t now_ns, std::vector<Command>& out)
     l.live.reset();
     if (*to == State::Rejected) {
         ++counters_.venue_rejects;
-        l.next_try_ns = now_ns + 1; // 至少等到下一个事件再试，避免在同一时刻反复被拒
+        // 至少等到下一个事件再试，避免在同一时刻反复被拒
+        std::int64_t pause = 1;
+        if (live())
+            pause = l.venue_rejects >= kVenueRejectsInARow
+                        ? kVenueRejectPauseNs
+                        : std::clamp(l.venue_rejects * (now_ns - done.placed_ns), pause,
+                                     kVenueRejectPauseNs);
+        l.next_try_ns = now_ns + pause;
     } else if (*to == State::Canceled && done.order.kind == OrderKind::Ioc &&
                (l.executing || !live())) {
         // 吃单没吃到（价格跑出保护价），过一会儿再试。executing 是假的，说明它结束之前主意就变了
@@ -360,6 +379,8 @@ void Oms::on_report(const ExecReport& r, std::int64_t now_ns, std::vector<Comman
     case OrderStatus::Rejected:
         if (r.reason == RejectReason::UnknownOrder)
             return; // 撤单被拒：单子已经不在了，成交或撤销的回报会另外到
+        if (r.reason != RejectReason::WouldCross) // 这是盘口动得快，不算
+            ++l->venue_rejects;
         return apply(*l, Event::Reject, now_ns, out);
     case OrderStatus::Canceled:
         return apply(*l, Event::CancelAck, now_ns, out);
@@ -409,6 +430,7 @@ void Oms::adopt(std::uint32_t id, std::int64_t position) {
     l->target_qty = 0;
     l->has_target = l->executing = false;
     l->next_try_ns = 0;
+    l->venue_rejects = 0;
 }
 
 void Oms::on_timer(std::int64_t now_ns, std::vector<Command>& out) {
