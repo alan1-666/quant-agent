@@ -17,7 +17,8 @@ namespace quant::trader {
 
 using LiveAccount = app::AccountOptions; // options 是配置里这个账户的 gateway 字段，原样
 
-// 配置里这个场所的实盘账户。
+// 配置里这个场所的实盘账户。启动和 --check 都从这里过，所以顺便查：跑过模拟盘的不能改成实盘，
+// 实盘还没平完下线的不能改成模拟。不对就抛 std::invalid_argument。
 std::vector<LiveAccount> live_accounts(const Config& config, core::Venue venue);
 
 // settings.gateway 是种类：fake、binance、hyperliquid、uniswap_v3，要和场所对得上。

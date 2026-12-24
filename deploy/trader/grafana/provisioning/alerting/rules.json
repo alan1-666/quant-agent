@@ -842,7 +842,7 @@
           "labels": {"from": "trader", "severity": "ticket"},
           "annotations": {
             "summary": "{{ $labels.scope }} 最近 10 分钟有 {{ $labels.kind }}。",
-            "action": "详情在 journalctl -u quant-trader 里搜这个名字。原因写在那一行的 why 里。trapped 策略崩了、一次跑得太久，或者给 instruments 里没有的品种设了目标；rejected 没有加载：签名、哈希、清单不对，加载要跑太久，或者配置里的 instruments、history_minutes 不够它用；orphan_account 停机期间策略被删，正在平掉；leftover_position 剩下的零头平不掉；funding_missed 停机时错过了资金费；funding_late、bar_* 行情晚到或缺了；short_history 补回来的历史缺了一段，不够它预热：攒够之前策略不会被调用，账户一直只许减仓，手里的仓位没有策略管；foreign_fill 有人在这个账户上手工买卖了配置之外的币；paper_not_reset 换策略时留着平不掉的零头，模拟账户的钱没有重置，和同期回测会对不上。"
+            "action": "详情在 journalctl -u quant-trader 里搜这个名字。原因写在那一行的 why 里。trapped 策略崩了、一次跑得太久，或者给 instruments 里没有的品种设了目标；rejected 没有加载：签名、哈希、清单不对，加载要跑太久，或者配置里的 instruments、history_minutes 不够它用；orphan_account 上次还在用的账户，按现在的配置建不出来（多半是从 trader.json 里删掉了），没有人管它，手里可能有仓位：把配置改回去再部署，等它平完下线再删；leftover_position 剩下的零头平不掉；funding_missed 停机时错过了资金费；funding_late、bar_* 行情晚到或缺了；short_history 补回来的历史缺了一段，不够它预热：攒够之前策略不会被调用，账户一直只许减仓，手里的仓位没有策略管；foreign_fill 有人在这个账户上手工买卖了配置之外的币；paper_not_reset 换策略时留着平不掉的零头，模拟账户的钱没有重置，和同期回测会对不上。"
           },
           "data": [
             {

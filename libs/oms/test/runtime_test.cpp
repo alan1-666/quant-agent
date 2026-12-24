@@ -1714,6 +1714,25 @@ TEST(Offline, UnloadedBeforeTheSnapshotStillWaitsForIt) {
     EXPECT_TRUE(r.desk.accounts().empty());
 }
 
+// 配置里漏写了一个品种：它的仓位还在账户里，网关只能用别的编号报上来，我们平不掉。
+// 这时说「已经下线」，名单上就没有这个账户了，仓位从此没人管。
+TEST(Offline, APositionWeCannotNameKeepsTheAccount) {
+    Rig r;
+    r.boot({{0, 499'900'000}});
+    r.desk.on(
+        StrategyStatus{.ts = r.now, .strategy_id = 7, .state = StrategyStatus::State::Unloaded},
+        r.out);
+    r.tick(100 * kMs);
+    ASSERT_EQ(r.desk.accounts().size(), 1u);
+    EXPECT_TRUE(r.desk.take_unloaded().empty());
+    r.sync({{0, 499'900'000}});
+    ASSERT_EQ(r.desk.accounts().size(), 1u);
+    EXPECT_TRUE(r.desk.circuits().tripped(Scope::Account, 3, Reason::ReconcileDiff)); // 停着告警
+    r.sync({}); // 人在交易所平掉了
+    EXPECT_TRUE(r.desk.accounts().empty());
+    EXPECT_EQ(r.desk.take_unloaded().size(), 1u);
+}
+
 // 场所正断着的时候加进来：不能以为撤单已经送到了。行情也要补给它，不然要等下一条才能下单。
 TEST(Offline, AnAccountAddedLaterKnowsWhatHappenedBefore) {
     Desk d({});

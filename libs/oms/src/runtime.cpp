@@ -225,7 +225,9 @@ void AccountRuntime::set_offline(bool& flag, bool on) {
 }
 
 bool AccountRuntime::retired() const {
-    if (!retiring_ || phase_ == Phase::Reconciling)
+    // 认不出的仓位平不掉，也不能当成没有：下线等于把账户从名单上划掉，以后没人再管它。
+    // 留着，对账会停机告警，等人把品种加回配置，或者去交易所平掉
+    if (!retiring_ || phase_ == Phase::Reconciling || foreign_position_ != 0)
         return false;
     return std::all_of(books_.begin(), books_.end(), [&](const Book& b) {
         std::int64_t held = std::llabs(oms_.venue_position(b.info.id));

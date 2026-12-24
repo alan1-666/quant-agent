@@ -64,6 +64,7 @@ chown quant-trader:quant-trader /etc/quant/db_tunnel_key && chmod 600 /etc/quant
 9. 照 `deploy/trader/trader.example.json` 写 `/etc/quant/trader.json`。样例里只有一个模拟账户，不需要任何 Key，也不需要守护进程。模拟账户有多少钱不写在这里，按策略清单上的 `capital` 来。两个字段要想清楚：
    - `history_minutes`：启动时补多长的历史给策略预热，样例是 288000，200 天。策略声明的预热根数（`warmup_bars`）不够补，会拒绝加载。但是有的策略预热完还要在自己的代码里再攒一段，那段它没有声明，查不出来：现有的 trend-cool 声明 81 天，实际满 176 天才有第一笔成交。所以要按「声明的预热加上自己攒的」留。每次重启都从头补，币安两个品种 200 天要 100 到 124 秒，品种多了按比例变长；补完之前策略不开口，账户只许减仓。加 Hyperliquid 的话，在那个场所里另写一个 `"history_minutes": 4900`：交易所只留最近 5000 分钟，沿用 200 天 `--check` 就过不了。这么短，日线策略在那里会被直接拒绝。
    - `venues[].instruments`：这台机器在这个场所上要交易的品种编号，和品种表里的对应。网关只看这几个，品种表里别的品种不看也不核对。策略要的品种不在里面就加载不了。
+   - 以后要去掉一个品种、删掉一个账户、把实盘账户改成模拟，都要先让用它的策略平仓下线（见「日常操作」的「彻底下线一个策略」），等账户从 `state/loaded.json` 里消失再改。没平完就改，`--check` 会拒绝，部署不会动手。
 10. 推到 main，等 cpp 流水线通过，然后在自己电脑上 `deploy/trader/deploy.sh T`。
 11. 【你】在 Grafana「告警 → 联系点」里把 page 和 ticket 各测一次：一条响铃，一条不响。
 12. 研究机上 `python -m research.gates start-paper …` 放一个策略进模拟盘（预热比交易进程启动时补的历史还长的，它当场拒绝，不会用掉只有一次的部署机会），一两分钟后 `deploy/qctl.sh --host T status` 能看到它。
@@ -73,7 +74,7 @@ chown quant-trader:quant-trader /etc/quant/db_tunnel_key && chmod 600 /etc/quant
 
 14. 【你】在交易所建两套 Key：一套给 trader，一套给守护进程。只给交易权限，不给提币，绑这台机器的 IP。
 15. 【你】把 Key 写进 `/etc/quant/secrets/` 下的文件，格式见 `apps/common/venue_config.hpp`。trader 的归 `quant-trader`，守护的归 `quant-guard`，权限都是 600。不要发给我，也不要贴进对话。
-16. 照 `config/guard.example.json` 写 `/etc/quant/guard.json`。在 `trader.json` 里另加一个 `live` 账户，用新的编号，两个文件写一样的（样例里是 7、8、9，写法见 `config/trader.live.example.json`），`public_keys` 写上你的公钥。原来的模拟账户（101）留着，不要改成 `live`：实盘降级以后要回到它上面，批准时也不收模拟账户的编号。改了的话 trader 会拒绝启动：模拟盘的策略会被装到真账户上，把里面原有的单撤掉、仓平掉。
+16. 照 `config/guard.example.json` 写 `/etc/quant/guard.json`。在 `trader.json` 里另加一个 `live` 账户，用新的编号，两个文件写一样的（样例里是 7、8、9，写法见 `config/trader.live.example.json`），`public_keys` 写上你的公钥。原来的模拟账户（101）留着，不要改成 `live`：实盘降级以后要回到它上面，批准时也不收模拟账户的编号。改了的话 trader 会拒绝启动：模拟盘的策略会被装到真账户上，把里面原有的单撤掉、仓平掉。反过来，实盘账户还没下线就改成 `paper` 也会拒绝：真仓位还在交易所，接管的却是一个空的模拟账户。
 17. 【你】在自己电脑上 `python -m research.approval approve 候选 --stage LIVE_SMALL --account 7 …` 签字批准。私钥只在你这里。它要在本地重跑登记库里最近一次回测来核对，而进化循环和晋级门都不往那张表里记：循环产出的候选，先让 agent 对它跑一次 `start_backtest`，不然会说「登记库里没有这个候选跑完的回测」。
 18. 再部署一次。每个实盘账户都要在 `guard.json` 里，而且两边写的是同一个：场所、网络、主账户、子账户，还有守护叫停 trader 用的端口，差一样就拒绝部署，并说出是哪一样。币安和 Uniswap 是哪个账户只写在凭证里，比不出来，所以换完之后还要求守护查到的权益大于 0。
 
