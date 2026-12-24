@@ -45,11 +45,12 @@ std::string check(const Config& config, std::int64_t now) {
     for (const VenueSettings& v : config.venues) {
         const std::string name(core::to_string(v.venue));
         const auto market = config.market_of(v, now);
-        std::vector<std::uint32_t> paper; // 只查已经有存盘的：没有的，构造时会新建一份
+        // 只查已经有存盘的：没有的，构造时会新建一份。只看读不读得懂，不管是哪个策略的
+        std::map<std::uint32_t, std::uint32_t> paper;
         for (const auto& [id, a] : config.accounts)
             if (a.venue == v.venue && a.mode == approval::Mode::Paper &&
                 fs::exists(PaperGateway::path_of(config.state_dir, id)))
-                paper.push_back(id);
+                paper[id] = 0;
         try {
             check_gateway(v, market, live_accounts(config, v.venue));
             Events ignored;
@@ -85,7 +86,8 @@ std::string check(const Config& config, std::int64_t now) {
             if (m.issued_at_ns == 0) // 没签名的先试编，和 trader 加载时一样
                 if (const auto why = TrialCompile(config.program, m.wasm).wait(); !why.empty())
                     throw std::invalid_argument(why);
-            confirm(config, spec, backtest::StrategyHost(m.wasm, config.refdata));
+            confirm(config, spec,
+                    backtest::StrategyHost(m.wasm, config.refdata, limits_for(m.issued_at_ns)));
             if (const auto [it, first] = owner.emplace(m.account_id, m.strategy_id); !first)
                 throw std::invalid_argument("账户 " + to_string(m.account_id) + " 已经被策略 " +
                                             to_string(it->second) + " 占用");

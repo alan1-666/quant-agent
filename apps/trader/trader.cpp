@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <chrono>
+#include <cstdint>
 #include <filesystem>
 #include <map>
 #include <optional>
@@ -13,6 +14,7 @@
 #include <system_error>
 #include <type_traits>
 #include <variant>
+#include <vector>
 
 #include <fcntl.h>
 #include <sys/file.h>
@@ -37,7 +39,8 @@ struct Trader::Venue final : venues::EventSink {
     int cpu = -1;
     Clock clock;
     std::unique_ptr<PaperGateway> gateway;
-    Queue<Stamped, kMarketQueue> to_core{"io→core"}, to_strategy{"io→strategy"};
+    Queue<Stamped, kMarketQueue> to_core{"io→core"};
+    Inbox<Stamped> to_strategy;
     Queue<Msg, kMarketQueue> to_recorder{"io→recorder"};
     byte_ring raw{std::size_t{1} << 24};
     std::atomic<std::uint64_t> raw_dropped{0};
@@ -111,10 +114,12 @@ Trader::Trader(Config config, Clock clock, Factory factory)
             live_ids.insert(a.account_id);
             log("main", "账户 " + std::to_string(a.account_id) + " 是实盘，会真的下单");
         }
-        std::vector<std::uint32_t> paper;
+        std::map<std::uint32_t, std::uint32_t> paper; // 账户 → 最近在用它的策略
         for (const auto& [id, a] : config_.accounts)
-            if (a.venue == settings.venue && a.mode == approval::Mode::Paper)
-                paper.push_back(id);
+            if (a.venue == settings.venue && a.mode == approval::Mode::Paper) {
+                const auto last = saved_.accounts.find(id);
+                paper[id] = last == saved_.accounts.end() ? 0 : last->second.strategy_id;
+            }
         auto instruments = market.instruments;
         auto inner = factory(settings, std::move(market), live, clock_);
         // 不管有没有模拟账户都包一层：没有实盘账户时，命令没有路能走到真网关
@@ -129,7 +134,7 @@ Trader::Trader(Config config, Clock clock, Factory factory)
     recorder_ =
         std::make_unique<Recorder>(config_.record_dir, build_, config_.min_free_bytes, events_);
     strategies_ = std::make_unique<Strategies>(
-        config_, events_, saved_.disabled,
+        config_, boot_ns_, events_, saved_.disabled,
         [this](const FromStrategy& m) {
             // 断线很久以后补跑，策略一口气能给出几万个目标
             if (!strategy_to_core_.push_waiting(m, stop_core_))
@@ -217,19 +222,23 @@ void Trader::stop() {
 
 void Trader::run_strategy() {
     Idle idle(config_.idle);
+    std::vector<Stamped> batch;
     while (!stop_strategy_) {
         const std::int64_t now = clock_();
         bool worked = false;
-        Stamped m;
         for (auto& v : venues_)
-            for (int i = 0; i < 1024 && v->to_strategy.try_pop(m); ++i) {
-                strategies_->on_market(m, now);
+            if (v->to_strategy.take(batch)) {
+                for (const Stamped& m : batch)
+                    strategies_->on_market(m, now);
                 worked = true;
             }
         for (Msg c; core_to_strategy_.try_pop(c); worked = true)
             strategies_->on_core(c);
-        for (AdminCmd c; admin_to_strategy_.try_pop(c); worked = true)
+        // 一轮只处理一条：启用一个策略要编译、加载一遍，最多两秒多，几条连着做，别的就全停了
+        if (AdminCmd c; admin_to_strategy_.try_pop(c)) {
             strategies_->on_admin(c, now);
+            worked = true;
+        }
         worked |= strategies_->step(now);
         strategy_beat_.mono = mono_now_ns();
         if (worked) {
@@ -583,7 +592,7 @@ void Trader::write_metrics(std::string& out) const {
         for (const auto& v : venues_) {
             const std::string venue(to_string(v->id));
             line("io-" + venue, "core", v->to_core.depth(), v->to_core.dropped());
-            line("io-" + venue, "strategy", v->to_strategy.depth(), v->to_strategy.dropped());
+            line("io-" + venue, "strategy", v->to_strategy.depth(), std::uint64_t{0}); // 不限长
             line("io-" + venue, "recorder", v->to_recorder.depth(), v->to_recorder.dropped());
             line("io-" + venue, "recorder_raw", std::uint64_t{0}, v->raw_dropped.load());
         }

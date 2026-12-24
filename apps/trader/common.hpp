@@ -94,6 +94,34 @@ private:
     alignas(core::kCacheLine) std::atomic<std::uint64_t> popped_{0};
 };
 
+// 不限长的队列，网关发给策略线程的走它。启动时网关一口气能补进来二十几万根线，而策略线程可能正在
+// 编译模块、正在跑一个慢的策略，几秒钟不来取。这不是卡死，定长的却会满，满了就退出，重启又从头补。
+// 这条路上平时一秒最多几十条，用锁不碍事。真卡死了有看门狗。
+template <class T> class Inbox {
+public:
+    void push(const T& v) {
+        std::lock_guard lock(m_);
+        items_.push_back(v);
+        depth_.store(items_.size(), std::memory_order_release);
+    }
+    // 攒下的全部拿走，放进 out，盖掉里面原来的。一条都没有就返回 false。
+    bool take(std::vector<T>& out) {
+        if (depth() == 0) // 空转时不去碰锁
+            return false;
+        out.clear();
+        std::lock_guard lock(m_);
+        out.swap(items_);
+        depth_.store(0, std::memory_order_release);
+        return true;
+    }
+    std::uint64_t depth() const { return depth_.load(std::memory_order_acquire); }
+
+private:
+    std::mutex m_;
+    std::vector<T> items_;
+    std::atomic<std::uint64_t> depth_{0};
+};
+
 // 每个线程报一次活。mono 给看门狗；idle_at 是「看过一遍，什么都没有」时的时钟，测试靠它等处理完。
 struct alignas(core::kCacheLine) Heartbeat {
     std::atomic<std::int64_t> mono{0};

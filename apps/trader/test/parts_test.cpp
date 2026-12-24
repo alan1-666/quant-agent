@@ -6,6 +6,7 @@
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
+#include <map>
 #include <set>
 #include <string_view>
 #include <sys/socket.h>
@@ -459,8 +460,8 @@ struct Paper : ::testing::Test, venues::EventSink {
         gw.reset();
         gw = std::make_unique<PaperGateway>(
             std::make_unique<StubGateway>(&feed, &inner), std::move(instruments),
-            std::vector<std::uint32_t>{101}, std::set<std::uint32_t>{7}, dir.string(),
-            [this] { return now; }, told);
+            std::map<std::uint32_t, std::uint32_t>{{101, 0}}, std::set<std::uint32_t>{7},
+            dir.string(), [this] { return now; }, told);
         gw->start(*this);
         gw->assign(101, 3, 10'000 * kMoneyOne); // 每次启动都会说一遍，同一个策略接着用
         told.take();
@@ -778,8 +779,8 @@ TEST_F(Paper, OnlyListedLiveAccountsReachTheVenue) {
     send(GatewayCmd::Kind::New, o, 7);
     EXPECT_EQ(inner.size(), 1u);
     EXPECT_THROW(PaperGateway(
-                     std::make_unique<StubGateway>(&feed, &inner), {perp()}, {7}, {7}, dir.string(),
-                     [] { return kNoon; }, told),
+                     std::make_unique<StubGateway>(&feed, &inner), {perp()}, {{7, 0}}, {7},
+                     dir.string(), [] { return kNoon; }, told),
                  std::invalid_argument); // 同一个账户不能既是模拟又是实盘
 }
 
@@ -794,7 +795,7 @@ TEST(TraderStrategies, BarsOutOfOrderAreRefusedAndReported) {
     {
         std::vector<Msg> sent;
         Strategies s(
-            c, events, {},
+            c, *w.now, events, {},
             [&](const FromStrategy& m) {
                 delete m.spec;
                 sent.push_back(m.msg);
@@ -829,6 +830,59 @@ TEST(TraderStrategies, BarsOutOfOrderAreRefusedAndReported) {
         EXPECT_EQ(calls[k].head.now_ns, calls[k - 1].head.now_ns + kMinuteNs);
 }
 
+// 没有签名的模块要限时，有签名的不限：限时看的是钟，机器顿一下不该停掉一个实盘策略。
+TEST(TraderStrategies, OnlyUnsignedModulesAreTimed) {
+    EXPECT_GT(limits_for(0).wall_ms, 0u);
+    EXPECT_LE(limits_for(0).wall_ms, 500u);
+    EXPECT_EQ(limits_for(kNoon).wall_ms, 0u);
+}
+
+// 新的一根线来了：有签名的先算，没有签名的一轮只算一个。它们一次调用能占半秒，几个排在前面的话，
+// 实盘就不止晚半秒了。
+TEST(TraderStrategies, SignedStrategiesGoFirstAndUnsignedOnesTakeTurns) {
+    World w;
+    w.go_live(1);
+    w.config["accounts"].push_back(
+        {{"account_id", 103}, {"venue", "binance_um"}, {"mode", "paper"}});
+    w.strategy(3, 101, constant_strategy(0.1));
+    w.strategy(4, 103, constant_strategy(0.1));
+    w.strategy(5, 102, constant_strategy(0.1), {1}, true, kNoon + kDay);
+    const Config c = w.load();
+    Events events;
+    std::vector<std::uint32_t> sent; // 每个目标是哪个策略给的
+    Strategies s(
+        c, *w.now, events, {},
+        [&](const FromStrategy& m) {
+            delete m.spec;
+            if (auto* t = std::get_if<TargetWeight>(&m.msg))
+                sent.push_back(t->strategy_id);
+        },
+        [] {});
+    auto drain = [&] {
+        while (s.step(*w.now)) {
+        }
+    };
+    drain(); // 装上
+    auto feed = [&](std::int64_t open) {
+        s.on_market({.msg = FakeGateway::bar(c.refdata.at(0), open), .mono_ns = 0}, *w.now);
+    };
+    feed(kNoon - kMinuteNs);
+    drain(); // 预热
+    EXPECT_TRUE(sent.empty());
+    for (int k = 0; k < 2; ++k) {
+        *w.now += kMinuteNs;
+        feed(*w.now - kMinuteNs);
+        sent.clear();
+        s.step(*w.now);
+        EXPECT_EQ(sent, std::vector<std::uint32_t>{5});
+        s.step(*w.now);
+        ASSERT_EQ(sent.size(), 2u);
+        s.step(*w.now);
+        ASSERT_EQ(sent.size(), 3u);
+        EXPECT_EQ(sent[1] + sent[2], 7u); // 3 和 4 各一次
+    }
+}
+
 // 一个每次调用都把指令数额度快用满的模块，预热要跑很久。别的策略不能等它跑完。
 TEST(TraderStrategies, ASlowWarmUpDoesNotStarveTheOthers) {
     World w;
@@ -838,7 +892,7 @@ TEST(TraderStrategies, ASlowWarmUpDoesNotStarveTheOthers) {
     Events events;
     std::vector<std::uint32_t> sent; // 每个目标是哪个策略给的
     Strategies s(
-        c, events, {},
+        c, *w.now, events, {},
         [&](const FromStrategy& m) {
             delete m.spec;
             if (auto* t = std::get_if<TargetWeight>(&m.msg))
@@ -850,10 +904,12 @@ TEST(TraderStrategies, ASlowWarmUpDoesNotStarveTheOthers) {
     const Instrument& i = c.refdata.at(0);
     for (std::int64_t t = kNoon - 60 * kMinuteNs; t < kNoon; t += kMinuteNs)
         s.on_market({.msg = FakeGateway::bar(i, t), .mono_ns = 0}, *w.now);
-    s.step(*w.now); // 都开始预热。慢的那个还没跑完
+    for (int k = 0; k < 2; ++k)
+        s.step(*w.now); // 各轮到一次，都开始预热。慢的那个还没跑完
     *w.now = kNoon + kMinuteNs;
     s.on_market({.msg = FakeGateway::bar(i, kNoon), .mono_ns = 0}, *w.now);
-    s.step(*w.now);
+    for (int k = 0; k < 2; ++k)
+        s.step(*w.now);
     EXPECT_EQ(sent, std::vector<std::uint32_t>{4});
     while (s.step(*w.now)) {
     }

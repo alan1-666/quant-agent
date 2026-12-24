@@ -9,6 +9,7 @@
 #include <stdexcept>
 #include <thread>
 #include <utility>
+#include <vector>
 
 #include "quant/core/clock.hpp"
 #include "quant/wasm/strategy_module.hpp"
@@ -24,9 +25,11 @@ constexpr const char* kThread = "strategy";
 constexpr std::int64_t kHistoryWaitNs = 120 * kSecondNs; // 补的线最多等这么久
 // 结算的费率最多等这么久。要小于一分钟：1 分钟线的策略，目标再晚核心线程就不收了
 constexpr std::int64_t kFundingWaitNs = 45 * kSecondNs;
-// 一个策略一次最多连着跑这么久，然后轮到别的。预热要跑几万到几十万次，一个存心把指令数额度用满的
-// 模块能跑几个小时，这期间实盘策略收不到线，队列也会撑满
+// 一个策略连着跑了这么久，就轮到别的。预热要调用几十万次，不轮流的话，别的策略这期间都收不到线
 constexpr std::int64_t kTurnNs = kSecondNs / 20;
+// 没有签名的模块，加载一次、调用一次各自最多占这么久。正常的策略一次几微秒；老老实实把指令数额度
+// 用满，M5 上要 0.08 秒，慢几倍的机器也够。加上编译最多的 2 秒，还不到看门狗要的 5 秒
+constexpr std::uint32_t kCallMs = 500;
 
 std::string scope_of(std::uint32_t strategy) {
     return scope_name(AdminCmd::Scope::Strategy, strategy);
@@ -85,6 +88,10 @@ void confirm(const Config& config, AccountSpec& spec, const backtest::StrategyHo
                                     std::to_string(venue.history_minutes));
 }
 
+wasm::Limits limits_for(std::int64_t issued_at_ns) {
+    return {.wall_ms = issued_at_ns > 0 ? 0 : kCallMs};
+}
+
 std::vector<AccountSpec> load_orphans(const std::string& state_dir) {
     const std::string path = loaded_path(state_dir);
     std::vector<AccountSpec> out;
@@ -100,10 +107,11 @@ std::vector<AccountSpec> load_orphans(const std::string& state_dir) {
     return out;
 }
 
-Strategies::Strategies(const Config& config, Events& events, std::set<std::uint32_t> disabled,
-                       Send send, std::function<void()> alive)
-    : config_(config), events_(events), policy_(policy_of(config)), disabled_(std::move(disabled)),
-      send_(std::move(send)), alive_(std::move(alive)), orphans_(load_orphans(config_.state_dir)) {
+Strategies::Strategies(const Config& config, std::int64_t boot_ns, Events& events,
+                       std::set<std::uint32_t> disabled, Send send, std::function<void()> alive)
+    : config_(config), boot_ns_(boot_ns), events_(events), policy_(policy_of(config)),
+      disabled_(std::move(disabled)), send_(std::move(send)), alive_(std::move(alive)),
+      orphans_(load_orphans(config_.state_dir)) {
     std::filesystem::create_directories(config_.state_dir + "/inputs");
 }
 
@@ -378,7 +386,8 @@ void Strategies::retire(Instance& s, std::int64_t now, const std::string& why) {
 // ---- 模块的一生 ----
 
 void Strategies::load_module(Instance& s) const {
-    s.host = std::make_unique<backtest::StrategyHost>(s.wasm, config_.refdata);
+    s.host = std::make_unique<backtest::StrategyHost>(s.wasm, config_.refdata,
+                                                      limits_for(s.issued_at_ns));
     confirm(config_, s.spec, *s.host);
     const auto& traded = config_.venue_of(s.spec.account_id).instruments;
     s.feeds = s.host->instruments();
@@ -389,9 +398,12 @@ void Strategies::load_module(Instance& s) const {
 
 // 核对过了才开输入日志：装不上的不留文件。
 void Strategies::open_module(Instance& s, std::int64_t now) {
-    // 同一个策略、同一个 .wasm 接着写一个文件，每次打开自动写一条重启标记
+    // 每次启动一个文件，和 core-<启动时刻>.rec 对得上；这次启动里停用又启用的，接着写同一个。
+    // 不能一直写一个：打开时要从头核对，而每次重启都要重新预热、再写几十 MB 到一 GB，次数多了，
+    // 光核对就超过看门狗的时限，进程再也起不来。一直在写的文件，清理程序也不会删
     s.log = std::make_unique<wasm::InputLogWriter>(config_.state_dir + "/inputs/" + s.name + "-" +
-                                                       s.sha256.substr(0, 12) + ".log",
+                                                       s.sha256.substr(0, 12) + "-" +
+                                                       std::to_string(boot_ns_) + ".log",
                                                    s.spec.strategy_id, s.wasm);
     s.host->set_input_log(s.log.get());
     s.created_ns = now;
@@ -525,14 +537,32 @@ bool Strategies::step(std::int64_t now) {
         worked = true;
     }
     // 没有新的线时也要看一眼：在等的那根可能等够时间了
-    for (auto& [id, s] : running_) {
-        const std::int64_t until = mono_now_ns() + kTurnNs;
-        while (s.state == State::Running && mono_now_ns() < until && pump(s, now))
-            worked = true; // 时间到了还没跑完，下一轮接着
-        if (s.state == State::Running && s.owed_since_ns > 0 && now - s.cursor_ns < 2 * kMinuteNs)
-            caught_up(s, now);
+    bool ran = false;
+    for (auto& [id, s] : running_)
+        if (s.issued_at_ns > 0)
+            ran |= turn(s, now);
+    // 没有签名的，要等有签名的都没活了才轮到，而且一轮只跑一个。它们一次调用最多能占半秒，几个加在
+    // 一起，实盘的线就不止晚半秒了
+    for (std::size_t k = 0; k < running_.size() && !ran; ++k) {
+        auto next = running_.upper_bound(last_turn_);
+        if (next == running_.end())
+            next = running_.begin();
+        last_turn_ = next->first;
+        if (next->second.issued_at_ns == 0)
+            ran = turn(next->second, now);
     }
-    return worked;
+    return worked || ran;
+}
+
+// 返回有没有调用过它。有活就至少调用一次；时间到了还没跑完的，下一轮接着。
+bool Strategies::turn(Instance& s, std::int64_t now) {
+    bool ran = false;
+    const std::int64_t until = mono_now_ns() + kTurnNs;
+    while (s.state == State::Running && (!ran || mono_now_ns() < until) && pump(s, now))
+        ran = true;
+    if (s.state == State::Running && s.owed_since_ns > 0 && now - s.cursor_ns < 2 * kMinuteNs)
+        caught_up(s, now);
+    return ran;
 }
 
 // 找下一分钟，够齐了就调用。返回有没有调用。约定和 apps/backtest/engine.cpp 一样：
@@ -662,8 +692,15 @@ void Strategies::run(Instance& s, std::int64_t open_time, std::int64_t now) {
                             to_double(b.volume, instruments[k].qty_exp), rate,
                             w == weights_.end() ? 0.0 : w->second});
         }
-        // 实盘不知道哪个品种「刚收到的是下线前最后一根」，所以没有要去掉的目标
-        auto targets = s.host->run(close, warmup, [](std::uint32_t) { return true; });
+        // 没列进配置的品种没有行情，核心线程等不到它的价格，会让整组目标都作废。SDK 只许给它 0，
+        // 意思就是没有仓位，去掉就行。不是 0 的不能去掉了事：一买一卖只做了一边，停下来让人看
+        std::vector<wasm::Target> targets;
+        for (const auto& t : s.host->run(close, warmup, [](std::uint32_t) { return true; }))
+            if (std::ranges::find(s.feeds, t.instrument_id, &Instrument::id) != s.feeds.end())
+                targets.push_back(t);
+            else if (t.weight != 0)
+                throw wasm::StrategyError("给品种 " + std::to_string(t.instrument_id) +
+                                          " 设了目标，但它不在配置的 instruments 里，没有行情");
         alive_();
         if (warmup)
             return; // 预热是补状态，不是要按那时候的目标下单

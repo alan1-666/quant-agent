@@ -21,11 +21,12 @@ bool finished(OrderStatus s) {
 
 PaperGateway::PaperGateway(std::unique_ptr<venues::Gateway> inner,
                            std::vector<Instrument> instruments,
-                           const std::vector<std::uint32_t>& paper, std::set<std::uint32_t> live,
-                           std::string dir, Clock clock, Events& events)
+                           const std::map<std::uint32_t, std::uint32_t>& paper,
+                           std::set<std::uint32_t> live, std::string dir, Clock clock,
+                           Events& events)
     : inner_(std::move(inner)), instruments_(std::move(instruments)), live_(std::move(live)),
       clock_(std::move(clock)), events_(events) {
-    for (std::uint32_t id : paper) {
+    for (const auto& [id, last_strategy] : paper) {
         if (live_.contains(id))
             throw std::invalid_argument("账户 " + std::to_string(id) + " 不能既是模拟又是实盘");
         Account a{.id = id,
@@ -36,7 +37,7 @@ PaperGateway::PaperGateway(std::unique_ptr<venues::Gateway> inner,
                   .open = {},
                   .done = {}};
         if (std::filesystem::exists(a.path))
-            load(a);
+            load(a, last_strategy);
         else
             save(a);
         accounts_.emplace(id, std::move(a));
@@ -324,12 +325,12 @@ void PaperGateway::save(const Account& a) const {
     }
 }
 
-void PaperGateway::load(Account& a) {
+void PaperGateway::load(Account& a, std::uint32_t last_strategy) {
     try {
         const json j = json::parse(read_all(a.path));
         if (j.at("account_id").get<std::uint32_t>() != a.id)
             throw std::runtime_error("账户号对不上");
-        a.strategy_id = j.value("strategy_id", 0u); // 后来加的。以前的存盘里没有，当成换过策略
+        a.strategy_id = j.value("strategy_id", last_strategy); // 后来加的，以前的存盘里没有
         std::vector<sim::Sim::Holding> held;
         for (const auto& p : j.at("positions"))
             held.push_back({p.at("instrument_id"), p.at("position"), 0});

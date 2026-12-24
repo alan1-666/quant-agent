@@ -9,6 +9,9 @@
 // 所以把 trader 自己再拉起来一份（trader --try-compile），由系统限住它的 CPU 时间和内存，只编译、
 // 不运行。编得过，再在本进程里编，这时已经知道要花多久。没有把编好的机器码传回来：那等于让子进程的
 // 输出直接在本进程里执行。
+//
+// 它只管编译。模块自己的代码，加载时、调用时跑多久，由 wasm::Limits::wall_ms 限（strategies.hpp 的
+// limits_for）。
 
 #include <cstdint>
 #include <optional>

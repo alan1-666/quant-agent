@@ -177,6 +177,49 @@ inline std::vector<std::uint8_t> slow_to_run_strategy(double weight) {
     return wasmtime::wat2wasm(wat).unwrap();
 }
 
+// 每条指令都要等内存的模块：在 32 MB 里照着一条打乱的链一步步读，下一个地址要等这次读出来才知道，
+// 缓存和预取都帮不上忙。读一次只算一条指令，所以指令数额度还没用完，就能拖上好几秒。
+//   at_load   加载时跑的三处（start、qs_panic_buf、qs_spec）各读多少千次
+//   per_call  调用时跑的两处（第一次才有的 qs_input、每次的 qs_on_bar）各读多少千次
+// 最多 45,000 左右，再多就先用完指令数了；start 还要建那条链，只能到 35,000。
+inline std::vector<std::uint8_t> slow_memory_strategy(int at_load, int per_call) {
+    std::string chain = "(local.get $p)";
+    for (int i = 0; i < 1000; ++i)
+        chain = "(i32.load " + chain + ")";
+    auto crawl = [](int n) { return "(call $crawl (i32.const " + std::to_string(n) + "))"; };
+    return wasmtime::wat2wasm(R"((module (memory (export "memory") 1024)
+        (data (i32.const 0) "\02\00\00\00\01\00\00\00\01\00\00\00\01\00\00\00\00\00\00\00\01\00\00\00")
+        (data (i32.const 512) "\01\00\00\00\00\00\00\00\01\00\00\00\00\00\00\00")
+        (func $crawl (param $n i32) (local $p i32)
+            (if (i32.eqz (local.get $n)) (then (return)))
+            (local.set $p (i32.const 33554432))
+            (loop $again
+                (local.set $p )" +
+                              chain + R"()
+                (br_if $again (local.tee $n (i32.sub (local.get $n) (i32.const 1)))))
+            (i32.store (i32.const 1024) (local.get $p)))
+        (func $start (local $i i32) ;; 64 字节一个格子，每格记着下一格在哪
+            (loop $again
+                (i32.store (i32.add (i32.const 33554432) (i32.shl (local.get $i) (i32.const 6)))
+                    (i32.add (i32.const 33554432) (i32.shl (i32.and (i32.const 524287)
+                        (i32.add (i32.mul (local.get $i) (i32.const 1664525))
+                                 (i32.const 1013904223))) (i32.const 6))))
+                (br_if $again (i32.lt_u (local.tee $i (i32.add (local.get $i) (i32.const 1)))
+                                        (i32.const 524288))))
+            )" + crawl(at_load) +
+                              R"()
+        (start $start)
+        (func (export "qs_spec") (result i32) )" +
+                              crawl(at_load) + R"( i32.const 0)
+        (func (export "qs_input") (param i32) (result i32) )" +
+                              crawl(per_call) + R"( i32.const 128)
+        (func (export "qs_panic_buf") (result i32) )" +
+                              crawl(at_load) + R"( i32.const 64)
+        (func (export "qs_on_bar") (param i32) (result i32) )" +
+                              crawl(per_call) + R"( i32.const 512)))")
+        .unwrap();
+}
+
 // 1 分钟线。exit_at 收盘之前每分钟都给 weight，那一根给 0，之后不再开口：只在变化时才输出的策略。
 inline std::vector<std::uint8_t> exit_once_strategy(double weight, std::int64_t exit_at) {
     char wat[4096];
@@ -216,7 +259,8 @@ inline std::vector<std::uint8_t> funding_strategy(double scale) {
 }
 
 // 1 分钟线，品种 1 到 n，每分钟给每个品种同一个目标，不管这一分钟谁有线。
-// declared 比 n 大：成员会变，n 之后的品种只声明，从不给目标，和 SDK 对待没上线的品种一样。
+// declared 比 n 大：成员会变，n 之后的每次都给 0。先把名单全部归零、再给入选的设仓位，是很自然的
+// 写法，SDK 也允许。
 inline std::vector<std::uint8_t> basket_strategy(std::uint32_t n, double weight,
                                                  std::uint32_t declared = 0) {
     declared = std::max(declared, n);
@@ -232,11 +276,11 @@ inline std::vector<std::uint8_t> basket_strategy(std::uint32_t n, double weight,
     };
     std::string spec = escaped(wasm::layout::SpecHeader{wasm::layout::kAbiVersion, 1, 1, declared,
                                                         declared > n ? 1u : 0u});
-    std::string output = escaped(wasm::layout::OutputHeader{n, 0});
-    for (std::uint32_t id = 1; id <= declared; ++id)
+    std::string output = escaped(wasm::layout::OutputHeader{declared, 0});
+    for (std::uint32_t id = 1; id <= declared; ++id) {
         spec += escaped(id);
-    for (std::uint32_t id = 1; id <= n; ++id)
-        output += escaped(wasm::layout::Target{id, 0, weight});
+        output += escaped(wasm::layout::Target{id, 0, id > n ? 0.0 : weight});
+    }
     return wasmtime::wat2wasm("(module (memory (export \"memory\") 1) (data (i32.const 0) \"" +
                               spec + "\") (data (i32.const 1024) \"" + output + R"(")
         (func (export "qs_spec") (result i32) i32.const 0)
@@ -591,13 +635,21 @@ struct World {
         }
         return out;
     }
-    // 只有一个策略、一个版本时用。
-    std::vector<Call> calls() const {
-        std::vector<fs::path> logs;
+    // 一个策略的输入日志，按启动的先后。只有一个版本时用。
+    std::vector<fs::path> input_logs(std::uint32_t strategy = 3) const {
+        std::vector<fs::path> out;
         for (const auto& e : fs::directory_iterator(root / "state/inputs"))
-            logs.push_back(e.path());
-        EXPECT_EQ(logs.size(), 1u);
-        return calls_in(logs.at(0));
+            if (e.path().filename().string().starts_with(std::to_string(strategy) + "-"))
+                out.push_back(e.path());
+        std::ranges::sort(out);
+        return out;
+    }
+    std::vector<Call> calls(std::uint32_t strategy = 3) const {
+        std::vector<Call> out;
+        for (const auto& log : input_logs(strategy))
+            for (auto& c : calls_in(log))
+                out.push_back(std::move(c));
+        return out;
     }
 
     std::vector<std::string> core_logs() const {

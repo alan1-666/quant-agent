@@ -4,7 +4,8 @@
 //
 // 每分钟扫一遍目录（docs/notes/approval.md 的约定）：
 //   新的 核对签名和账户，加载，用留着的历史线预热，建账户。没有签名的先在子进程里试编一遍，
-//                   编的时候别的策略照常，过一会儿再来看结果（trial_compile.hpp）
+//                   编的时候别的策略照常，过一会儿再来看结果（trial_compile.hpp）；加载和每次
+//                   调用另外限时，而且排在有签名的后面
 //   没了、或者变了   先让核心线程平仓。收到「平完了」的回信，才卸载或者按新的清单加载
 //   核对不过        不加载新的一版，告警。已经在跑的那一版不动
 //   签名到期        当成降级：记一笔降级，平仓，卸载
@@ -40,6 +41,10 @@ AccountSpec spec_of(const approval::Strategy& manifest);
 // 模块加载以后再核一遍：声明的品种要和清单一样，账户要配得出来，品种在这台机器上有行情，补的历史够
 // 预热。不行就抛异常。
 void confirm(const Config& config, AccountSpec& spec, const backtest::StrategyHost& host);
+// 模块的限额。没有签名的要限时：谁能写登记库，谁就能放一个进来，它占着策略线程不放，实盘就收不到线，
+// 再久一点看门狗会把整个进程杀掉。有签名的不限：批准的就是这份字节，带着限时在模拟盘上跑过；
+// 而限时看的是钟，机器顿一下就可能误停一个实盘策略。
+wasm::Limits limits_for(std::int64_t issued_at_ns);
 
 // loaded.json：上次退出时还在用的账户。没有这个文件是空的，读不懂就抛 std::runtime_error。
 std::vector<AccountSpec> load_orphans(const std::string& state_dir);
@@ -47,9 +52,10 @@ std::vector<AccountSpec> load_orphans(const std::string& state_dir);
 class Strategies {
 public:
     using Send = std::function<void(const FromStrategy&)>;
-    // send 把消息发给核心线程。alive 在每次调用策略之后调一次：预热可能要跑几秒，看门狗在等心跳。
-    Strategies(const Config& config, Events& events, std::set<std::uint32_t> disabled, Send send,
-               std::function<void()> alive);
+    // boot_ns 是进程启动的时刻，写进输入日志的文件名。send 把消息发给核心线程。
+    // alive 在每次调用策略之后调一次：预热可能要跑几秒，看门狗在等心跳。
+    Strategies(const Config& config, std::int64_t boot_ns, Events& events,
+               std::set<std::uint32_t> disabled, Send send, std::function<void()> alive);
     ~Strategies();
 
     void on_market(const Stamped& m, std::int64_t now); // Kline、Funding，其余忽略
@@ -114,6 +120,7 @@ private:
     void open_module(Instance& s, std::int64_t now);
     void close_module(Instance& s);
     void trap(Instance& s, std::int64_t now, const std::string& why);
+    bool turn(Instance& s, std::int64_t now);
     bool pump(Instance& s, std::int64_t now);
     const Bar* bar_at(std::uint32_t id, std::int64_t open_time);
     bool wait_for_funding(const Instance& s, std::int64_t open_time, std::int64_t first_arrival,
@@ -126,6 +133,7 @@ private:
     void reject(const std::string& name, std::int64_t now, const std::string& why);
 
     const Config& config_;
+    std::int64_t boot_ns_;
     Events& events_;
     approval::Policy policy_;
     std::set<std::uint32_t> disabled_;
@@ -140,6 +148,7 @@ private:
     std::map<std::string, Tried> tried_; // 目录名 →
     std::set<std::uint32_t> waiting_;    // 这一遍扫描里还在等试编结果的策略
     std::int64_t next_scan_ns_ = 0;
+    std::uint32_t last_turn_ = 0; // 没有签名的轮到哪个了
 };
 
 } // namespace quant::trader

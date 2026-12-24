@@ -35,9 +35,11 @@ namespace quant::trader {
 class PaperGateway final : public venues::Gateway, private venues::EventSink {
 public:
     // instruments：这台机器在这个场所交易的品种。dir：存盘的目录，一个账户一个文件。
+    // paper：模拟账户 → state.json 记着的、最近在用它的策略，0 是没有。早先的存盘没写钱是哪个策略
+    // 的，就按它算。当成换过策略的话钱会重置，而亏损和回撤的参照点还是原来的，账户凭空就熔断了。
     // 存盘的内容读不懂，或者里面有这些品种之外的持仓，抛 std::runtime_error。
     PaperGateway(std::unique_ptr<venues::Gateway> inner, std::vector<core::Instrument> instruments,
-                 const std::vector<std::uint32_t>& paper, std::set<std::uint32_t> live,
+                 const std::map<std::uint32_t, std::uint32_t>& paper, std::set<std::uint32_t> live,
                  std::string dir, Clock clock, Events& events);
 
     // 这个账户存在哪个文件里。
@@ -87,7 +89,7 @@ private:
     void capture_funding(Account& a, std::int64_t now);
     void settle_funding(Account& a, const core::Funding& f);
     void deliver(Account& a, std::vector<core::ExecReport>& reports);
-    void load(Account& a);
+    void load(Account& a, std::uint32_t last_strategy);
     void save(const Account& a) const;
 
     // 命令走队列，投递出去的函数只带一个指针：把命令装进函数里，每条都要向系统要一次内存
