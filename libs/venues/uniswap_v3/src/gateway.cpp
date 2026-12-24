@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <atomic>
 #include <deque>
+#include <exception>
 #include <filesystem>
 #include <set>
 #include <stdexcept>

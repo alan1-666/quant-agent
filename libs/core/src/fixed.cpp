@@ -1,5 +1,6 @@
 #include "quant/core/fixed.hpp"
 
+#include <cstddef>
 #include <limits>
 #include <stdexcept>
 

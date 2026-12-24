@@ -10,6 +10,7 @@
 #include <random>
 #include <span>
 #include <thread>
+#include <utility>
 #include <vector>
 
 using namespace quant::core;

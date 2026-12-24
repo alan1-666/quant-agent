@@ -1,6 +1,7 @@
 #include "quant/evm/types.hpp"
 
 #include <algorithm>
+#include <cstddef>
 
 #include "quant/evm/keccak.hpp"
 

@@ -4,6 +4,7 @@
 #include <charconv>
 #include <cstdio>
 #include <stdexcept>
+#include <system_error>
 #include <utility>
 
 #include <boost/asio/associated_executor.hpp>

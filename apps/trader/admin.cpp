@@ -10,6 +10,7 @@
 #include <cstring>
 #include <optional>
 #include <string_view>
+#include <system_error>
 
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/steady_timer.hpp>

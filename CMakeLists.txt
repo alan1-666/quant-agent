@@ -9,8 +9,12 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 # 所有目标共用的编译选项。
 # -ffp-contract=off：不许把乘加合并成 FMA。arm64 的 clang 默认会合并、x86-64 不会，
 # 不关掉的话同一段代码在 Mac 和 Linux 上的浮点结果可能差最后一位（架构文档 §2.2）。
+# -Wno-missing-field-initializers：按名字初始化（{.a = 1}）时故意省掉的字段，标准规定是默认值或 0。
+# LLVM 的 clang 从 18 起把它也算「漏写」，苹果的不算，不关掉的话 Mac 上编得过、Linux 上编不过。
+# 按位置写漏了字段的，在 Mac 上照样报错。
 add_library(quant_options INTERFACE)
-target_compile_options(quant_options INTERFACE -Wall -Wextra -Werror -ffp-contract=off)
+target_compile_options(quant_options INTERFACE -Wall -Wextra -Werror -ffp-contract=off
+    $<$<CXX_COMPILER_ID:Clang>:-Wno-missing-field-initializers>)
 
 # 检测内存和并发错误的构建：QUANT_SANITIZE=asan（地址 + 未定义行为）或 tsan（数据竞争）。
 set(QUANT_SANITIZE "" CACHE STRING "asan | tsan | 空")

@@ -1,6 +1,7 @@
 #include "quant/evm/rlp.hpp"
 
 #include <algorithm>
+#include <cstddef>
 
 namespace quant::evm {
 namespace {

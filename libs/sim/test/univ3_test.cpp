@@ -2,8 +2,11 @@
 
 #include "quant/sim/univ3.hpp"
 
+#include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <stdexcept>
+#include <string>
 
 #include <gtest/gtest.h>
 

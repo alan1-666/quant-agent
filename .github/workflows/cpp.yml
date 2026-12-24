@@ -22,7 +22,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - run: sudo apt-get update -q && sudo apt-get install -y -q ninja-build clang libssl-dev
       - run: cmake --preset ${{ matrix.preset }}
-      - run: cmake --build --preset ${{ matrix.preset }}
+      - run: cmake --build --preset ${{ matrix.preset }} -- -k 0 # 一次列出全部错误，不是修一个推一次
       - run: ctest --preset ${{ matrix.preset }}
       # deploy/trader/deploy.sh 从这里取程序：跑在交易机上的，就是上面测过的那一份
       - if: matrix.preset == 'release'

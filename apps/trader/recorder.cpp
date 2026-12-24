@@ -4,6 +4,7 @@
 #include <array>
 #include <ctime>
 #include <filesystem>
+#include <system_error>
 #include <utility>
 
 namespace quant::trader {

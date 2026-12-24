@@ -3,7 +3,9 @@
 #include <fstream>
 #include <gtest/gtest.h>
 #include <iterator>
+#include <stdexcept>
 #include <unistd.h>
+#include <utility>
 
 using namespace quant::core;
 namespace fs = std::filesystem;

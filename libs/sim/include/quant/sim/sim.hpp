@@ -29,6 +29,7 @@
 // ponytail: 不模拟盘口深度和排队位置，订单总是一次全部成交。资金量大到会吃穿盘口、
 // 或者做盘口级策略时，要换成用 bookTicker / L2 数据的模型。
 
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <span>

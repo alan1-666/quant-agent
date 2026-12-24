@@ -2,6 +2,7 @@
 // 用法：<程序> <语料目录> [秒数]。真正的长时间 fuzz 在 Linux 上用 libFuzzer 跑。
 #include <algorithm>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
