@@ -25,7 +25,8 @@ struct HostBar {
 
 class StrategyHost {
 public:
-    // 模块装不上抛 wasm::LoadError。声明的品种不在 refdata 里、成员会变却用现货，抛 StrategyError。
+    // 模块装不上抛 wasm::LoadError。声明的品种不在 refdata 里、不在同一个场所、成员会变却用现货，
+    // 抛 StrategyError。
     StrategyHost(std::span<const std::uint8_t> wasm, std::span<const core::Instrument> refdata);
 
     const wasm::Spec& spec() const { return module_.spec(); }
