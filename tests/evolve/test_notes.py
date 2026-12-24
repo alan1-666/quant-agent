@@ -29,7 +29,7 @@ def candidate(conn, source: str, stage: str) -> int:
     for gate, d in details.items():
         conn.execute("insert into gate_result (candidate_id, gate, env_sha256, passed, detail) values (%s, %s, 'e', true, %s)",
                      (i, gate, json.dumps(d)))  # fmt: skip
-    conn.execute("insert into lockbox_opening (source_sha256, candidate_id, result) values (%s, %s, %s)",
+    conn.execute("insert into lockbox_opening (source_sha256, candidate_id, result, daily, end_ns) values (%s, %s, %s, '{}', 0)",
                  (source, i, json.dumps({"sharpe": 7.654321})))  # fmt: skip
     return i
 

@@ -107,6 +107,19 @@ def test_old_databases_learn_about_gate_five(conn, paper):
         conn.execute(add, (cid, 6))
 
 
+def test_old_databases_get_the_daily_columns_of_the_lockbox(conn, paper):
+    conn.execute("alter table lockbox_opening drop column daily, drop column end_ns")
+    store.init_schema(conn)
+    add = "insert into lockbox_opening (source_sha256, candidate_id, result, daily, end_ns) values ('x', %s, '{}', %s, 5)"
+    conn.execute(add, (paper(), [0.1, -0.25]))
+    store.init_schema(conn)  # 已经有的不动
+    assert conn.execute("select daily from lockbox_opening").fetchone()["daily"] == [0.1, -0.25]
+    # 老库里已经开过锁箱：不许留空，否则以后认不出它
+    conn.execute("alter table lockbox_opening drop column daily, drop column end_ns")
+    with pytest.raises(psycopg.errors.NotNullViolation):
+        store.init_schema(conn)
+
+
 @pytest.fixture
 def roles(conn):
     """角色是整个数据库实例共用的，换成临时的名字再跑同一份脚本。"""

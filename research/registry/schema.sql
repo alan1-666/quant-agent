@@ -63,8 +63,17 @@ create table if not exists lockbox_opening (
     source_sha256 text primary key,
     candidate_id bigint not null references candidate,
     result jsonb not null,
+    daily float8[] not null, -- 这份源码在训练段每天的盈亏 ÷ 初始资金，以后的候选拿自己的来比，认是不是同一个策略
+    end_ns bigint not null,  -- daily 的最后一天结束的时刻
     opened timestamptz not null default now()
 );
+
+-- 这两列是后加的，当时还没有开过锁箱。老库里要是已经有行，这里会报错停下：先把那几个候选的训练段重跑一遍，补上再来。
+do $$ begin
+    if not exists (select from pg_attribute where attrelid = 'lockbox_opening'::regclass and attname = 'daily') then
+        alter table lockbox_opening add column daily float8[] not null, add column end_ns bigint not null;
+    end if;
+end $$;
 
 -- 门 5 是后加的，老库里的约束只放行到 4。只在需要时改，免得每次启动都锁表。
 do $$ begin

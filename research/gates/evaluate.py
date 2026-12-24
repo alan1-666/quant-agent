@@ -128,11 +128,12 @@ def backtest(cfg: Config, wasm: bytes, start: date, end: date, cost_mult: float 
     return Run(result, daily, np.array(trades), int(equity["time_ns"][-1]), equity)
 
 
-def circuit_days(run: Run, limits: dict) -> list[float]:
+def circuit_days(run: Run, limits: dict, leverage_bp: int = 10_000) -> list[float]:
     """每月 1 号 UTC 零点拿初始资金上线一次，第几天会被交易机的熔断锁住；一年里没碰到是 inf。
 
     规则和 libs/risk 的 realtime.cpp 一样：比当天第一个权益跌了 day_loss，或者比上线以来的最高点跌了 drawdown，
-    刚好等于也算。仓位按初始资金定，哪天上线都不影响每分钟赚赔多少钱，所以上线后的权益就是本金加上从那天起的盈亏。
+    刚好等于也算。run 是 1 倍杠杆的整段回测，上线后的权益是本金加上从那天起的盈亏，盈亏按仓位大小折算（oms.cpp 的 on_target）：
+    仓位是初始资金乘杠杆，哪天上线都一样大；现货亏过钱以后只按剩下的权益下单，重新上线又是足额的，要放大回去。
     """
     t, equity = run.equity["time_ns"], run.equity["equity"]
     moved = np.flatnonzero(np.diff(equity))
@@ -145,7 +146,10 @@ def circuit_days(run: Run, limits: dict) -> list[float]:
     out = []
     for start in np.arange(after, end).astype("datetime64[ns]").astype("i8"):
         a, b = np.searchsorted(t, [start, start + YEAR_DAYS * DAY_NS])
-        own = capital + (equity[a:b] - equity[a])
+        size = leverage_bp / 10_000
+        if "pool" in run.result:  # 只有现货的结果里有这一项
+            size *= capital / min(capital, equity[a])
+        own = capital + size * (equity[a:b] - equity[a])
         day = (t[a:b] - start) // DAY_NS
         opened, peak = own[np.searchsorted(day, day)], np.maximum.accumulate(own)
         hit = (opened - own >= limits["day_loss"] * opened) | (peak - own >= limits["drawdown"] * peak)  # fmt: skip
@@ -153,10 +157,10 @@ def circuit_days(run: Run, limits: dict) -> list[float]:
     return out
 
 
-def circuit(run: Run, limits: dict) -> dict:
+def circuit(run: Run, limits: dict, leverage_bp: int = 10_000) -> dict:
     """上线多久会被交易机的熔断锁住。回测里没有熔断，所以要告诉批准的人；只算和展示，不影响过不过门。"""
-    days = sorted(circuit_days(run, limits))
-    out = {"day_loss": limits["day_loss"], "drawdown": limits["drawdown"], "starts": len(days)}
+    days = sorted(circuit_days(run, limits, leverage_bp))
+    out = {"leverage_bp": leverage_bp, "day_loss": limits["day_loss"], "drawdown": limits["drawdown"], "starts": len(days)}  # fmt: skip
     if not days:
         return out
     middle = days[(len(days) - 1) // 2]

@@ -20,7 +20,7 @@
     "lockbox_same": 0.99,
     "max_correlation": 0.7,
     "circuit": {
-      "comment": "交易机的两条熔断：比 UTC 当天开始时跌了 day_loss 就只许减仓，比最高点跌了 drawdown 就停机，锁住以后要人恢复。要和交易机 trader.json 里各账户的 day_loss、drawdown 一致，改一边就要改另一边。门 2 用它算「上线后第几天会被锁住」给批准的人看，不影响过不过。",
+      "comment": "交易机的两条熔断：比 UTC 当天开始时跌了 day_loss 就只许减仓，比最高点跌了 drawdown 就停机，锁住以后要人恢复。要和交易机 trader.json 里各账户的 day_loss、drawdown 一致，改一边就要改另一边。门 2 和批准界面用它算「上线后第几天会被锁住」，只给人看，不影响过不过。",
       "day_loss": 0.03,
       "drawdown": 0.1
     }

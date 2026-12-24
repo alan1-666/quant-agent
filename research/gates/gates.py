@@ -126,31 +126,31 @@ def same_strategy(a: Run, b: Run, r: dict) -> bool:
     both = (np.cumsum(x != 0) > 0) & (np.cumsum(y != 0) > 0)
     x, y = x[both], y[both]
     if len(x) < r["min_days"] or x.std() == 0 or y.std() == 0:
-        return False  # 两边交易的日子对不上，本来就不是一回事
+        return False  # 重叠的日子太少，碰巧拿着同样的仓位也会很像，不能就此认成同一个
     return float(np.corrcoef(x, y)[0, 1]) >= r["lockbox_same"]
 
 
-def first_opening(cfg: Config, conn, run: Run, r: dict) -> dict | None:
-    """开过锁箱的候选里，和 run 是同一个策略的那一个。每个都要在训练段重跑一遍，走到这一步的候选很少。"""
-    # 沿用别人结果的那些行，源码和 candidate_id 对不上，不用再比一遍
+def first_opening(conn, run: Run, r: dict) -> dict | None:
+    """开过锁箱的候选里，和 run 是同一个策略的那一个。
+
+    拿开的时候记下的每天盈亏来比，不重跑它的模块：策略接口一升级老模块就跑不了，要靠重跑的话，以后的新策略全都比不了，锁箱再也开不了。
+    """
+    # 只和真正开过的比，沿用别人结果的那些行不比：一个像一个地传下去，最后会把不像的也认成同一个
     rows = conn.execute(
-        "select o.candidate_id, o.result, c.wasm from lockbox_opening o join candidate c on c.id = o.candidate_id "
+        "select o.candidate_id, o.result, o.daily, o.end_ns from lockbox_opening o join candidate c on c.id = o.candidate_id "
         "and c.source_sha256 = o.source_sha256 order by o.opened"
     ).fetchall()
     for row in rows:
-        try:
-            other = backtest(cfg, row["wasm"], *train_range(cfg))
-        except StrategyFailed as e:
-            # 跑不了就比不了，但比不了不等于不是同一个，不能放过去
-            raise NotOpened(f"候选 {row['candidate_id']} 开过锁箱，现在却跑不了，没法判断是不是同一个策略，要人来看：{str(e)[:200]}") from e  # fmt: skip
-        if same_strategy(run, other, r):
+        if same_strategy(run, Run({}, np.array(row["daily"]), np.array([]), row["end_ns"], {}), r):
             return row
     return None
 
 
 def enough_days(days: int, r: dict) -> None:
-    if (short := r["lockbox_min_days"] - days) > 0:
-        raise NotOpened(f"这个策略的品种在锁箱期里只有 {max(days, 0)} 天行情，至少要 {r['lockbox_min_days']} 天，还差 {short} 天。锁箱没有打开")  # fmt: skip
+    # 配置写成 0 也至少要 1 天：一天都没有的话，下面切出来的是整个训练段，会被当成锁箱的成绩记下来
+    need = max(r["lockbox_min_days"], 1)
+    if days < need:
+        raise NotOpened(f"这个策略的品种在锁箱期里只有 {max(days, 0)} 天行情，至少要 {need} 天，还差 {need - days} 天。锁箱没有打开")  # fmt: skip
 
 
 def run_lockbox(cfg: Config, wasm: bytes, end: date, r: dict) -> dict:
@@ -178,12 +178,12 @@ def open_lockbox(cfg: Config, conn, candidate: dict, wasm: bytes, run: Run, end:
     find = "select candidate_id, result from lockbox_opening where source_sha256 = %s"
     if row := conn.execute(find, (key,)).fetchone():
         return row
-    row = first_opening(cfg, conn, run, r) or {
+    row = first_opening(conn, run, r) or {
         "candidate_id": candidate["id"], "result": run_lockbox(cfg, wasm, end, r),
     }  # fmt: skip
     conn.execute(
-        "insert into lockbox_opening (source_sha256, candidate_id, result) values (%s, %s, %s) on conflict do nothing",
-        (key, row["candidate_id"], Jsonb(row["result"])),
+        "insert into lockbox_opening (source_sha256, candidate_id, result, daily, end_ns) values (%s, %s, %s, %s, %s) on conflict do nothing",
+        (key, row["candidate_id"], Jsonb(row["result"]), run.daily.tolist(), run.end_ns),
     )
     return conn.execute(find, (key,)).fetchone()
 
@@ -233,7 +233,13 @@ def duplicates(cfg: Config, conn, candidate: dict, run: Run, r: dict) -> tuple[b
     ).fetchall()
     found, failures = {}, []
     for row in rows:
-        x, y = common_days(run, backtest(cfg, row["wasm"], *train_range(cfg)))
+        try:
+            other = backtest(cfg, row["wasm"], *train_range(cfg))
+        except StrategyFailed as e:
+            found[row["id"]] = None
+            failures.append(f"已入选的候选 {row['id']} 现在跑不了，没法判断是不是重复，要人来看，用不了的先下线：{str(e)[:200]}")  # fmt: skip
+            continue
+        x, y = common_days(run, other)
         if len(x) < r["min_days"] or x.std() == 0 or y.std() == 0:
             # 算不出来不等于不重复，不能放过去
             found[row["id"]] = None
