@@ -115,6 +115,17 @@ def test_funding_pages_and_resumes_from_the_last_row(tmp_path):
     assert f["startTime"] == rows[-1]["time"] + 1
 
 
+def test_backfill_takes_coins_and_then_needs_no_config(tmp_path, monkeypatch):
+    """录制的那台机器上只部署了代码，没有 config 目录。"""
+    rows = [{"time": T0 + h * 3_600_000, "fundingRate": "0.1", "premium": "0"} for h in range(3)]
+    fake = fake_post({}, rows)
+    meta = {"universe": [{"name": "BTC", "szDecimals": 5}]}
+    monkeypatch.setattr(hl, "http_post", lambda client, pause_s: lambda body: meta if body["type"] == "meta" else fake(body))  # fmt: skip
+    monkeypatch.chdir(tmp_path)
+    hl.main(["backfill", "--root", str(tmp_path), "--coins", "BTC", "--from", "2026-12"])
+    assert len(pl.read_parquet(tmp_path / "lake/hyperliquid/funding/BTC.parquet")) == 3
+
+
 def test_check_reports_every_kind_of_problem(tmp_path):
     assert hl.check(tmp_path, T0) == ["还没有录制过"]
 
