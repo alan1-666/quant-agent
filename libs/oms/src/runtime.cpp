@@ -192,9 +192,9 @@ void AccountRuntime::on_exec(const Exec& m, std::vector<GatewayCmd>& out) {
             notional(b->mark - r.fill_price, b->info.price_exp, change, b->info.qty_exp) - r.fee;
         oms_.on_equity(equity_);
         b->suspect_diff = 0; // 仓位变了，上一次的怀疑作废，见 reconcile
-    } else if (fill || oms_.refused(r.instrument_id)) {
+    } else if (fill) {
         // 有成交，但不是我们活着的单：重复回报、漏了东西，或者别人（守护进程、强平、人工）动了仓位。
-        // 张张被拒，也多半是仓位已经被别人动过。马上对一次账
+        // 马上对一次账
         next_snapshot_ns_ = now_;
     }
     if (b && fill)
@@ -202,8 +202,10 @@ void AccountRuntime::on_exec(const Exec& m, std::vector<GatewayCmd>& out) {
 
     // 只挂单的单因为会立刻成交而被拒，是盘口动得快，不算异常
     if (oms_.counters().venue_rejects > rejected) {
-        if (r.reason != RejectReason::WouldCross)
+        if (r.reason != RejectReason::WouldCross) {
             ++venue_rejects_;
+            next_snapshot_ns_ = now_; // 也可能是仓位已经被别人动过了，同样马上对一次账
+        }
     } else if (r.status != OrderStatus::Rejected) {
         venue_rejects_ = 0;
     }
@@ -468,10 +470,14 @@ void AccountRuntime::settle(std::vector<GatewayCmd>& out) {
         snapshot_waiting_ = false; // 不可用期间什么都不发，之前要的也当作丢了
         return;
     }
-    if (snapshot_waiting_ && now_ - snapshot_asked_ns_ >= config_.step_timeout_ns) {
+    if (!snapshot_waiting_) {
+        if (now_ >= next_snapshot_ns_)
+            request_snapshot(out);
+    } else if (now_ - snapshot_asked_ns_ >= config_.step_timeout_ns) {
+        // 同一时刻只有一份在路上，回来了或者超时了才要下一份。回答只认最近一次的编号，没回来就再要，
+        // 等于让在途的那份作废：整个账户被别人平掉时，成交和拒单一笔接一笔，要得比答得快，
+        // 就一份都用不上，整个账户的对账和权益都停在那里
         ++counters_.snapshot_timeouts;
-        request_snapshot(out);
-    } else if (now_ >= next_snapshot_ns_) {
         request_snapshot(out);
     }
 }

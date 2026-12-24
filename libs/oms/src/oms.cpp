@@ -13,10 +13,11 @@ using risk::CircuitState;
 using MdState = MdStatus::State;
 
 namespace {
-// 实盘里同一个品种连着被交易所拒了这么多张，就放慢到隔这么久再试一张。多半是仓位已经被别人平掉了，
-// 再发也是被拒；而一直有单在途，对账就没法比，永远发现不了。
-// 间隔要比快照的超时（AccountConfig::step_timeout_ns）长：被拒之后要的那份快照，才来得及在
-// 下一张发出去之前回来。
+// 实盘里一个品种连着被交易所拒，多半是仓位已经被别人平掉了，再发也是被拒；而一直有单在途，
+// 对账就没法比，永远发现不了。所以越被拒越慢：第几张被拒，就歇它在路上那段时间的几倍再试。
+// 单子一张张排队发，品种一多，光排队就要好几秒，这样歇才总有一段时间没有单在途。
+// 连着这么多张以后，固定歇这么久。它比快照的超时（AccountConfig::step_timeout_ns）长，
+// 被拒时要的那份来得及在下一张之前回来。
 constexpr int kVenueRejectsInARow = 10;
 constexpr std::int64_t kVenueRejectPauseNs = 15'000'000'000;
 } // namespace
@@ -63,11 +64,6 @@ void Oms::set_venue_diff(std::uint32_t id, std::int64_t diff) {
 std::optional<State> Oms::live_order_state(std::uint32_t id) const {
     const Leg* l = leg(id);
     return l && l->live ? std::optional(l->live->state) : std::nullopt;
-}
-
-bool Oms::refused(std::uint32_t id) const {
-    const Leg* l = leg(id);
-    return live() && l && l->venue_rejects >= kVenueRejectsInARow;
 }
 
 double Oms::position_weight(std::uint32_t id) const {
@@ -353,7 +349,13 @@ void Oms::apply(Leg& l, Event e, std::int64_t now_ns, std::vector<Command>& out)
     if (*to == State::Rejected) {
         ++counters_.venue_rejects;
         // 至少等到下一个事件再试，避免在同一时刻反复被拒
-        l.next_try_ns = now_ns + (refused(l.info.id) ? kVenueRejectPauseNs : 1);
+        std::int64_t pause = 1;
+        if (live())
+            pause = l.venue_rejects >= kVenueRejectsInARow
+                        ? kVenueRejectPauseNs
+                        : std::clamp(l.venue_rejects * (now_ns - done.placed_ns), pause,
+                                     kVenueRejectPauseNs);
+        l.next_try_ns = now_ns + pause;
     } else if (*to == State::Canceled && done.order.kind == OrderKind::Ioc &&
                (l.executing || !live())) {
         // 吃单没吃到（价格跑出保护价），过一会儿再试。executing 是假的，说明它结束之前主意就变了
@@ -428,6 +430,7 @@ void Oms::adopt(std::uint32_t id, std::int64_t position) {
     l->target_qty = 0;
     l->has_target = l->executing = false;
     l->next_try_ns = 0;
+    l->venue_rejects = 0;
 }
 
 void Oms::on_timer(std::int64_t now_ns, std::vector<Command>& out) {

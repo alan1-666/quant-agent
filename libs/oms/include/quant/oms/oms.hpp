@@ -133,8 +133,6 @@ public:
     // 当前持仓占「资金 × 杠杆」的比例，交给策略的 position_weight。
     double position_weight(std::uint32_t instrument_id) const;
     std::optional<State> live_order_state(std::uint32_t instrument_id) const;
-    // 这个品种被交易所连着拒了太多张，正在放慢重试（只有实盘）。多半是仓位和我们记的不一样了。
-    bool refused(std::uint32_t instrument_id) const;
     // 最老的那张 Unknown 订单：品种和已经多久。没有就是 {0, 0}。场所不可用的时间不算在内。
     struct Unknown {
         std::uint32_t instrument_id{};
@@ -165,7 +163,7 @@ private:
         std::int64_t next_try_ns = 0; // 在这之前不发新单
         bool flattening = false;      // 这次熔断平仓的目标已经设好了
         int rejects = 0;              // 连续被事前风控拒了几次
-        int venue_rejects = 0;        // 连续被交易所拒了几次，见 refused
+        int venue_rejects = 0;        // 连续被交易所拒了几次，越多歇得越久
         bool paused = false;          // 被拒太多次，等目标数量变了再试
         core::MdStatus::State md{};
         std::optional<Live> live;
