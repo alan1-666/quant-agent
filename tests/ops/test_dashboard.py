@@ -2,9 +2,7 @@
 
 import json
 import operator
-import os
 import re
-import uuid
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -13,8 +11,6 @@ import pytest
 
 from research.ops.__main__ import init
 from research.registry import store
-
-pytestmark = pytest.mark.skipif("QUANT_DATABASE_URL" not in os.environ, reason="需要 Postgres")
 
 REPO = Path(__file__).parents[2]
 GRAFANA = REPO / "deploy/research/grafana"
@@ -25,16 +21,11 @@ D2 = datetime(2026, 12, 2, 0, 30, tzinfo=UTC)
 
 
 @pytest.fixture
-def conn():
-    c = store.connect()
-    schema = f"test_{uuid.uuid4().hex[:12]}"
-    c.execute(f"create schema {schema}")
-    c.execute(f"set search_path to {schema}")
-    c.execute("set timezone to 'Asia/Shanghai'")  # 天和小时要按 UTC 切，不能跟着连接的时区走
-    init(c)
-    yield c
-    c.execute(f"drop schema {schema} cascade")
-    c.close()
+def conn(database_url):
+    with store.connect(database_url) as c:
+        c.execute("set timezone to 'Asia/Shanghai'")  # 天和小时要按 UTC 切，不能跟着连接的时区走
+        init(c)
+        yield c
 
 
 def panels() -> dict[str, str]:

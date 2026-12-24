@@ -21,19 +21,11 @@ KEY = uuid.uuid4().hex
 
 
 @pytest.fixture
-def db():
-    """一个干净的 schema，返回带着它的连接串。"""
-    if "QUANT_DATABASE_URL" not in os.environ:
-        pytest.skip("需要 Postgres：设置 QUANT_DATABASE_URL")
-    base, schema = os.environ["QUANT_DATABASE_URL"], f"test_{uuid.uuid4().hex[:12]}"
-    with store.connect(base) as c:
-        c.execute(f"create schema {schema}")
-    url = f"{base}{'&' if '?' in base else '?'}options=-csearch_path%3D{schema}"
-    with store.connect(url) as c:
+def db(database_url):
+    """建好表的临时 schema，返回带着它的连接串。"""
+    with store.connect(database_url) as c:
         init_schema(c)
-    yield url
-    with store.connect(base) as c:
-        c.execute(f"drop schema {schema} cascade")
+    return database_url
 
 
 class FakeModel:

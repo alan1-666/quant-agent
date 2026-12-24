@@ -3,7 +3,6 @@ import hashlib
 import json
 import os
 import shutil
-import uuid
 from datetime import date
 from pathlib import Path
 
@@ -14,10 +13,6 @@ from mcp import Client
 from research.data import colfile
 from research.mcp_server.server import PAGE_MAX_BYTES, Config, create_server, env_fingerprint
 from research.registry import build, store
-
-pytestmark = pytest.mark.skipif(
-    "QUANT_DATABASE_URL" not in os.environ, reason="需要 Postgres：设置 QUANT_DATABASE_URL"
-)
 
 REPO = Path(__file__).parents[2]
 SEED = (REPO / "strategies/seed/src/lib.rs").read_text()
@@ -67,11 +62,7 @@ def fake_build(source):
 
 
 @pytest.fixture
-def cfg(tmp_path):
-    schema = f"test_{uuid.uuid4().hex[:12]}"
-    base = os.environ["QUANT_DATABASE_URL"]
-    with store.connect(base) as c:
-        c.execute(f"create schema {schema}")
+def cfg(tmp_path, database_url):
     refdata = tmp_path / "refdata.json"
     refdata.write_text(
         json.dumps(
@@ -91,13 +82,11 @@ def cfg(tmp_path):
             }
         )  # fmt: skip
     )
-    yield Config(
-        database_url=f"{base}{'&' if '?' in base else '?'}options=-csearch_path%3D{schema}",
+    return Config(
+        database_url=database_url,
         lockbox_start=date(2026, 6, 1), data_dir=tmp_path / "data", refdata=refdata, runs_dir=tmp_path / "runs",
         build=fake_build, run_backtest=FakeRunner(), instruments={"binance_um": {"BTCUSDT": 1, "ETHUSDT": 2}},
     )  # fmt: skip
-    with store.connect(base) as c:
-        c.execute(f"drop schema {schema} cascade")
 
 
 class Session:

@@ -22,8 +22,6 @@ from tests.evolve.conftest import alive, until
 from tests.gates.test_gates import fake_build, fake_run, source
 from tests.gates.test_gates import world as gates_world  # noqa: F401  借它的夹具
 
-pytestmark = pytest.mark.skipif("QUANT_DATABASE_URL" not in os.environ, reason="需要 Postgres")
-
 
 @pytest.fixture
 def counted(gates_world):  # noqa: F811
@@ -57,12 +55,11 @@ def test_the_same_source_is_built_and_run_once(counted):
 
 
 def test_two_workers_with_the_same_source_share_the_work(counted):
-    cfg, conn, calls = counted
-    out, schema = [], conn.execute("select current_schema() as s").fetchone()["s"]
+    cfg, _, calls = counted
+    out = []
 
     def work():
         with store.connect(cfg.database_url) as c:
-            c.execute(f"set search_path to {schema}")
             out.append(evaluator.grade(cfg, c, source(), {}, "e"))
 
     threads = [threading.Thread(target=work) for _ in range(3)]

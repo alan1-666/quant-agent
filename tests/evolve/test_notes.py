@@ -1,5 +1,4 @@
 import json
-import os
 from decimal import Decimal
 
 import pytest
@@ -126,6 +125,3 @@ def test_two_writers_do_not_pay_twice(conn, db, model, meter):
 
 def test_the_prompt_does_not_mention_the_lockbox():
     assert "锁箱" not in PROMPT
-
-
-pytestmark = pytest.mark.skipif("QUANT_DATABASE_URL" not in os.environ, reason="需要 Postgres")
