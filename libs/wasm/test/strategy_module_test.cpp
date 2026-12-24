@@ -333,20 +333,24 @@ TEST(Time, TheStepsOfLoadingShareOneAllowance) {
                ")) (loop $l (br_if $l (i64.ne (i64.const 0) "
                "(local.tee $n (i64.sub (local.get $n) (i64.const 1))))))";
     };
-    // 先量这台机器转多快，取最快的一次：偶尔慢下来只会让后面更容易超时
+    // 先量这台机器转多快，取最快的一次：偶尔慢下来只会让后面更容易超时。量的时候也要限时，
+    // 限时编出来的代码每转一圈多看一眼钟，慢一些
     constexpr std::uint64_t kTurns = 20'000'000;
     Toy sample;
     sample.spec_fn = "(func (export \"qs_spec\") (result i32) " + spin(kTurns) + " i32.const 0)";
     double seconds = 1e9;
     for (int i = 0; i < 5; ++i) {
         const auto start = std::chrono::steady_clock::now();
-        ASSERT_EQ(load_error(sample.build(), {.fuel_per_call = kTimed.fuel_per_call}), "");
+        ASSERT_EQ(
+            load_error(sample.build(), {.fuel_per_call = kTimed.fuel_per_call, .wall_ms = 60'000}),
+            "");
         seconds = std::min(
             seconds,
             std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
     }
-    // 上限 300 毫秒，每处占 200 毫秒：单独一处不超，两处加起来就超了
-    const std::string busy = spin(static_cast<std::uint64_t>(kTurns * 0.2 / seconds));
+    // 上限 300 毫秒，每处占 250 毫秒：单独一处不超，两处加起来就超了。三处一共 750 毫秒，
+    // 真跑的时候比量的时候快一倍，也还是超
+    const std::string busy = spin(static_cast<std::uint64_t>(kTurns * 0.25 / seconds));
     Toy toy;
     toy.imports = "(func $spin " + busy + ") (start $spin)";
     toy.panic_body = busy + " i32.const 64";
