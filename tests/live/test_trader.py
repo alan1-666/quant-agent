@@ -15,6 +15,7 @@ import pytest
 
 from research.align.__main__ import main as align
 from research.live.ship import ship
+from tests.live.conftest import fake_trader_config
 
 REPO = Path(__file__).resolve().parents[2]
 APPS = REPO / "build/release/apps"
@@ -59,21 +60,9 @@ def test_targets_match_an_offline_replay(session):
 
 
 def write_config(tmp_path):
-    """样例配置，路径换到临时目录，场所换成假网关：测试不连外网。"""
-    config = json.loads((REPO / "config/trader.example.json").read_text())
-    refdata = {"id": 1, "venue": "binance_um", "kind": "perp", "symbol": "BTCUSDT", "price_exp": 2, "qty_exp": 3,
-               "tick": "0.10", "lot": "0.001", "min_notional": "50", "maker_fee": "0.0002", "taker_fee": "0.0005",
-               "slippage": "0.0002"}  # fmt: skip
-    (tmp_path / "refdata.json").write_text(json.dumps({"instruments": [refdata]}))
-    config |= {
-        k: str(tmp_path / k) for k in ("strategies_dir", "state_dir", "record_dir", "results_dir")
-    }
-    config |= {"refdata": str(tmp_path / "refdata.json"), "admin_port": 0, "min_free_gb": 0}
-    config["venues"] = [{"name": "binance_um", "gateway": "fake", "options": {"poll_ms": 200}}]
-    config["accounts"] = config["accounts"][:1]
     (tmp_path / "strategies_dir/strategies.d").mkdir(parents=True)
     path = tmp_path / "trader.json"
-    path.write_text(json.dumps(config))
+    path.write_text(json.dumps(fake_trader_config(tmp_path)))
     return path
 
 

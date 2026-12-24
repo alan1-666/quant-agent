@@ -30,6 +30,7 @@ from research.live.pull import pull
 from research.live.ship import ship
 from research.mcp_server.server import DAY_NS, Config
 from research.registry import build, store
+from tests.live.conftest import fake_trader_config
 
 REPO = Path(__file__).resolve().parents[2]
 DATA = Path(os.environ.get("QUANT_DATA_DIR", REPO / "data/col"))
@@ -117,15 +118,10 @@ def on_paper(conn, tmp_path):
 
 def strategy_event(root: Path, strategies: Path, public_key: str) -> dict:
     """起真的 trader，等它对策略目录给出第一个说法（装上了，还是拒绝了），然后让它正常退出。"""
-    config = json.loads((REPO / "config/trader.example.json").read_text())
-    # 样例里是真的币安主网。这里只验加载，换成假行情：不联网，实盘账户也不用配杠杆和凭证
-    venue = config["venues"][0] | {"gateway": "fake", "options": {"poll_ms": 200}}
-    account = config["accounts"][0]
-    assert venue["name"] == account["venue"]
-    live = {k: v for k, v in account.items() if k != "paper_cash"} | {"account_id": 7, "mode": "live", "gateway": {}}  # fmt: skip
-    config |= {k: str(root / k) for k in ("state_dir", "record_dir", "results_dir")}
-    config |= {"refdata": str(CFG.refdata), "strategies_dir": str(strategies), "admin_port": 0, "min_free_gb": 0,
-               "public_keys": [public_key], "venues": [venue], "accounts": [account, live]}  # fmt: skip
+    config = fake_trader_config(root)
+    # 假网关的实盘账户不用配杠杆和凭证
+    config["accounts"].append({"account_id": 7, "venue": "binance_um", "mode": "live", "gateway": {}})  # fmt: skip
+    config |= {"strategies_dir": str(strategies), "public_keys": [public_key]}
     root.mkdir()
     (root / "trader.json").write_text(json.dumps(config))
     found = None
