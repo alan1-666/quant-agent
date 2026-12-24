@@ -12,6 +12,15 @@ using namespace core;
 using risk::CircuitState;
 using MdState = MdStatus::State;
 
+namespace {
+// 实盘里同一个品种连着被交易所拒了这么多张，就放慢到隔这么久再试一张。多半是仓位已经被别人平掉了，
+// 再发也是被拒；而一直有单在途，对账就没法比，永远发现不了。
+// 间隔要比快照的超时（AccountConfig::step_timeout_ns）长：被拒之后要的那份快照，才来得及在
+// 下一张发出去之前回来。
+constexpr int kVenueRejectsInARow = 10;
+constexpr std::int64_t kVenueRejectPauseNs = 15'000'000'000;
+} // namespace
+
 Oms::Oms(std::span<const Instrument> instruments, Config config, risk::Circuits* circuits,
          risk::OrderWindow* venue_orders)
     : config_(std::move(config)), shared_circuits_(circuits), own_orders_(config_.rate_window_ns),
@@ -54,6 +63,11 @@ void Oms::set_venue_diff(std::uint32_t id, std::int64_t diff) {
 std::optional<State> Oms::live_order_state(std::uint32_t id) const {
     const Leg* l = leg(id);
     return l && l->live ? std::optional(l->live->state) : std::nullopt;
+}
+
+bool Oms::refused(std::uint32_t id) const {
+    const Leg* l = leg(id);
+    return live() && l && l->venue_rejects >= kVenueRejectsInARow;
 }
 
 double Oms::position_weight(std::uint32_t id) const {
@@ -329,6 +343,8 @@ void Oms::apply(Leg& l, Event e, std::int64_t now_ns, std::vector<Command>& out)
     }
     l.live->state = *to;
     l.live->last_event_ns = now_ns;
+    if (e != Event::Reject)
+        l.venue_rejects = 0;
     if (!is_terminal(*to))
         return;
 
@@ -336,7 +352,8 @@ void Oms::apply(Leg& l, Event e, std::int64_t now_ns, std::vector<Command>& out)
     l.live.reset();
     if (*to == State::Rejected) {
         ++counters_.venue_rejects;
-        l.next_try_ns = now_ns + 1; // 至少等到下一个事件再试，避免在同一时刻反复被拒
+        // 至少等到下一个事件再试，避免在同一时刻反复被拒
+        l.next_try_ns = now_ns + (refused(l.info.id) ? kVenueRejectPauseNs : 1);
     } else if (*to == State::Canceled && done.order.kind == OrderKind::Ioc &&
                (l.executing || !live())) {
         // 吃单没吃到（价格跑出保护价），过一会儿再试。executing 是假的，说明它结束之前主意就变了
@@ -360,6 +377,8 @@ void Oms::on_report(const ExecReport& r, std::int64_t now_ns, std::vector<Comman
     case OrderStatus::Rejected:
         if (r.reason == RejectReason::UnknownOrder)
             return; // 撤单被拒：单子已经不在了，成交或撤销的回报会另外到
+        if (r.reason != RejectReason::WouldCross) // 这是盘口动得快，不算
+            ++l->venue_rejects;
         return apply(*l, Event::Reject, now_ns, out);
     case OrderStatus::Canceled:
         return apply(*l, Event::CancelAck, now_ns, out);

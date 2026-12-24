@@ -388,6 +388,46 @@ TEST(Reject, VenueRejectIsNotRetriedAtTheSameInstant) {
     EXPECT_EQ(f.only().kind, Command::Kind::New);
 }
 
+// 张张被拒，多半是仓位和我们记的不一样了。一直发的话总有一张在途，对账就没法比。
+TEST(Reject, RepeatedVenueRejectsSlowDownOnlyWhenLive) {
+    for (bool live : {true, false}) {
+        SCOPED_TRACE(live);
+        Config c = config();
+        c.algo = Algo::Immediate;
+        Fixture f(c, live);
+        std::int64_t now = 1;
+        f.oms.on_target(1, 0.5, now, f.out);
+        auto reject = [&](RejectReason why = RejectReason::None) {
+            f.report(f.only().order, OrderStatus::Rejected, now, 0, why);
+            f.oms.on_timer(++now, f.out);
+        };
+        for (int i = 0; i < 12; ++i)
+            reject(RejectReason::WouldCross); // 盘口动得快，不算
+        for (int i = 0; i < 9; ++i)
+            reject();
+        EXPECT_FALSE(f.oms.refused(1));
+        auto o = f.only().order;
+        f.report(o, OrderStatus::New, now); // 收下过一张，重新数
+        f.report(o, OrderStatus::Filled, now, 1);
+        for (int i = 0; i < 9; ++i)
+            reject();
+        EXPECT_FALSE(f.oms.refused(1));
+        f.report(f.only().order, OrderStatus::Rejected, now); // 连续第 10 张
+        EXPECT_EQ(f.oms.refused(1), live);
+        f.oms.on_timer(now + 1, f.out);
+        EXPECT_EQ(f.out.size(), live ? 0u : 1u); // 回测照旧，下一个事件就再试
+        if (!live)
+            continue;
+        for (int i = 0; i < 2; ++i) { // 之后每 15 秒试一张
+            f.oms.on_timer(now + 15 * kSec - 1, f.out);
+            EXPECT_TRUE(f.out.empty());
+            now += 15 * kSec;
+            f.oms.on_timer(now, f.out);
+            f.report(f.only().order, OrderStatus::Rejected, now);
+        }
+    }
+}
+
 // 行情断了照样不许加仓，但不算策略在乱下单：行情回来之后要能接着交易。
 TEST(Reject, StaleMarketDataNeverForcesReduceOnly) {
     Fixture f;

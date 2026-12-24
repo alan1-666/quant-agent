@@ -848,6 +848,142 @@ TEST(Reconcile, AFillWeCannotPlaceTriggersAnImmediateSnapshot) {
     EXPECT_EQ(r.position(), 0);
 }
 
+// 守护进程、强平、手工单的成交：马上要的那份快照就要用得上，5 秒后再看一次就停机。
+TEST(Reconcile, AFillThatIsNotOursIsConfirmedInFiveSeconds) {
+    Rig r;
+    r.boot({{1, 100}});
+    r.target(0.5); // 正好 100，不用动
+    r.tick(kSec);
+    r.take();
+    OrderRequest stranger{
+        .cl_id = 99, .instrument_id = 1, .side = Side::Sell, .kind = {}, .price = 1, .qty = 100};
+    r.report(stranger, OrderStatus::Filled, 100);
+    EXPECT_EQ(r.count(CmdKind::Snapshot), 1u);
+    r.now += 100 * kMs;
+    r.snapshot({});
+    EXPECT_EQ(r.state(), CircuitState::Active); // 才看到一次
+    r.tick(5 * kSec);
+    EXPECT_EQ(r.count(CmdKind::Snapshot), 1u);
+    r.now += 100 * kMs;
+    r.snapshot({});
+    EXPECT_EQ(r.rt().oms().venue_diff(1), -100);
+    EXPECT_EQ(r.state(), CircuitState::Halted);
+    EXPECT_EQ(r.position(), 100);
+}
+
+// 自己的成交刚到，交易所的快照还慢半拍，这时重复的成交回报又催来几份快照：
+// 隔得太近的两份是同一次慢，不能算确认。
+TEST(Reconcile, SnapshotsTooCloseTogetherAreNotAConfirmation) {
+    Rig r;
+    r.boot();
+    r.target(0.5);
+    auto o = r.new_order();
+    r.report(o, OrderStatus::Filled, 100);
+    r.sync({}); // 慢半拍：先怀疑
+    r.take();
+    for (int i = 0; i < 3; ++i) {
+        r.now += 100 * kMs;
+        r.report(o, OrderStatus::Filled, 100); // 重复的
+        EXPECT_EQ(r.count(CmdKind::Snapshot), 1u);
+        r.snapshot({});
+        EXPECT_EQ(r.state(), CircuitState::Active);
+    }
+    r.tick(5 * kSec - 300 * kMs - 1); // 从第一次怀疑算起
+    EXPECT_EQ(r.count(CmdKind::Snapshot), 0u);
+    r.tick(1);
+    EXPECT_EQ(r.count(CmdKind::Snapshot), 1u);
+    r.snapshot({{1, 100}});
+    EXPECT_EQ(r.state(), CircuitState::Active);
+    EXPECT_EQ(r.rt().counters().reconcile_skipped_in_a_row, 0u);
+}
+
+// 仓位已经被别人（守护进程、强平、人工）平掉，本地还在平仓或减仓：只减仓的单张张被拒。
+// 不管往返多慢、下单上限多大、有没有收到那笔成交，都要在有限张数、有限时间里确认差额并停机。
+namespace {
+struct ClosedElsewhere {
+    enum class Way { Flatten, Disable, Reduce } way; // Reduce：没收到停机通知，策略自己在减仓
+    int cap;                                         // 10 秒内最多几张
+    std::int64_t trip, snapshot_trip;                // 下单、快照各要多久才有回答
+    bool told;                                       // 那笔成交推给我们了没有
+};
+
+void expect_converges(const ClosedElsewhere& c) {
+    auto cfg = account(7, 3);
+    cfg.oms.limits.strategy_orders_per_window = cfg.oms.limits.venue_orders_per_window = c.cap;
+    Rig r(cfg);
+    r.boot({{1, 100}});
+    r.target(0.5);
+    r.tick(kSec);
+    r.take();
+    const std::int64_t start = r.now;
+    if (c.told)
+        r.report({.cl_id = 99,
+                  .instrument_id = 1,
+                  .side = Side::Sell,
+                  .kind = {},
+                  .price = 500'000,
+                  .qty = 100},
+                 OrderStatus::Filled, 100);
+    if (c.way == ClosedElsewhere::Way::Flatten)
+        r.admin(AdminCmd::Kind::Flatten, Scope::Account, 3);
+    else if (c.way == ClosedElsewhere::Way::Disable)
+        r.admin(AdminCmd::Kind::DisableStrategy, Scope::Strategy, 7);
+    else
+        r.target(0.2);
+
+    std::multimap<std::int64_t, GatewayCmd> answers;
+    int orders = 0;
+    std::int64_t confirmed = 0;
+    for (std::int64_t t = 0; t < 3 * kMin; t += 20 * kMs) {
+        r.now = start + t;
+        if (t % kSec == 0)
+            r.market();
+        while (!answers.empty() && answers.begin()->first <= r.now) {
+            const GatewayCmd cmd = answers.extract(answers.begin()).mapped();
+            if (cmd.kind == CmdKind::New)
+                r.report(cmd.order, OrderStatus::Rejected);
+            else
+                r.snapshot({}, 10'000 * kUsd, 0, 0, static_cast<std::int64_t>(cmd.order.cl_id));
+        }
+        if (t % (100 * kMs) == 0)
+            r.tick();
+        for (const auto& cmd : r.take()) {
+            if (cmd.kind == CmdKind::New) {
+                ++orders;
+                EXPECT_TRUE(cmd.order.reduce_only);
+                answers.emplace(r.now + c.trip, cmd);
+            } else if (cmd.kind == CmdKind::Snapshot) {
+                answers.emplace(r.now + c.snapshot_trip, cmd);
+            }
+        }
+        if (!confirmed && r.rt().oms().venue_diff(1) == -100)
+            confirmed = t;
+    }
+    EXPECT_GT(confirmed, 0) << "一直没有确认";
+    const bool usual = c.cap >= 10 && c.snapshot_trip <= 300 * kMs;
+    EXPECT_LE(confirmed, (usual ? 10 : 60) * kSec);
+    EXPECT_LE(orders, 11);
+    EXPECT_GE(r.state(), CircuitState::Halted);
+    EXPECT_EQ(r.rt().oms().venue_position(1), 0);
+    EXPECT_FALSE(r.rt().oms().live_order_state(1));
+}
+} // namespace
+
+TEST(Reconcile, ClosingWhatSomeoneElseAlreadyClosedConverges) {
+    using Way = ClosedElsewhere::Way;
+    for (Way way : {Way::Flatten, Way::Disable, Way::Reduce})
+        for (int cap : {3, 10, 50, 1000})
+            for (std::int64_t trip : {20 * kMs, 60 * kMs, 300 * kMs, 2 * kSec})
+                for (std::int64_t snapshot_trip : {trip, 9 * kSec})
+                    for (bool told : {true, false}) {
+                        SCOPED_TRACE("way " + std::to_string(static_cast<int>(way)) + ", cap " +
+                                     std::to_string(cap) + ", trip " + std::to_string(trip / kMs) +
+                                     " ms, snapshot " + std::to_string(snapshot_trip / kMs) +
+                                     " ms, told " + std::to_string(told));
+                        expect_converges({way, cap, trip, snapshot_trip, told});
+                    }
+}
+
 TEST(Reconcile, AShortOutageIsFollowedByASnapshotAtOnce) {
     Rig r;
     r.boot();

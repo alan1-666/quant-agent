@@ -70,13 +70,9 @@ void AccountRuntime::command(GatewayCmd::Kind kind, const OrderRequest& order,
 void AccountRuntime::flush(std::vector<GatewayCmd>& out) {
     for (const auto& c : cmds_) {
         switch (c.kind) {
-        case Command::Kind::New: {
-            Book* b = book(c.order.instrument_id);
-            b->last_activity_ns = now_;
-            b->suspect_diff = 0; // 有了新的一单，上一次的怀疑作废，见 reconcile
+        case Command::Kind::New:
             command(GatewayCmd::Kind::New, c.order, out);
             break;
-        }
         case Command::Kind::Cancel:
             command(GatewayCmd::Kind::Cancel, c.order, out);
             break;
@@ -108,6 +104,8 @@ void AccountRuntime::request_snapshot(std::vector<GatewayCmd>& out) {
     snapshot_asked_ns_ = std::max(snapshot_asked_ns_ + 1, now_);
     snapshot_waiting_ = true;
     next_snapshot_ns_ = now_ + config_.snapshot_every_ns;
+    for (auto& b : books_)
+        b.moved = false;
     OrderRequest request;
     request.cl_id = static_cast<std::uint64_t>(snapshot_asked_ns_);
     command(GatewayCmd::Kind::Snapshot, request, out);
@@ -193,12 +191,14 @@ void AccountRuntime::on_exec(const Exec& m, std::vector<GatewayCmd>& out) {
         equity_ +=
             notional(b->mark - r.fill_price, b->info.price_exp, change, b->info.qty_exp) - r.fee;
         oms_.on_equity(equity_);
-    } else if (fill) {
-        // 有成交，但不是我们活着的单：可能是重复回报，也可能漏了东西。马上对一次账
+        b->suspect_diff = 0; // 仓位变了，上一次的怀疑作废，见 reconcile
+    } else if (fill || oms_.refused(r.instrument_id)) {
+        // 有成交，但不是我们活着的单：重复回报、漏了东西，或者别人（守护进程、强平、人工）动了仓位。
+        // 张张被拒，也多半是仓位已经被别人动过。马上对一次账
         next_snapshot_ns_ = now_;
     }
-    if (b)
-        b->last_activity_ns = now_;
+    if (b && fill)
+        b->moved = true;
 
     // 只挂单的单因为会立刻成交而被拒，是盘口动得快，不算异常
     if (oms_.counters().venue_rejects > rejected) {
@@ -369,28 +369,35 @@ void AccountRuntime::on_snapshot(const Snapshot& s) {
 }
 
 // 快照（REST）和成交回报（推送）走两条路，到的先后不定，所以直接相减会误报。判定分两层：
-//   1. 只在「安静」的时候比：这个品种没有活着的单，而且从要快照到现在没有任何动静。
+//   1. 只在「安静」的时候比：这个品种没有活着的单，而且从要快照到现在没有收到过成交。
 //      成交总是发生在一张活着的单上，它的回报没到之前这张单在我们这里一直是活的，
 //      所以快照里多出来的在途成交，都会被这一条挡掉。
-//   2. 连续两次快照差额相同且不为 0，两次之间也没有发过单，才算数。挡的是交易所那边的快照
-//      本身慢半拍：刚成交完，REST 返回的还是旧持仓，下一次就对了。中间发过单就从头数：
-//      每笔数量相同时，两笔成交各慢一次，差额也相同，那不是同一个差异。
+//   2. 两次快照差额相同且不为 0，第二次是至少 snapshot_confirm_ns 之后才要的，中间持仓也没有变过，
+//      才算数。挡的是交易所那边的快照本身慢半拍：刚成交完，REST 返回的还是旧持仓，过几秒就对了。
+//      隔得太近的两份是同一次慢。中间成交过就从头数：每笔数量相同时，两笔成交各慢一次，
+//      差额也相同，那不是同一个差异。
+// 只看成交，不看发单：被拒的、没成交就撤掉的单不改变持仓。要是它们也算动静，仓位被别人平掉之后，
+// 我们发的平仓单张张被拒，就会一直把对账打断，永远确认不了。
 // 已经确认的差额要变成另一个数，也要走同样的两次：平仓是按它算数量的。
 void AccountRuntime::reconcile() {
     bool skipped = false;
     for (auto& b : books_) {
-        if (oms_.live_order_state(b.info.id) || b.last_activity_ns >= snapshot_asked_ns_) {
+        if (oms_.live_order_state(b.info.id) || b.moved) {
             skipped = true;
             continue;
         }
         std::int64_t diff = b.snap_position - oms_.position(b.info.id);
-        if (diff == 0 || diff == b.suspect_diff) {
+        if (diff != b.suspect_diff) {
+            b.suspect_diff = diff;
+            b.suspect_ns = now_;
+        }
+        const std::int64_t again = b.suspect_ns + config_.snapshot_confirm_ns;
+        if (diff == 0 || snapshot_asked_ns_ >= again) {
             oms_.set_venue_diff(b.info.id, diff);
         } else {
-            next_snapshot_ns_ = now_ + config_.snapshot_confirm_ns; // 第一次发现，尽快再看一次
+            next_snapshot_ns_ = std::min(next_snapshot_ns_, again); // 不等定时的那次，尽快再看
             skipped = true;
         }
-        b.suspect_diff = diff;
     }
     counters_.reconcile_skipped_in_a_row = skipped ? counters_.reconcile_skipped_in_a_row + 1 : 0;
 }
