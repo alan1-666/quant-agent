@@ -45,6 +45,7 @@ using test::Req;
 namespace {
 
 constexpr std::uint32_t kA = 11, kB = 22; // 账户号
+constexpr std::int64_t kHour = 60 * kMin;
 
 // 网关跑在自己的线程上；它给的消息投回测试线程再存，测试里就不用加锁。
 class BinanceGatewayTest : public testing::TestWithParam<Channel> {
@@ -214,8 +215,22 @@ protected:
             from += kMin;
         }
     }
+    std::vector<core::Funding> settled(std::uint32_t id = 1) const { // 结算过的，不含预测
+        std::vector<core::Funding> out;
+        for (const auto& f : all<core::Funding>())
+            if (f.settled && f.instrument_id == id)
+                out.push_back(f);
+        return out;
+    }
     [[nodiscard]] bool wait_bar(std::uint32_t id, std::int64_t open) {
-        return run_until([&] { return !bars(id).empty() && bars(id).back().open_time_ns >= open; });
+        // 每来一条消息就问一次，所以从最新的往回找，不能每次都把几千根线拷一遍（tsan 下会超时）
+        return run_until([&] {
+            const auto last = std::find_if(msgs.rbegin(), msgs.rend(), [&](const core::Msg& m) {
+                const auto* k = std::get_if<core::Kline>(&m);
+                return k && k->instrument_id == id;
+            });
+            return last != msgs.rend() && std::get<core::Kline>(*last).open_time_ns >= open;
+        });
     }
 };
 
@@ -366,31 +381,108 @@ TEST_P(BinanceGatewayOnce, QuotesAndBadFrames) {
 TEST_P(BinanceGatewayOnce, FundingSettlementUsesOfficialRate) {
     start();
     ASSERT_TRUE(run_until([&] { return ex.streams("/market") == 1; }));
-    const std::int64_t t0 = minute / 1'000'000, t1 = t0 + 8 * 3'600'000;
+    const std::int64_t t0 = (minute + kMin) / 1'000'000, t1 = t0 + 8 * 3'600'000;
     ex.push_mark("BTCUSDT", t0 - 1000, t0);
     ex.push_mark("BTCUSDT", t0 + 200, t1); // 「下次」跳了：刚结算
     // 头两次还查不到
     ASSERT_TRUE(run_until([&] { return ex.count("GET", "/fapi/v1/fundingRate") == 1; }));
-    ex.funding.push_back({{"symbol", "BTCUSDT"},
-                          {"fundingTime", t0 + 3},
-                          {"fundingRate", "0.00023000"},
-                          {"markPrice", "1001.23456789"}});
-    const auto settled = [&] {
-        std::vector<core::Funding> out;
-        for (const auto& f : all<core::Funding>())
-            if (f.settled)
-                out.push_back(f);
-        return out;
-    };
+    ex.settle_funding("BTCUSDT", t0, 23'000);
     ASSERT_TRUE(run_until([&] { return !settled().empty(); }));
     ex.push_mark("BTCUSDT", t0 + 1200, t1);
     ASSERT_TRUE(run_until([&] { return all<core::Funding>().size() == 4; }));
     ASSERT_EQ(settled().size(), 1u);
     const auto f = settled()[0];
-    EXPECT_EQ(f.next_ns, minute);
+    EXPECT_EQ(f.settled, 1u);
+    EXPECT_EQ(f.next_ns, minute + kMin);
     EXPECT_EQ(f.rate, 23'000);
     EXPECT_EQ(f.mark, 100'123);
     EXPECT_EQ(f.instrument_id, 1u);
+}
+
+// 启动时先补已经结算过的费率，一条不漏、从旧到新，然后才给第一根 K 线：
+// 策略预热时看到的费率和一直没停过的一样。
+TEST_P(BinanceGatewayOnce, SettledFundingComesBeforeHistoryBars) {
+    const std::int64_t last = minute / kHour * kHour - kHour; // 最近一次结算，早就查得到了
+    cfg.market.instruments = {btc()};
+    cfg.market.bars_from_ns = last - 250 * kHour + 7 * kMin; // 每小时一次，要翻页
+    for (std::int64_t t = last - 270 * kHour; t <= last; t += kHour)
+        ex.settle_funding("BTCUSDT", t / 1'000'000, t / kHour % 1000);
+    // 正好在页尾的那次有两种费率，被翻页切成两半：不能只算前一半
+    json extra = ex.funding[212];
+    extra["fundingRate"] = "0.00500000";
+    ex.funding.insert(ex.funding.begin() + 213, extra);
+    ex.before = [refused = false](const Req& r) mutable -> std::optional<Reply> {
+        if (r.path != "/fapi/v1/fundingRate" || r.get("symbol") != "BTCUSDT" || refused)
+            return {};
+        refused = true; // 头一次取不到：要重来，不能当成没有
+        return error(500, -1001);
+    };
+    start();
+    ASSERT_TRUE(run_until([&] { return ex.streams("/market") == 1; }));
+    ex.push_bar(1, cfg.market.bars_from_ns); // 推送来的线也要等
+    ASSERT_TRUE(wait_bar(1, cfg.market.bars_from_ns + 100 * kMin));
+
+    const auto first_bar = std::find_if(msgs.begin(), msgs.end(), [](const core::Msg& m) {
+        const auto* k = std::get_if<core::Kline>(&m);
+        return k && k->instrument_id == 1;
+    });
+    const auto rates = settled();
+    EXPECT_EQ(std::count_if(msgs.begin(), first_bar,
+                            [](const core::Msg& m) {
+                                const auto* f = std::get_if<core::Funding>(&m);
+                                return f && f->settled && f->instrument_id == 1;
+                            }),
+              static_cast<std::ptrdiff_t>(rates.size()));
+    ASSERT_GT(rates.size(), 250u);
+    EXPECT_LE(rates.front().next_ns, cfg.market.bars_from_ns); // 第一根线那时有效的也要有
+    EXPECT_EQ(rates.back().next_ns, last);
+    for (std::size_t i = 0; i < rates.size(); ++i) {
+        const std::int64_t at = rates[i].next_ns;
+        if (i != 0)
+            EXPECT_EQ(at, rates[i - 1].next_ns + kHour);
+        const bool both = at == extra["fundingTime"].get<std::int64_t>() / 1000 * 1'000'000'000;
+        EXPECT_EQ(rates[i].rate, at / kHour % 1000 + (both ? 500'000 : 0));
+        EXPECT_EQ(rates[i].settled, 2u);
+        EXPECT_EQ(rates[i].index, 0);
+    }
+}
+
+// 断线跨过两次结算，后一次刚过、还查不到：不能查到前一次就收工，那样要等到再下一次结算才补。
+TEST_P(BinanceGatewayOnce, SettlementsDuringAnOutageAreAllRecovered) {
+    // 把币安的钟拨到刚过整点，前一次结算在 8 小时前
+    const std::int64_t hour = (minute / kHour + 1) * kHour;
+    ex.skew_ns = hour + 1'000'000'000 - core::utc_now_ns();
+    const std::int64_t t2 = hour / 1'000'000, t1 = t2 - 8 * 3'600'000;
+    start();
+    ASSERT_TRUE(run_until([&] { return ex.streams("/market") == 1; }));
+    ex.push_mark("BTCUSDT", t1 - 1000, t1);
+    ex.settle_funding("BTCUSDT", t1, 11'000);
+    ex.push_mark("BTCUSDT", t2 + 900, t2 + 8 * 3'600'000);
+    // 第一次查到前一次结算，第二次什么都没有
+    ASSERT_TRUE(run_until([&] { return ex.count("GET", "/fapi/v1/fundingRate") == 2; }));
+    ex.settle_funding("BTCUSDT", t2, 22'000);
+    ASSERT_TRUE(run_until([&] { return settled().size() == 2; }));
+    EXPECT_EQ(settled()[0].next_ns, t1 * 1'000'000);
+    EXPECT_EQ(settled()[1].next_ns, hour);
+    EXPECT_EQ(settled()[1].rate, 22'000);
+}
+
+// 启动之后、行情连上之前结算的那次：没有推送告诉我们「下次」跳了，也要补上，而且算刚结算的，
+// 账户要记账。
+TEST_P(BinanceGatewayOnce, SettlementBeforeTheFirstPushIsLive) {
+    const std::int64_t hour = (minute / kHour + 1) * kHour;
+    ex.skew_ns = hour - 1'000'000'000 - core::utc_now_ns(); // 差一秒到整点
+    cfg.market.bars_from_ns = hour - 10 * kMin;
+    ex.settle_funding("BTCUSDT", hour / 1'000'000 - 3'600'000, 11'000);
+    start();
+    ASSERT_TRUE(wait_bar(1, hour - 3 * kMin)); // 历史都补完了，还没到整点
+    ASSERT_EQ(settled().size(), 1u);
+    EXPECT_EQ(settled()[0].settled, 2u);
+    ex.settle_funding("BTCUSDT", hour / 1'000'000, 22'000);
+    ex.push_mark("BTCUSDT", hour / 1'000'000 + 200, hour / 1'000'000 + 8 * 3'600'000);
+    ASSERT_TRUE(run_until([&] { return settled().size() == 2; }));
+    EXPECT_EQ(settled()[1].next_ns, hour);
+    EXPECT_EQ(settled()[1].settled, 1u);
 }
 
 // ---- 下单，两条通道各跑一遍 ----

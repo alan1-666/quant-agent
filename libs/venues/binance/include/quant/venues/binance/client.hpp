@@ -148,6 +148,8 @@ public:
     // 开盘时间在 [from_ns, to_ns) 的 1 分钟线，一次最多 1000 根，从 from_ns 数起。
     void klines(std::uint32_t instrument_id, std::int64_t from_ns, std::int64_t to_ns,
                 Callback<std::vector<core::Kline>> cb);
+    // 结算时刻不早于 from_ns 的，一次最多 200 条，从 from_ns 数起。要全部就从最后一次之后接着要，
+    // 直到没有新的。
     void funding_rates(std::uint32_t instrument_id, std::int64_t from_ns,
                        Callback<std::vector<core::Funding>> cb);
 

@@ -239,6 +239,13 @@ public:
                      {"r", "0.00010000"},
                      {"T", next_ms}});
     }
+    // 结算过一次，rate 是 10^-8。按时间先后加。
+    void settle_funding(const std::string& symbol, std::int64_t ms, std::int64_t rate) {
+        funding.push_back({{"symbol", symbol},
+                           {"fundingTime", ms + 3}, // 真的也会晚几毫秒
+                           {"fundingRate", core::format_fixed(rate, core::kMoneyExp)},
+                           {"markPrice", "1001.23456789"}});
+    }
     void push_user(int account, const json& event) {
         for (const auto& s : sessions_)
             if (users[at(account)].live_streams.contains(tail(s->target)))
@@ -496,7 +503,8 @@ private:
             json out = json::array();
             for (const auto& f : funding)
                 if (f.at("symbol") == r.get("symbol") &&
-                    f.at("fundingTime").get<std::int64_t>() >= std::stoll(r.get("startTime")))
+                    f.at("fundingTime").get<std::int64_t>() >= std::stoll(r.get("startTime")) &&
+                    out.size() < static_cast<std::size_t>(std::stoll(r.get("limit"))))
                     out.push_back(f);
             return {.body = out.dump()};
         }

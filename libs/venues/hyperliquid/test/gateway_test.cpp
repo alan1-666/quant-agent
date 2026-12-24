@@ -275,6 +275,10 @@ protected:
                                          {"statusTimestamp", time_ms}});
         return ex.users[user].orders.back();
     }
+    std::optional<Funding> last_predicted() const { // 最近一条是预测的费率才算
+        const auto all = sink.get<Funding>();
+        return all.empty() || all.back().settled ? std::nullopt : std::optional(all.back());
+    }
     void expect_contiguous(std::int64_t upto_ms) const {
         const auto bars = sink.get<Kline>();
         ASSERT_FALSE(bars.empty());
@@ -552,9 +556,8 @@ TEST_F(HyperliquidGateway, FundingPredictedAndSettled) {
     start(config(0));
     ASSERT_TRUE(wait_ok());
     ex.ctx();
-    ASSERT_TRUE(wait([&] { return !sink.get<Funding>().empty(); }));
-    const auto predicted = sink.get<Funding>().back();
-    EXPECT_EQ(predicted.settled, 0u);
+    ASSERT_TRUE(wait([&] { return last_predicted().has_value(); }));
+    const Funding predicted = *last_predicted();
     EXPECT_EQ(predicted.rate, 449); // 0.0000044917
     EXPECT_EQ(predicted.mark, 463'675);
     EXPECT_EQ(predicted.index, 463'700);
@@ -566,6 +569,75 @@ TEST_F(HyperliquidGateway, FundingPredictedAndSettled) {
     EXPECT_EQ(settled.next_ns, predicted.next_ns);
     EXPECT_EQ(settled.rate, 1'250);
     EXPECT_EQ(settled.index, 463'700);
+}
+
+// 启动时先补已经结算过的费率，一条不漏、从旧到新，然后才给第一根 K 线：
+// 策略预热时看到的费率和一直没停过的一样。
+TEST_F(HyperliquidGateway, SettledFundingComesBeforeHistoryBars) {
+    constexpr std::int64_t kHourMs = 60 * kMinuteMs;
+    from_ms = ex.chain_ms / kHourMs * kHourMs - 30 * kHourMs + 7 * kMinuteMs;
+    bool refused = false;
+    ex.hook = [&](const json& q) -> std::optional<FakeExchange::Reply> {
+        if (q["type"] != "fundingHistory" || std::exchange(refused, true))
+            return {};
+        return FakeExchange::Reply{.status = 500}; // 头一次取不到：要重来，不能当成没有
+    };
+    start(config(0));
+    ASSERT_TRUE(wait([&] { return logged("拉资金费失败"); }));
+    EXPECT_EQ(asked("candleSnapshot"), 0);
+    EXPECT_EQ(venue_state(), State::Unavailable);
+    ASSERT_TRUE(wait_ok());
+    expect_contiguous(minute());
+    std::int64_t want = from_ms / kHourMs * kHourMs; // 第一根线那时有效的也要有
+    for (const auto& m : sink.all()) {
+        if (std::holds_alternative<Kline>(m))
+            break;
+        const auto* f = std::get_if<Funding>(&m);
+        if (!f)
+            continue;
+        EXPECT_EQ(f->next_ns, want * 1'000'000);
+        EXPECT_EQ(f->settled, 2u);
+        EXPECT_EQ(f->rate, 1'250);
+        EXPECT_EQ(f->mark, 0); // 这个接口不给
+        want += kHourMs;
+    }
+    EXPECT_EQ(want, ex.chain_ms / kHourMs * kHourMs + kHourMs);
+    EXPECT_EQ(sink.get<Funding>().size(), 31u);
+}
+
+// 断线跨过几次结算，重连之后一次一次都补上，算刚结算的。
+TEST_F(HyperliquidGateway, SettlementsDuringAnOutageAreAllRecovered) {
+    start(config(0));
+    ASSERT_TRUE(wait_ok());
+    ex.ctx();
+    ASSERT_TRUE(wait([&] { return last_predicted().has_value(); }));
+    const std::int64_t next = last_predicted()->next_ns;
+    const std::size_t before = sink.get<Funding>().size();
+    ex.drop("bbo", "BTC");
+    ASSERT_TRUE(wait([&] { return venue_state() == State::Unavailable; }));
+    ex.chain_ms = next / 1'000'000 + 2 * 60 * kMinuteMs + 2'500;
+    ASSERT_TRUE(wait([&] { return sink.get<Funding>().size() == before + 3; }));
+    const auto all = sink.get<Funding>();
+    for (std::size_t i = 0; i < 3; ++i) {
+        EXPECT_EQ(all[before + i].settled, 1u);
+        EXPECT_EQ(all[before + i].next_ns, next + static_cast<std::int64_t>(i) * 3'600'000'000'000);
+        EXPECT_EQ(all[before + i].mark, 463'675);
+    }
+}
+
+// 被限频要数得出来，指标名和另外两家一样，告警规则和看板才看得到
+TEST_F(HyperliquidGateway, RateLimitedResponsesAreCounted) {
+    int refused = 0;
+    ex.hook = [&](const json& q) -> std::optional<FakeExchange::Reply> {
+        if (q["type"] != "meta")
+            return {};
+        ++refused;
+        return FakeExchange::Reply{.status = 429};
+    };
+    start(config(0));
+    EXPECT_EQ(metric("rate_limited_total"), 0);
+    ASSERT_TRUE(wait([&] { return logged("拉品种信息失败"); }));
+    EXPECT_EQ(metric("rate_limited_total"), refused);
 }
 
 TEST_F(HyperliquidGateway, RawFramesAndBadFrames) {

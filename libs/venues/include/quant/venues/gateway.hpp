@@ -41,6 +41,8 @@ struct MarketConfig {
     std::vector<core::Instrument> instruments; // 只含这个场所的
     // 1 分钟线从这个开盘时间开始给（整分钟，UTC 纳秒）：
     // 先用 REST 补到现在（backfill = 1），再接实时的。策略预热要的历史就是这样来的。
+    // 永续在第一根线之前，先把这段时间结算过的资金费率按时间发完（settled = 2），
+    // 从第一根线那时有效的那一次开始。取不到就一直重试，线也不给：策略会把没有费率当成 0。
     std::int64_t bars_from_ns{};
     bool raw = false; // 要不要把原始帧交给 on_raw
 };

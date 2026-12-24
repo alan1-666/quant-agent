@@ -44,6 +44,8 @@ constexpr std::int64_t kRecvWindowNs = std::chrono::nanoseconds(kRecvWindow).cou
 constexpr std::size_t kStreamsPerConn = 200;
 // 收盘后先等推送，过了这么久还没来就用 REST 取。刚收盘时 REST 给的也可能还没定下来。
 constexpr std::int64_t kBarSettleNs = 3 * kSec;
+constexpr std::int64_t kHourNs = 60 * kMinuteNs;      // 结算都在整点
+constexpr std::int64_t kFundingEveryNs = 8 * kHourNs; // 两次结算最多隔这么久，有的品种 1 或 4 小时
 constexpr std::int64_t kKeepAliveNs = 30 * kMinuteNs; // listenKey 60 分钟过期
 constexpr std::int64_t kKeepDoneNs = 60 * kMinuteNs;  // 结束的单留这么久，挡重复的回报
 
@@ -153,11 +155,13 @@ struct Bars {
     std::int64_t retry_at = 0, wait = 0; // 没补到东西，下次隔多久再查
 };
 
-// 资金费结算：推送里的「下次结算时间」跳到下一次，说明上一次刚结算，这时去查实际费率。
+// 资金费结算。启动时把 K 线起点以来的都补上；之后，推送里的「下次结算时间」跳到下一次，
+// 说明上一次刚结算，这时去查实际费率。
 struct Settlement {
     core::Funding last{};     // 最近一条推送
-    std::int64_t due = 0;     // 要查的那次结算，0 = 没有
-    std::int64_t emitted = 0; // 已经发过的最晚一次
+    bool history = false;     // 启动时的还没补完，这期间不放 K 线
+    std::int64_t due = 0;     // 至少要查到这一次，0 = 现在不用查
+    std::int64_t emitted = 0; // 这一次和更早的都不用再发；0 = 不知道
     std::int64_t retry_at = 0, wait = 0;
     std::int64_t since = 0;
     bool in_flight = false;
@@ -196,6 +200,7 @@ public:
             throw std::logic_error("网关只能启动一次");
         sink_ = &sink;
         beat();
+        started_mono_ = mono_now_ns();
         const std::int64_t now = utc_now_ns();
         std::vector<std::uint32_t> ids;
         for (const auto& in : cfg_.market.instruments) {
@@ -203,7 +208,12 @@ public:
             const std::int64_t from = cfg_.market.bars_from_ns != 0 ? cfg_.market.bars_from_ns
                                                                     : now / kMinuteNs * kMinuteNs;
             bars_.emplace(in.id, Bars{.in = in, .seq = md::BarSequence(in.id, from)});
-            settlements_.emplace(in.id, Settlement{});
+            // 从起点往前一个周期查起：第一根线那时有效的费率，是起点之前结算的
+            const std::int64_t before = cfg_.market.bars_from_ns - kFundingEveryNs;
+            settlements_.emplace(
+                in.id, cfg_.market.bars_from_ns == 0
+                           ? Settlement{}
+                           : Settlement{.history = true, .due = before, .emitted = before});
         }
         staleness_.emplace(venue(), ids, now);
         boost::asio::post(io_, [this] {
@@ -465,6 +475,8 @@ private:
         if (!got)
             return;
         if (const auto* bar = std::get_if<core::Kline>(&msg)) {
+            if (settlements_.at(bar->instrument_id).history)
+                return; // 费率还没补完。这一根等会儿和历史线一起用 REST 补
             Bars& b = bars_.at(bar->instrument_id);
             push_bar(b, *bar);
             if (b.seq.gap()) { // 中间缺的早就收盘了，不用等
@@ -503,7 +515,10 @@ private:
     }
 
     // 启动、重连、丢了一根，都是同一个动作：把「下一根」到「该有的最新一根」之间用 REST 补上。
+    // 启动时先等费率补完：线先到的话，策略预热时会把「还没有费率」当成 0 记下来。
     void fill_bars(Bars& b) {
+        if (settlements_.at(b.in.id).history)
+            return;
         const std::int64_t from = b.seq.next_open_ns();
         const auto gap = b.seq.gap();
         // 用币安的时间算哪些已经收盘。本机时钟快了的话，会把没走完的那根当成收盘的
@@ -565,12 +580,14 @@ private:
         Settlement& s = settlements_.at(f.instrument_id);
         if (f.exch_ts < s.last.exch_ts)
             return; // 换连接时慢的那条
+        const bool first = s.last.exch_ts == 0;
         const std::int64_t before = s.last.next_ns;
         s.last = f;
         emit(core::Msg(f));
-        // 到点了才算。交易所临时改结算间隔时，「下次」也会跳，那不是结算
-        if (before != 0 && f.next_ns != before && f.exch_ts >= before - kSec) {
-            s.due = before;
+        // 到点了才算。交易所临时改结算间隔时，「下次」也会跳，那不是结算。
+        // 第一条推送也查一次：启动之后、行情连上之前可能正好结算过，没有「跳」可看
+        if (first || (f.next_ns != before && f.exch_ts >= before - kSec)) {
+            s.due = first ? s.emitted : before;
             s.since = mono_now_ns();
             s.retry_at = s.wait = 0;
             fetch_settlement(f.instrument_id, s);
@@ -578,34 +595,50 @@ private:
     }
 
     void fetch_settlement(std::uint32_t id, Settlement& s) {
-        const std::int64_t now = mono_now_ns();
-        if (s.due == 0 || s.in_flight || now < s.retry_at)
+        const std::int64_t asked = client_->server_now_ns();
+        if (s.due == 0 || s.in_flight || asked == 0 || mono_now_ns() < s.retry_at)
             return;
         s.in_flight = true;
-        // 从上一次发过的之后查起：断线期间隔过去的那次也能补上
+        // 从上一次发过的之后查起：断线期间隔过去的那几次也能补上
         const std::int64_t from = s.emitted != 0 ? s.emitted + kMinuteNs : s.due - kMinuteNs;
-        client_->funding_rates(id, from, [this, id, &s](Result<std::vector<core::Funding>> r) {
-            s.in_flight = false;
-            if (r.outcome == Outcome::Ok)
-                for (core::Funding& f : r.value) {
+        const std::int64_t started = asked - (mono_now_ns() - started_mono_); // 币安的钟
+        client_->funding_rates(
+            id, from, [this, id, &s, asked, started](Result<std::vector<core::Funding>> r) {
+                s.in_flight = false;
+                bool more = false;
+                for (core::Funding& f : r.value) { // 没查成时是空的
                     if (f.next_ns <= s.emitted)
                         continue;
                     s.emitted = f.next_ns;
-                    f.index = s.last.index;
+                    more = true;
+                    // 启动之前就结算的是历史，只给策略看，账户不能当成刚结算的再记一笔
+                    f.settled = f.next_ns > started ? 1 : 2;
+                    f.index = f.settled == 1 ? s.last.index : 0;
                     emit(core::Msg(f));
                 }
-            if (s.emitted >= s.due) {
-                s.due = 0;
-                return;
-            }
-            // 结算之后要过一会儿才查得到。越等越久：这个接口 5 分钟只让查 500 次
-            s.wait = std::clamp(s.wait * 2, 2 * kSec, kMinuteNs);
-            s.retry_at = mono_now_ns() + s.wait;
-            if (mono_now_ns() - s.since > kMinuteNs) {
-                s.since = mono_now_ns();
-                warn("品种 %u 结算一分钟了还查不到实际费率：%s", id, r.error.c_str());
-            }
-        });
+                const bool ok = r.outcome == Outcome::Ok;
+                const std::int64_t hour = asked / kHourNs * kHourNs; // 不会有比这更晚的结算
+                if (more && s.emitted < hour) { // 一次最多 200 条，接着要，直到没有新的
+                    s.retry_at = s.wait = 0;
+                    return fetch_settlement(id, s);
+                }
+                if (ok && std::exchange(s.history, false))
+                    fill_bars(bars_.at(id));
+                // 结算之后要过一会儿才查得到。所以刚过整点时「没有」不算数，这个点可能正好有一次
+                if (ok && s.emitted >= s.due && (s.emitted >= hour || asked - hour >= kMinuteNs)) {
+                    s.due = 0;
+                    return;
+                }
+                // 越等越久：这个接口 5 分钟只让查 500 次。启动时 K 线在等它，不能等太久
+                s.wait = std::clamp(s.wait * 2, 2 * kSec, s.history ? 10 * kSec : kMinuteNs);
+                s.retry_at = mono_now_ns() + s.wait;
+                if (s.history || mono_now_ns() - s.since > kMinuteNs) {
+                    s.since = mono_now_ns();
+                    warn("品种 %u 结算过的资金费率还没查到，%lld 秒后再查：%s", id,
+                         static_cast<long long>(s.wait / kSec),
+                         ok ? "交易所还没有" : r.error.c_str());
+                }
+            });
     }
 
     // ---- 账户：启动核对和用户数据流 ----
@@ -1386,6 +1419,7 @@ private:
     EventSink* sink_ = nullptr;
     std::atomic<bool> stopping_{false}; // 别的线程看的
     bool stopped_ = false;              // io 线程看的
+    std::int64_t started_mono_ = 0;     // start 那一刻的单调时钟
     std::atomic<std::int64_t> heartbeat_{0};
     std::atomic<std::uint64_t> market_reconnects_{0}, user_reconnects_{0}, bad_frames_{0},
         bar_conflicts_{0}, unknown_orders_{0}, deadman_failures_{0};
