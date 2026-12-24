@@ -977,9 +977,10 @@ TEST(EndToEnd, MembersComeAndGoExactlyAsInTheBacktest) {
     const std::map<std::uint32_t, std::vector<Member>> members = {
         {2, {{at(-30), at(10)}, {at(20), INT64_MAX}}}, // 移出，又移回
         {3, {{at(-9000), at(30)}}},                    // 下架，从此没有行情
-        {4, {{at(-9000), at(42)}}},                    // 移出的时候进程没开着，行情还有
-        {5, {{at(-9000), at(42)}}},                    // 下架的时候进程没开着
-        {6, {{at(-90'000), at(-9000)}}},               // 早就走了，配置里没有它，也没有行情
+        {4, {{at(-9000), at(42)}}},                    // 移出的时候进程没开着，行情还有。
+                                    // 停机之前的名单里还没写它要走，重启时换了新的一份
+        {5, {{at(-9000), at(42)}}},      // 下架的时候进程没开着
+        {6, {{at(-90'000), at(-9000)}}}, // 早就走了，配置里没有它，也没有行情
     };
     const std::int64_t alone = at(15); // 这一分钟只有品种 2 有线，它又不在名单里：不该为它调用一次
 
@@ -995,7 +996,9 @@ TEST(EndToEnd, MembersComeAndGoExactlyAsInTheBacktest) {
         if (const auto m = members.find(i["id"]); m != members.end())
             for (const auto& [from, to] : m->second)
                 i["members"].push_back({from, to == INT64_MAX ? json() : json(to)});
-    put(w.root / "refdata.json", ref.dump());
+    json old = ref;
+    old["instruments"][3]["members"][0][1] = nullptr;
+    put(w.root / "refdata.json", old.dump());
     w.config["venues"][0]["instruments"] = {1, 2, 3, 4, 5};
     auto dropped = [&](std::uint32_t id, std::int64_t t) {
         return (id == 3 && t >= at(30)) || (id == 5 && t >= at(42)) || (id != 2 && t == alone);
@@ -1014,6 +1017,9 @@ TEST(EndToEnd, MembersComeAndGoExactlyAsInTheBacktest) {
         EXPECT_GT(std::stod(w.position(101, id)), 0) << id;
     EXPECT_EQ(std::stod(w.position(101, 3)), 0);
     w.stop();
+    w.check_replays(); // 核心日志要用当时的品种表重放
+    const std::string before = w.core_logs().at(0);
+    put(w.root / "refdata.json", ref.dump());
     *w.now = restarted;
     w.start();
     w.advance(end - restarted);
@@ -1100,6 +1106,7 @@ TEST(EndToEnd, MembersComeAndGoExactlyAsInTheBacktest) {
     const json doc = json::parse(read_all((w.root / "re/replay.json").string()));
     EXPECT_EQ(doc["members"].size(), 5u);
     EXPECT_EQ(doc["members"]["2"], (json{{at(-30), at(10)}, {at(20), nullptr}}));
+    fs::remove(before);
     w.check_replays();
 }
 

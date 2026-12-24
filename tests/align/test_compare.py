@@ -234,6 +234,11 @@ def test_a_changing_list_explains_some_differences_and_only_those():
     # 在名单里、该平仓的 0 漏发了
     (d,) = report(replay, [*core[:-1], (8, [(1, 0.5)])]).diffs
     assert (d["kind"], d["bar_close_ns"]) == ("count", START + 8 * MIN)
+    # 离开的那一刻没平：没提它，之后也没有再补
+    (d,) = report(replay, [core[0], (3, [(1, 0.4)]), core[2], *core[4:]]).diffs
+    assert (d["kind"], d["bar_close_ns"], d["instrument_id"]) == ("not_closed", START + 3 * MIN, 2)
+    # 那一刻没有行情，后来补上了，就不算
+    assert report(replay, [core[0], (3, [(1, 0.4)]), *core[2:]]).ok
     # 不在名单里却给了仓位
     (d,) = report(replay, [*core[:2], (4, [(1, 0.5), (2, 0.1)]), *core[3:]]).diffs
     assert (d["kind"], d["bar_close_ns"]) == ("count", START + 4 * MIN)
@@ -245,6 +250,14 @@ def test_a_changing_list_explains_some_differences_and_only_those():
     # 成员固定的策略照旧，一个都不去掉
     calls, targets = replay_of((2, 1, 0, [(1, 0.5), (9, 0.0)]))
     assert kinds(c.compare_targets(calls, targets, core_of((2, [(1, 0.5)])), 3)) == ["count"]
+
+
+def test_a_lost_exit_shows_even_when_the_position_was_opened_on_another_day():
+    """日线的策略昨天开仓、今天平：今天的 core 日志里没有这个品种，不能当成「从来没发过它」。"""
+    calls, targets = replay_of((1, 1, 0, [(1, 0.5), (2, 0.5)]), (9, 1, 0, [(1, 0.5), (2, 0.0)]))
+    today = START + 5 * MIN
+    (d,) = c.compare_targets(calls | {"members": {}}, targets, core_of((9, [(1, 0.5)])), 3, today).diffs  # fmt: skip
+    assert (d["kind"], d["bar_close_ns"]) == ("count", START + 9 * MIN)
 
 
 def test_nothing_to_compare_is_not_agreement():

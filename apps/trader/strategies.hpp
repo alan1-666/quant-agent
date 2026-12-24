@@ -40,7 +40,8 @@ approval::Policy policy_of(const Config& config);
 AccountSpec spec_of(const approval::Strategy& manifest);
 // 模块加载以后再核一遍：声明的品种要和清单一样，账户要配得出来，品种在这台机器上有行情（成员会变的，
 // 现在就在名单里的一个都不能少），补的历史够预热。不行就抛异常。
-void confirm(const Config& config, AccountSpec& spec, const backtest::StrategyHost& host);
+void confirm(const Config& config, AccountSpec& spec, const backtest::StrategyHost& host,
+             std::int64_t now);
 // 模块的限额。没有签名的要限时：谁能写登记库，谁就能放一个进来，它占着策略线程不放，实盘就收不到线，
 // 再久一点看门狗会把整个进程杀掉。有签名的不限：批准的就是这份字节，带着限时在模拟盘上跑过；
 // 而限时看的是钟，机器顿一下就可能误停一个实盘策略。
@@ -76,6 +77,7 @@ private:
         std::int64_t due_ns = 0;     // 最近一次到了点的结算，费率可能还没来
         std::int64_t gave_up_ns = 0; // 到这一次为止不再等了
         bool too_late = false;       // 最近这根线来得太晚，已经报过
+        bool live = false;           // 来过实时的线，不只是补的历史：核心线程那边也就有盘口了
     };
     enum class State : std::uint8_t {
         Running,
@@ -116,7 +118,7 @@ private:
     bool demoted_since(std::uint32_t strategy, std::int64_t issued_ns) const;
     void adopt_orphan(const AccountSpec& spec, std::int64_t now);
     void retire(Instance& s, std::int64_t now, const std::string& why);
-    void load_module(Instance& s) const;
+    void load_module(Instance& s, std::int64_t now) const;
     void open_module(Instance& s, std::int64_t now);
     void close_module(Instance& s);
     void trap(Instance& s, std::int64_t now, const std::string& why);

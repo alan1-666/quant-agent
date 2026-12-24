@@ -56,7 +56,8 @@ AccountSpec spec_of(const approval::Strategy& m) {
             .instruments = m.instruments};
 }
 
-void confirm(const Config& config, AccountSpec& spec, const backtest::StrategyHost& host) {
+void confirm(const Config& config, AccountSpec& spec, const backtest::StrategyHost& host,
+             std::int64_t now) {
     auto listed = spec.instruments, declared = host.spec().instruments;
     std::ranges::sort(listed);
     std::ranges::sort(declared);
@@ -74,7 +75,7 @@ void confirm(const Config& config, AccountSpec& spec, const backtest::StrategyHo
         if (std::ranges::find(venue.instruments, i.id) != venue.instruments.end())
             return true;
         missing += " " + std::to_string(i.id);
-        if (!i.members.empty() && i.members.back().end_ns == INT64_MAX)
+        if (!i.members.empty() && i.next_listed(now) == now)
             current += " " + std::to_string(i.id);
         return false;
     });
@@ -344,7 +345,7 @@ void Strategies::consider(const std::string& name, std::int64_t now) {
         s.issued_at_ns = m.issued_at_ns;
         s.expires_at_ns = m.expires_at_ns;
         try {
-            load_module(s);
+            load_module(s, now);
         } catch (const std::exception& e) {
             if (!trusted) // 内容没变，结果也不会变，下一分钟不用再编一遍
                 tried_[name].why = e.what();
@@ -391,10 +392,10 @@ void Strategies::retire(Instance& s, std::int64_t now, const std::string& why) {
 
 // ---- 模块的一生 ----
 
-void Strategies::load_module(Instance& s) const {
+void Strategies::load_module(Instance& s, std::int64_t now) const {
     s.host = std::make_unique<backtest::StrategyHost>(s.wasm, config_.refdata,
                                                       limits_for(s.issued_at_ns));
-    confirm(config_, s.spec, *s.host);
+    confirm(config_, s.spec, *s.host, now);
     const auto& traded = config_.venue_of(s.spec.account_id).instruments;
     s.feeds = s.host->instruments();
     std::erase_if(s.feeds, [&](const Instrument& i) {
@@ -452,7 +453,7 @@ void Strategies::on_admin(const AdminCmd& cmd, std::int64_t now) {
     } else if (s.state == State::Stopped) {
         // 重新来一个实例再预热。接着用旧的不行：它以为自己的仓位还在，可能很久都不再发目标
         try {
-            load_module(s);
+            load_module(s, now);
             open_module(s, now);
             s.state = State::Running;
             status(s.spec.strategy_id, StrategyStatus::State::Loaded, now);
@@ -509,6 +510,7 @@ void Strategies::on_market(const Stamped& m, std::int64_t now) {
                                   .detail = {{"open_time_ns", k->open_time_ns}}});
         s.too_late = too_late;
         s.bars.push_back({*k, now, m.mono_ns});
+        s.live |= k->backfill == 0;
         while (s.bars.front().k.open_time_ns < keep_from)
             s.bars.pop_front();
     } else if (auto* f = std::get_if<Funding>(&m.msg); f && !f->settled) {
@@ -716,10 +718,17 @@ void Strategies::run(Instance& s, std::int64_t open_time, std::int64_t now) {
                             to_double(b.volume, instruments[k].qty_exp), rate,
                             w == weights_.end() ? 0.0 : w->second});
         }
-        // 没有行情的品种不能发目标：核心线程等不到它的价格，会让整组都作废
+        // 核心线程没有它价格的品种不能发目标：一直等不到，整组都作废，而且作废的会并进下一组，从此
+        // 一组都执行不了。只看有没有线不够：下架以后交易所的历史接口可能照样给平线，盘口却再也没有
         auto quoted = [&](std::uint32_t id) {
-            const auto& bars = series_[id].bars;
-            return !bars.empty() && bars.back().k.open_time_ns >= open_time - kMinuteNs;
+            const Series& x = series_[id];
+            return x.live && x.bars.back().k.open_time_ns >= open_time - kMinuteNs;
+        };
+        // 还在名单里的也可能已经下架，只是名单还没重写。策略归零时会带上它，没有仓位就不用发
+        auto idle = [&](const Instrument& i, double weight) {
+            auto w = weights_.find({s.spec.strategy_id, i.id});
+            return s.host->spec().rolling && !i.members.empty() && !series_[i.id].live &&
+                   weight == 0 && (w == weights_.end() || w->second == 0);
         };
         // 没列进配置的，SDK 只许给它 0，意思就是没有仓位，去掉就行。不是 0 的不能去掉了事：
         // 一买一卖只做了一边，停下来让人看
@@ -727,7 +736,7 @@ void Strategies::run(Instance& s, std::int64_t open_time, std::int64_t now) {
         for (const auto& t : s.host->run(close, warmup, [](std::uint32_t) { return true; }))
             if (auto i = std::ranges::find(s.feeds, t.instrument_id, &Instrument::id);
                 i != s.feeds.end()) {
-                if (s.host->listed(*i, close) || quoted(i->id))
+                if (s.host->listed(*i, close) ? !idle(*i, t.weight) : quoted(i->id))
                     targets.push_back(t);
             } else if (t.weight != 0)
                 throw wasm::StrategyError("给品种 " + std::to_string(t.instrument_id) +

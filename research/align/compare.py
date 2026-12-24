@@ -118,17 +118,25 @@ def compare_targets(
     本来就会不一样的去掉，去完是空的就当没有输出：
       - 那一刻不在名单里的。重放那边全去掉：交易进程不管模块说多少，都按 0 算。core 那边只去掉 0：
         别的数说明名单没起作用，要报出来。
-      - 重放那边，权重是 0、core 里又从来没出现过的品种。多半是配置里没列它，交易进程不发。
+      - 重放那边，权重是 0、两边又都从来没给过仓位的品种。多半是配置里没列它，交易进程不发。
+        只看 core 不行：昨天开的仓今天才平，今天的日志里可能就没有它，漏发的平仓会被当成没事。
+    离开名单的那一刻要平仓的 0 是交易进程补的，重放里没有，所以单独查：core 从那一刻起第一次提到它
+    必须是 0。
     """
     members = calls.get("members")
-    traded = set(core["instrument_id"][core["strategy_id"] == strategy_id].tolist())
+    own = core[core["strategy_id"] == strategy_id]
+    traded = {*own["instrument_id"].tolist(), *targets["instrument_id"][targets["weight"] != 0].tolist()}  # fmt: skip
+
+    def listed(t: int, instrument: int) -> bool:
+        spans = members.get(instrument)
+        return spans is None or any(a <= t and (b is None or t < b) for a, b in spans)
 
     def away(t: int, instrument: int) -> bool:
-        spans = members.get(instrument)
-        return spans is not None and not any(a <= t - MINUTE_NS and (b is None or t < b) for a, b in spans)  # fmt: skip
+        return not (listed(t - MINUTE_NS, instrument) and listed(t, instrument))
 
     outputs: dict[int, list[dict]] = defaultdict(list)  # 收盘时刻 → 这一刻的非空输出
     silent: dict[int, str] = {}  # 有调用但没有输出的时刻，和原因
+    formal: set[int] = set()  # 不是预热的调用
     n_calls = row = 0
     boots = calls["boot"].tolist()
     ids, bits = targets["instrument_id"].tolist(), _bits(targets["weight"])
@@ -142,6 +150,7 @@ def compare_targets(
             silent.setdefault(t, "预热，输出不算")
             continue
         n_calls += 1
+        formal.add(t)
         legs = list(zip(ids[first:row], bits[first:row], strict=True))
         if members is not None:
             legs = [(k, w) for k, w in legs if not away(t, k) and (w not in ZEROS or k in traded)]
@@ -164,6 +173,11 @@ def compare_targets(
                 g["n"] -= len(g["legs"]) - len(kept)
                 g["legs"] = kept
             sent[t] = [g for g in groups if g["n"]]
+        for k, t in sorted((k, t) for k in traded & members.keys() for t in formal
+                           if listed(t - MINUTE_NS, k) and not listed(t, k)):  # fmt: skip
+            after = own["weight"][(own["instrument_id"] == k) & (own["bar_close_ns"] >= t)]
+            if len(after) == 0 or after[0] != 0:
+                diffs.append({"kind": "not_closed", "bar_close_ns": t, "instrument_id": k})
     for t in sorted(outputs.keys() | sent.keys()):
         mine, theirs = outputs.get(t, []), sent.get(t, [])
         for a, b in _align(mine, theirs):
