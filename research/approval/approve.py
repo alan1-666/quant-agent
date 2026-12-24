@@ -14,6 +14,7 @@ from decimal import Decimal
 from pathlib import Path
 
 from research.approval import keys
+from research.gates import evaluate
 from research.mcp_server.server import DAY_NS, Config, warnings_for
 from research.registry import store
 
@@ -91,6 +92,18 @@ def cautions(params: dict, result: dict) -> list[str]:
     return warnings_for(params, result) + ([f"{'、'.join(cheap)}算少了，绩效偏高"] if cheap else [])
 
 
+def circuit_line(c: dict) -> str:
+    """回测里没有交易机的熔断，所以单独说一句：上线多久会被它锁住。c 是 evaluate.circuit 算的。"""
+    head = f"交易机的熔断（当日亏 {c['day_loss']:.1%} 只许减仓，回撤 {c['drawdown']:.1%} 停机）回测里没有算"
+    if not c["starts"]:
+        return f"{head}；训练段里交易不满一年，说不出多久会碰到"
+    middle = f"中位第 {c['median_day']} 天" if c["median_day"] else "中位数在一年以上"
+    return (
+        f"{head}。按这次批的 {c['leverage_bp'] / 10**4:g} 倍杠杆，训练段里每月 1 号上线一次，{c['starts']} 次里 14 天内被锁住的 {c['within_14_days']:.0%}，"
+        f"60 天内 {c['within_60_days']:.0%}，一年内 {c['within_365_days']:.0%}，{middle}。锁住以后要人恢复，上面的收益和夏普就不是实际会跑出来的"
+    )
+
+
 def approve(
     cfg: Config, conn, candidate_id: int, *, stage: str, account_id: int, capital: int, leverage_bp: int, days: int,
     who: str, sign: Callable[[str], dict], ask: Callable[[str], str] = input, show: Callable[[str], None] = print,
@@ -119,6 +132,9 @@ def approve(
         raise Refused("门 5 的结果是上一次进模拟盘时的，不算数。降级回来以后要重新跑满，再跑一次门 5")  # fmt: skip
     show("本地重跑回测 ……")
     job = rerun(cfg, conn, candidate_id, wasm)
+    # 门 2 里那份是 1 倍杠杆的。杠杆是批的人现在定的，倍数越高锁得越早，所以按要批的倍数重算
+    train = evaluate.backtest(cfg, wasm, *evaluate.train_range(cfg))
+    locked = evaluate.circuit(train, evaluate.rules()["circuit"], leverage_bp)
 
     note = conn.execute("select rationale from proposal where candidate_id = %s", (candidate_id,)).fetchone()  # fmt: skip
     money = f"{Decimal(capital).scaleb(-8).normalize():,f}"
@@ -139,6 +155,7 @@ def approve(
         f"{plain(str(p['from']))} 到 {plain(str(p['to']))}，收益 {m['total_return']:.1%}，夏普 {m['sharpe']:.2f}，最大回撤 {m['max_drawdown']:.1%}\n"
         f"全部参数 {plain(json.dumps(p, ensure_ascii=False))}"
     )
+    show(f"熔断：{circuit_line(locked)}")
     for w in cautions(p, job["result"]):
         show(f"！！注意：{plain(w)}")
     show(

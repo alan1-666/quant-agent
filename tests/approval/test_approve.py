@@ -4,22 +4,25 @@ import json
 import os
 import subprocess
 import sys
-import time
 from datetime import date
 
+import numpy as np
 import pytest
 from cryptography.hazmat.primitives import serialization as ser
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 
 from research.approval import keys
 from research.approval.approve import Refused, approve, differences, plain
+from research.data import colfile
 from research.mcp_server.server import DAY_NS, Config
 from research.registry import store
 
 NOW = 1_800_000_000_000_000_000
 RESULT = {"metrics": {"total_return": 0.1, "sharpe": 1.5, "max_drawdown": -0.2}, "years": [{"period": "2025", "return": 0.1}],
-          "range": {"first_ns": 1735689600 * 10**9, "last_ns": 1767225600 * 10**9}, "trading": {"risk_rejects": 0}}  # fmt: skip
+          "range": {"first_ns": 1735689600 * 10**9, "last_ns": 1767225600 * 10**9}, "trading": {"risk_rejects": 0},
+          "equity": {"initial": "10000.0"}}  # fmt: skip
 PARAMS = {"from": "2025-01-01", "to": "2026-01-01", "fee_mult": 1.0, "slip_mult": 1.0, "algo": "passive"}  # fmt: skip
+HOURS = np.arange("2024-01-01", "2026-06-01", dtype="datetime64[h]")
 
 
 # ---- 钥匙
@@ -73,11 +76,17 @@ class World:
         self.conn, self.cid, self.local = conn, cid, RESULT
         self.key = Ed25519PrivateKey.generate()
         self.code, self.shown, self.answer = 0, [], None
+        self.usd = np.full(len(HOURS), 10_000)  # 训练段每小时的权益，默认从没交易过
+        self.ns = HOURS.astype("datetime64[ns]").astype("<i8")
+        colfile.write_dataset(tmp_path / "binance_um/BTCUSDT/bars", {"open_time_ns": self.ns})
+        (tmp_path / "r").write_text('{"instruments": []}')
         self.cfg = Config(database_url="", lockbox_start=date(2026, 6, 1), data_dir=tmp_path, refdata=tmp_path / "r", run_backtest=self.run)  # fmt: skip
 
     def run(self, cfg, wasm, params, out):
         assert wasm.read_bytes() == store.wasm(self.conn, self.cid)
         (out / "result.json").write_text(json.dumps(self.local))
+        colfile.write_dataset(out / "equity", {"time_ns": self.ns, "equity": self.usd * 10**8})
+        colfile.write_dataset(out / "fills", {"instrument_id": np.array([], dtype="<i8")})
         return self.code, "策略 panic"
 
     def ask(self, prompt):
@@ -109,9 +118,11 @@ def world(conn, paper, tmp_path):
 
 
 def pass_gate(conn, cid, gate, ok):
+    # 起点用数据库的钟：它在容器里，和本机会差几毫秒到几十毫秒，拿两边的钟比先后，测试偶尔会红
     conn.execute(
-        "insert into gate_result (candidate_id, gate, env_sha256, passed, detail) values (%s, %s, %s, %s, %s)",
-        (cid, gate, f"{ok}", ok, json.dumps({"score": gate, "start_ns": time.time_ns()})),
+        "insert into gate_result (candidate_id, gate, env_sha256, passed, detail) values (%s, %s, %s, %s, "
+        "jsonb_build_object('score', %s::int, 'start_ns', (extract(epoch from now()) * 1000000)::bigint * 1000))",
+        (cid, gate, f"{ok}", ok, gate),
     )
 
 
@@ -201,6 +212,27 @@ def test_the_human_sees_why_a_backtest_is_not_to_be_trusted(world):
     assert '"fee_mult": 0.0' in text and "！！注意：手续费算少了" in text and "滑点算少" not in text
     assert "风控拦下 12 次" in text and "绩效不可信" in text
     assert "实际只有 2025-01-01 到 2026-01-01" in text and "X<U+001B> 缺 9 分钟" in text
+
+
+def test_the_human_sees_how_soon_the_circuit_would_trip_at_the_approved_leverage(world):
+    """回测里没有交易机的熔断。签的人要在夏普旁边看到多久会被锁住，而且按他现在批的杠杆算，不是 1 倍的。"""
+
+    def shown(leverage_bp):
+        world.shown.clear()
+        world.approve(leverage_bp=leverage_bp)
+        [line] = [s for s in world.shown if s.startswith("熔断：")]
+        return line
+
+    assert "不满一年" in shown(10_000)  # 从没交易过
+    # 每月 10 号盘中跌 1.6%，当天涨回来
+    day = (HOURS.astype("datetime64[D]") - HOURS.astype("datetime64[M]")).astype(int) + 1
+    world.usd[(day == 10) & (HOURS.astype(int) % 24 == 5)] = 9_840
+    line = shown(10_000)
+    assert "当日亏 3.0% 只许减仓，回撤 10.0% 停机" in line and "按这次批的 1 倍杠杆" in line
+    assert "16 次里 14 天内被锁住的 0%" in line and "中位数在一年以上" in line
+    line = shown(20_000)  # 2 倍就是一天亏 3.2%
+    assert "按这次批的 2 倍杠杆" in line and "16 次里 14 天内被锁住的 100%" in line
+    assert "中位第 10 天" in line
 
 
 @pytest.mark.parametrize(

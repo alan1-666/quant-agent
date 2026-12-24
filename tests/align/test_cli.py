@@ -1,17 +1,14 @@
 """命令行和读取：数据湖、库、重放和回测的输出目录。最后一段用真的回测程序走一遍，没编就跳过。"""
 
 import json
-import os
 import subprocess
 import sys
 import types
-import uuid
 from datetime import UTC, date, datetime
 
 import httpx
 import numpy as np
 import polars as pl
-import psycopg
 import pytest
 
 import research.data
@@ -193,17 +190,11 @@ def test_backtest_fills_at_midnight_fall_on_the_right_day(tmp_path):
 
 
 @pytest.fixture
-def db(monkeypatch):
-    if "QUANT_DATABASE_URL" not in os.environ:
-        pytest.skip("需要 Postgres：设置 QUANT_DATABASE_URL")
-    url, schema = os.environ["QUANT_DATABASE_URL"], f"test_{uuid.uuid4().hex[:12]}"
-    with psycopg.connect(url, autocommit=True) as conn:
-        conn.execute(f"create schema {schema}")
-        conn.execute(f"set search_path to {schema}")
+def db(database_url, monkeypatch):
+    monkeypatch.setenv("QUANT_DATABASE_URL", database_url)
+    with cli.store.connect() as conn:
         conn.execute((REPO / "research/live/schema.sql").read_text())
-        monkeypatch.setenv("QUANT_DATABASE_URL", f"{url}?options=-csearch_path%3D{schema}")
         yield conn
-        conn.execute(f"drop schema {schema} cascade")
 
 
 def ship(conn, live, *, account=7, strategy=3, mode="paper", boot=1):

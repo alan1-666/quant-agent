@@ -1,6 +1,4 @@
-import os
 import shutil
-import uuid
 from pathlib import Path
 
 import psycopg
@@ -8,24 +6,15 @@ import pytest
 
 from research.registry import build, store
 
-pytestmark = pytest.mark.skipif(
-    "QUANT_DATABASE_URL" not in os.environ, reason="需要 Postgres：设置 QUANT_DATABASE_URL"
-)
-
 SEED = (Path(__file__).parents[2] / "strategies/seed/src/lib.rs").read_text()
 WASM = b"\0asm fake"
 
 
 @pytest.fixture
-def conn():
-    c = store.connect()
-    schema = f"test_{uuid.uuid4().hex[:12]}"
-    c.execute(f"create schema {schema}")
-    c.execute(f"set search_path to {schema}")
-    store.init_schema(c)
-    yield c
-    c.execute(f"drop schema {schema} cascade")
-    c.close()
+def conn(database_url):
+    with store.connect(database_url) as c:
+        store.init_schema(c)
+        yield c
 
 
 class FakeBuild:

@@ -92,7 +92,7 @@ def test_a_run_survives_every_kind_of_bad_answer(loop, model, db):
         seed = store.submit(c, strip_tests((REPO / "strategies/seed/src/lib.rs").read_text()))["id"]
         for sql in (
             "insert into gate_result (candidate_id, gate, env_sha256, passed, detail) values (%s, 3, 'x', true, %s)",
-            "insert into lockbox_opening (source_sha256, candidate_id, result) values ('x', %s, %s)",
+            "insert into lockbox_opening (source_sha256, candidate_id, result, daily, end_ns) values ('x', %s, %s, '{}', 0)",
         ):
             c.execute(sql, (seed, json.dumps({"lockbox": {"sharpe": secret}})))
 

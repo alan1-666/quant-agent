@@ -12,21 +12,14 @@ from research.data.colfile import write_dataset
 from research.ops import __main__ as ops
 from research.registry import store
 
-pytestmark = pytest.mark.skipif("QUANT_DATABASE_URL" not in os.environ, reason="需要 Postgres")
-
 NOON = 1_800_000_000 // 86_400 * 86_400 + 12 * 3600  # 某天 UTC 中午
 
 
 @pytest.fixture
-def conn():
-    c = store.connect()
-    schema = f"test_{uuid.uuid4().hex[:12]}"
-    c.execute(f"create schema {schema}")
-    c.execute(f"set search_path to {schema}")
-    ops.init(c)
-    yield c
-    c.execute(f"drop schema {schema} cascade")
-    c.close()
+def conn(database_url):
+    with store.connect(database_url) as c:
+        ops.init(c)
+        yield c
 
 
 def lake(tmp_path, record_age_h=1.0, index_age_h=1.0, bars_age_h=1.0, chunks=3, now=None):

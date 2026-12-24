@@ -2,7 +2,7 @@
   "comment": "锁箱：从这一天（UTC，含）起的行情，agent 和研究循环都看不到，只在晋级门 3 用一次。换模型时要核对它仍在模型训练截止日之后。",
   "lockbox_start": "2026-06-01",
   "gates": {
-    "comment": "晋级门的阈值，改动要人定。含义见 docs/notes/gates.md。",
+    "comment": "晋级门的阈值，改动要人定。含义见 docs/notes/gates.md。lockbox_min_days 和 lockbox_same 是暂定的，还没有人定过。",
     "folds": 5,
     "min_days": 365,
     "min_fills": 30,
@@ -16,7 +16,14 @@
     "last_year_keep": 0.5,
     "deflated_sharpe": 0.9,
     "lockbox_sharpe": 0.5,
-    "max_correlation": 0.7
+    "lockbox_min_days": 90,
+    "lockbox_same": 0.99,
+    "max_correlation": 0.7,
+    "circuit": {
+      "comment": "交易机的两条熔断：比 UTC 当天开始时跌了 day_loss 就只许减仓，比最高点跌了 drawdown 就停机，锁住以后要人恢复。要和交易机 trader.json 里各账户的 day_loss、drawdown 一致，改一边就要改另一边。门 2 和批准界面用它算「上线后第几天会被锁住」，只给人看，不影响过不过。",
+      "day_loss": 0.03,
+      "drawdown": 0.1
+    }
   },
   "align": {
     "comment": "门 5 和对齐测试第 3 项的阈值：模拟盘和同期回测最多差多少。暂定，没有依据，等模拟盘有几天数据后由人定。含义见 docs/notes/replay-align.md。",

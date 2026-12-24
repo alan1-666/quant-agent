@@ -1,5 +1,3 @@
-import os
-import uuid
 from pathlib import Path
 
 import pytest
@@ -10,19 +8,12 @@ LIVE_SCHEMA = Path(__file__).parents[2] / "research/live/schema.sql"
 
 
 @pytest.fixture
-def conn():
+def conn(database_url):
     """一个临时 schema，登记库和实盘结果的表都建好。"""
-    if "QUANT_DATABASE_URL" not in os.environ:
-        pytest.skip("需要 Postgres：设置 QUANT_DATABASE_URL")
-    c = store.connect()
-    schema = f"test_{uuid.uuid4().hex[:12]}"
-    c.execute(f"create schema {schema}")
-    c.execute(f"set search_path to {schema}")
-    store.init_schema(c)
-    c.execute(LIVE_SCHEMA.read_text())
-    yield c
-    c.execute(f"drop schema {schema} cascade")
-    c.close()
+    with store.connect(database_url) as c:
+        store.init_schema(c)
+        c.execute(LIVE_SCHEMA.read_text())
+        yield c
 
 
 @pytest.fixture
