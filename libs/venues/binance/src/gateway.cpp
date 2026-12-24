@@ -623,10 +623,14 @@ private:
                     s.retry_at = s.wait = 0;
                     return fetch_settlement(id, s);
                 }
-                if (ok && std::exchange(s.history, false))
+                // 结算之后要过一会儿才查得到。所以刚过整点时「没有」不算数，这个点可能正好有一次。
+                // 启动时的线也等着：不等的话，整点收盘的那根配上一次的费率，下回启动又配这一次的，
+                // 同一分钟两次看到的不一样。不照以前的间隔猜这个点有没有，交易所会临时改间隔。
+                // 真的没有结算时，过了整点一分钟再问一次就放，最多等一分多钟
+                const bool unsure = s.emitted < hour && asked - hour < kMinuteNs;
+                if (ok && !unsure && std::exchange(s.history, false))
                     fill_bars(bars_.at(id));
-                // 结算之后要过一会儿才查得到。所以刚过整点时「没有」不算数，这个点可能正好有一次
-                if (ok && s.emitted >= s.due && (s.emitted >= hour || asked - hour >= kMinuteNs)) {
+                if (ok && !unsure && s.emitted >= s.due) {
                     s.due = 0;
                     return;
                 }

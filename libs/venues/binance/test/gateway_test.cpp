@@ -469,19 +469,44 @@ TEST_P(BinanceGatewayOnce, SettlementsDuringAnOutageAreAllRecovered) {
 }
 
 // 启动之后不到一秒就是整点。对时要等下一圈，所以历史是过了整点才查的，那一次还查不到。
-// K 线不等它；接着查，查到了算刚结算的：按启动那一刻分，不按查的时候，也不看本机的钟。
+// K 线等着它；查到了算刚结算的：按启动那一刻分，不按查的时候，也不看本机的钟。
+// 之前是 8 小时一次，这一次只隔 4 小时：照上一次的间隔猜，会以为这个点没有。
 TEST_P(BinanceGatewayOnce, SettlementRightAfterStartIsLive) {
     const std::int64_t hour = minute / kHour * kHour; // 本机的钟早就过了这个整点
     ex.skew_ns = hour - 900'000'000 - core::utc_now_ns();
+    cfg.market.instruments = {btc()};
+    cfg.market.bars_from_ns = hour - 6 * kHour;
+    ex.settle_funding("BTCUSDT", (hour - 12 * kHour) / 1'000'000, 10'000);
+    ex.settle_funding("BTCUSDT", (hour - 4 * kHour) / 1'000'000, 11'000);
+    start();
+    // 第一次查到前两次结算，第二次什么都没有
+    ASSERT_TRUE(run_until([&] { return ex.count("GET", "/fapi/v1/fundingRate") == 2; }));
+    ex.settle_funding("BTCUSDT", hour / 1'000'000, 22'000);
+    ASSERT_TRUE(wait_bar(1, hour - 3 * kMin));
+    ASSERT_EQ(settled().size(), 3u); // K 线来的时候已经都在前面了
+    EXPECT_EQ(settled()[1].settled, 2u);
+    EXPECT_EQ(settled()[2].next_ns, hour);
+    EXPECT_EQ(settled()[2].settled, 1u);
+}
+
+// 刚过整点启动，而这个点交易所没有结算（8 小时才一次的品种，多数整点都是这样）。
+// K 线等到过了一分钟、再问一次还是没有，就放，不会一直等。
+TEST_P(BinanceGatewayOnce, HourWithoutSettlementHoldsBarsForAMinuteOnly) {
+    const std::int64_t hour = minute / kHour * kHour;
+    ex.skew_ns = hour + 55'000'000'000 - core::utc_now_ns();
+    cfg.market.instruments = {btc()};
     cfg.market.bars_from_ns = hour - 10 * kMin;
-    ex.settle_funding("BTCUSDT", hour / 1'000'000 - 3'600'000, 11'000);
+    ex.settle_funding("BTCUSDT", (hour - 3 * kHour) / 1'000'000, 11'000);
+    std::int64_t asked_ms = 0; // 放 K 线之前最后一次问，是什么时候
+    ex.before = [&](const Req& r) -> std::optional<Reply> {
+        if (r.path == "/fapi/v1/fundingRate")
+            asked_ms = ex.now_ms();
+        return {};
+    };
     start();
     ASSERT_TRUE(wait_bar(1, hour - 3 * kMin));
-    ex.settle_funding("BTCUSDT", hour / 1'000'000, 22'000);
-    ASSERT_TRUE(run_until([&] { return settled().size() == 2; }));
-    EXPECT_EQ(settled()[0].settled, 2u);
-    EXPECT_EQ(settled()[1].next_ns, hour);
-    EXPECT_EQ(settled()[1].settled, 1u);
+    EXPECT_GE(asked_ms, hour / 1'000'000 + 59'900); // 假交易所和网关的钟差几毫秒
+    EXPECT_EQ(settled().size(), 1u);
 }
 
 // 历史早就补完了，第一条推送还没来，这中间结算了一次。没有推送告诉我们「下次」跳了，也要补上，

@@ -52,6 +52,7 @@ private:
         core::Funding at_settlement{};    // 结算那一刻之前的最后一次
         std::int64_t next_funding_ms = 0; // 还没发过的最早一次结算（整点）
         bool funding_busy = false;
+        bool funding_done = false; // 最近那次确定没有，启动时的 K 线不用再等它
         std::int64_t funding_at = 0;
     };
     void load();
@@ -77,6 +78,7 @@ private:
     std::int64_t ping_at_ = 0, load_at_ = 0, check_at_ = 0, subscribe_at_ = 0;
     bool loading_ = false, loaded_ = false, accounts_ready_ = false;
     std::int64_t live_funding_ms_; // 启动后的第一个整点。这之前的结算算历史，账户不记账
+    std::int64_t started_mono_;    // 启动的时刻。按交易所的钟校过上面那个以后清零
     std::vector<Instrument> instruments_;
     md::Staleness staleness_;
     std::vector<core::MdStatus> status_;

@@ -43,6 +43,7 @@ Market::Market(Context& ctx)
     : ctx_(ctx), client_(ctx.io, ctx.tls, ctx.config.client, ctx.throttle),
       parser_(ctx.config.market.instruments),
       live_funding_ms_((utc_now_ns() / kMsNs / kHourMs + 1) * kHourMs),
+      started_mono_(mono_now_ns()),
       staleness_(core::Venue::Hyperliquid, ids(ctx.config), utc_now_ns()) {
     // 每小时整点结算。第一根线那时有效的费率，是起点之前最近那个整点结的，从它补起
     const std::int64_t from_ms = ctx.config.market.bars_from_ns / kMsNs;
@@ -144,6 +145,13 @@ void Market::on_frame(std::uint32_t conn, std::int64_t recv_ts, std::string_view
     }
     ctx_.metrics.parse.record(mono_now_ns() - begin);
     ctx_.chain_ms = std::max(ctx_.chain_ms, f.exch_ms);
+    // 本机的钟慢、又正好在整点前后启动时，启动前就结算过的会被当成刚结算的，再记一笔。
+    // 取晚的那个：推送里的时间可能是很久以前最后一次变动的，不能反过来把起点拨早
+    if (f.exch_ms > 0 && started_mono_ != 0) {
+        const std::int64_t start_ms =
+            f.exch_ms - (mono_now_ns() - std::exchange(started_mono_, 0)) / kMsNs;
+        live_funding_ms_ = std::max(live_funding_ms_, (start_ms / kHourMs + 1) * kHourMs);
+    }
 
     using Kind = MarketFrame::Kind;
     switch (f.kind) {
@@ -158,9 +166,14 @@ void Market::on_frame(std::uint32_t conn, std::int64_t recv_ts, std::string_view
         break;
     }
     case Kind::Funding: {
-        const auto& x = std::get<core::Funding>(f.msg);
+        // 这个推送不带时间，解析时只能按本机的钟写下一次结算。交易所的钟走在前面时以它为准，
+        // 时间也要带上：下游靠它分清「下一次」变了是到点了，还是交易所改了时间
+        auto x = std::get<core::Funding>(f.msg);
+        const std::int64_t now_ms = std::max(recv_ts / kMsNs, ctx_.chain_ms);
+        x.exch_ts = ctx_.chain_ms * kMsNs;
+        x.next_ns = (now_ms / kHourMs + 1) * kHourMs * kMsNs;
         Instrument& i = at(x.instrument_id);
-        if (recv_ts / kMsNs < std::max(i.next_funding_ms, live_funding_ms_))
+        if (now_ms < std::max(i.next_funding_ms, live_funding_ms_))
             i.at_settlement = x;
         i.funding = x;
         ctx_.emit(x);
@@ -293,7 +306,7 @@ void Market::push(Instrument& i, Kline bar, std::int64_t chain_ms) {
 
 void Market::fetch_funding(Instrument& i) {
     i.funding_busy = true;
-    client_.funding(i.info.symbol, i.next_funding_ms, [this, &i](auto r) {
+    client_.funding(i.info.symbol, i.next_funding_ms, [this, &i, asked = ctx_.chain_ms](auto r) {
         i.funding_busy = false;
         i.funding_at = mono_now_ns() + 5 * kSecond;
         if (!r.ok())
@@ -316,8 +329,14 @@ void Market::fetch_funding(Instrument& i) {
             i.next_funding_ms = (ms / kHourMs + 1) * kHourMs;
             i.funding_at = 0; // 有进展，后面还有欠的就马上接着要
         }
-        if (i.first && ctx_.chain_ms >= i.next_funding_ms)
-            log(i.info.symbol + " 的历史资金费率还没给全，5 秒后再拉。K 线等它补完再开始");
+        if (!i.first || i.funding_done || i.funding_at == 0)
+            return;
+        // 结算过一会儿才查得到，所以刚过整点时「没有」不算数。过了一分钟还没有，就是这次真的没有：
+        // 不能让 K 线等到下一个整点，那期间整个场所都不能用
+        i.funding_done = asked % kHourMs >= kMinuteMs;
+        log(i.info.symbol + (i.funding_done
+                                 ? " 最近的资金费交易所没有给，K 线不等了，先用上一次的费率"
+                                 : " 的历史资金费率还没给全，5 秒后再拉。K 线等它补完再开始"));
     });
 }
 
@@ -346,7 +365,7 @@ void Market::tick(std::int64_t mono) {
         // 启动时先等费率补完：线先到的话，策略预热时会把「还没有费率」当成 0 记下来。
         // 平时过了整点 2 秒才去问，太早多半还查不到；启动时 K 线在等，到了整点就问。
         const bool owed = ctx_.chain_ms >= i.next_funding_ms + (i.first ? 0 : 2 * kSettleMs);
-        if (!i.fetching && mono >= i.fetch_at && !(i.first && owed) &&
+        if (!i.fetching && mono >= i.fetch_at && !(i.first && owed && !i.funding_done) &&
             ctx_.chain_ms >= end_ms + (i.seen_from(end_ms) ? kSettleMs : quiet_ms(open_ms)))
             fetch_bars(i);
         if (owed && !i.funding_busy && mono >= i.funding_at &&
