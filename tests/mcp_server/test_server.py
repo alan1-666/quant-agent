@@ -471,7 +471,7 @@ def test_warnings_say_what_the_result_cannot_support(cfg):
     assert "2025-01-31" in short
     assert "BTCUSDT" in missing and "120 分钟" in missing
     assert "2 次" in blocked and "5 次" in blocked
-    assert "binance_um/BTCUSDT" in proxy
+    assert "价格和成交量都借自 binance_um/BTCUSDT" in proxy and "用到成交量的策略" in proxy
 
     s.cfg.run_backtest = FakeRunner()  # 数据齐、没拦过单、价格是自己的：没有警告
     clean = s.ok("submit_candidate", source=SEED + "//")["id"]

@@ -106,7 +106,7 @@ class Dataset(BaseModel):
     has_funding: bool
     maker_fee: str  # 比例，0.0002 = 2 个基点
     taker_fee: str
-    price_from: str | None  # 不为空：价格是从这个来源借的，不是这个场所自己的
+    price_from: str | None  # 不为空：价格和成交量是从这个来源借的，不是这个场所自己的
 
 
 class CoinPool(BaseModel):
@@ -273,7 +273,8 @@ def warnings_for(params: dict, result: dict) -> list[str]:
         )
     for symbol, source in result.get("price_proxy", {}).items():
         out.append(
-            f"{symbol} 的价格借自 {source}。持仓短于 1 小时的策略，结论不可信；"
+            f"{symbol} 的价格和成交量都借自 {source}。持仓短于 1 小时的策略，结论不可信；"
+            "用到成交量的策略，结论也不可信：模拟盘和实盘里看到的是这个场所自己的成交量；"
             "收益相差几个百分点以内的两个策略，分不出好坏"
         )
     return out
@@ -367,7 +368,7 @@ def create_server(cfg: Config) -> MCPServer:
     def list_datasets() -> list[Dataset | CoinPool]:
         """有哪些场所的哪些品种、哪段时间可以回测，以及各自的费率。日期是 UTC，date_from 含、date_to 不含。
         kind 是 perp（永续，可以做空，有资金费）或 spot（链上池子，不能做空，没有资金费）。
-        一个策略可以同时用几个永续品种，现货不能和永续混用；要换场所就把源码里的品种编号换成那个场所的，另交一份。
+        一个策略只能用一个场所的品种，可以同时用几个；要换场所就把源码里的品种编号换成那个场所的，另交一份。
         symbol 是「多币种名单」的那条是几十个会进出的币，instrument_ids 是全部编号，用法见它的 note。"""
         info = {i["id"]: i for i in json.loads(cfg.refdata.read_text())["instruments"]}
         out: list[Dataset | CoinPool] = []
