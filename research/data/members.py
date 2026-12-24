@@ -6,6 +6,7 @@
 
 一个币可以进出名单几次，几段写进同一个列文件：段内一分钟都不能缺，段和段之间断开，
 回测看到断开一天以上就当它下线。名单期内下架的，数据截到下架那一刻。
+哪几段时间在名单里还写进 refdata.json 的 members：交易进程的行情没有断开，要靠它才知道谁在名单里。
 可以随时中断，重跑会接着来。一个币出问题就排除它，别的照常，最后列出原因、退出码 1。
 """
 
@@ -33,6 +34,9 @@ WORKERS = 4  # 数据站是 CDN，但也别一下子开几十个连接
 # 0.9 / 4.0 / 8.1 / 14 个基点，往上取整。取最冷清的月份是宁可多算。表格见 docs/notes/multicoin.md。
 SLIPPAGE = [(1e9, "0.0002"), (3e7, "0.0005"), (5e6, "0.001"), (0.0, "0.002")]
 
+# 没有下架日期的永续，exchangeInfo 的 deliveryDate 写的是这个：2100-12-25
+NEVER_MS = 4_133_404_800_000
+
 TICK_LIMIT = 0.045  # 风控的价格带是 5%，吃单的保护价自己占 0.5%，剩下的留给一个 tick
 
 
@@ -44,6 +48,19 @@ def segments(member_months: list[str]) -> list[Span]:
             out[-1] = (out[-1][0], m)
         else:
             out.append((m, m))
+    return out
+
+
+def member_ns(spans: list[Span], latest: str, delisted_ms: int) -> list[list[int | None]]:
+    """refdata.json 里的 members：[[起, 止], …]，纳秒，左闭右开。
+
+    latest 是名单写到的最后一个月。含它的那一段止写 null：名单几个月才重选一次，写成月底的话，
+    下个月一到所有币都算不在名单里，仓位会全部平掉。
+    """
+    out = []
+    for first, last in spans:
+        end = min(bn.month_end_ms(last) if last < latest else NEVER_MS, delisted_ms)
+        out.append([bn._month_ms(first) * 1_000_000, None if end >= NEVER_MS else end * 1_000_000])
     return out
 
 
@@ -202,6 +219,7 @@ def main(root: Path, only: list[str] | None = None, *, dry_run: bool = False, pr
 def run(client: httpx.Client, root: Path, members: dict[str, list[str]], prune: bool) -> None:
     ids = json.loads((REPO / "config/instruments.json").read_text())["binance_um"]
     lockbox = json.loads((REPO / "config/research.json").read_text())["lockbox_start"][:7]
+    latest = json.loads((REPO / "config/universe.json").read_text())["rule"]["last"]
     info = bn.rest(client, f"{bn.REST}/exchangeInfo", {}).raise_for_status().json()
     root.mkdir(parents=True, exist_ok=True)
     (root / "exchangeInfo.json").write_text(json.dumps(info))
@@ -218,6 +236,7 @@ def run(client: httpx.Client, root: Path, members: dict[str, list[str]], prune: 
             download(client, root, wanted(root, {symbol: span}))
             settle(client, root, symbol, spans)
             done = convert(root, symbol, spans, entry["price_exp"], cut)
+            entry["members"] = member_ns(spans, latest, cut or NEVER_MS)
             entry["slippage"] = slippage_for(quietest_month(root, symbol, span, lockbox, cut))
         except (bn.DataError, httpx.HTTPError, pl.exceptions.PolarsError) as e:
             # 一直连不上、4xx、内容解析不了，都只算这一个币的。限频不在里面，它要整个停下

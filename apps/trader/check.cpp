@@ -87,7 +87,8 @@ std::string check(const Config& config, std::int64_t now) {
                 if (const auto why = TrialCompile(config.program, m.wasm).wait(); !why.empty())
                     throw std::invalid_argument(why);
             confirm(config, spec,
-                    backtest::StrategyHost(m.wasm, config.refdata, limits_for(m.issued_at_ns)));
+                    backtest::StrategyHost(m.wasm, config.refdata, limits_for(m.issued_at_ns)),
+                    now);
             if (const auto [it, first] = owner.emplace(m.account_id, m.strategy_id); !first)
                 throw std::invalid_argument("账户 " + to_string(m.account_id) + " 已经被策略 " +
                                             to_string(it->second) + " 占用");

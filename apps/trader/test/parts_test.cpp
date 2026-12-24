@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <fstream>
 #include <map>
+#include <memory>
 #include <set>
 #include <string_view>
 #include <sys/socket.h>
@@ -225,6 +226,20 @@ TEST(TraderCheck, RefusesAStrategyThatCouldNeverSpeak) {
     expect("策略 3：不会加载。配置里 binance_um 的 instruments 没有这些品种，收不到行情：1");
     w.strategy(3, 101, basket_strategy(1, 0.5, 2), {1, 2}); // 成员会变，还有一个能用
     expect("策略 3：账户 101，");
+    // 没列出来的那个，走了的没关系；现在就在名单里的不行，回测里有它
+    json ref = json::parse(read_all((w.root / "refdata.json").string()));
+    auto until = [&](const json& end) {
+        ref["instruments"][0]["members"] = json::array({json::array({0, end})});
+        put(w.root / "refdata.json", ref.dump());
+    };
+    until(1);
+    expect("策略 3：账户 101，");
+    // 一直在的，和已经定了哪天下架、今天还在的
+    for (const json& end : {json(), json(*w.now + kHourNs)}) {
+        until(end);
+        expect("策略 3：不会加载。这些品种现在就在名单里，配置里 binance_um 的 instruments "
+               "却没有：1");
+    }
     w.config["venues"][0]["instruments"] = {1, 2};
     w.strategy(3, 101, pair_strategy(), {1, 2});
     expect("策略 3：账户 101，");
@@ -830,6 +845,134 @@ TEST(TraderStrategies, BarsOutOfOrderAreRefusedAndReported) {
     ASSERT_EQ(calls.size(), 6u);
     for (std::size_t k = 1; k < calls.size(); ++k)
         EXPECT_EQ(calls[k].head.now_ns, calls[k - 1].head.now_ns + kMinuteNs);
+}
+
+namespace {
+
+using Legs = std::map<std::uint32_t, double>;
+
+// 只有策略线程，线一根根地喂。策略 3 在两个品种上平分 0.5；品种 2 的成员段是 members，null 是不写。
+struct Listing {
+    explicit Listing(const json& members) {
+        if (!members.is_null()) {
+            json ref = json::parse(read_all((w.root / "refdata.json").string()));
+            ref["instruments"][1]["members"] = members;
+            put(w.root / "refdata.json", ref.dump());
+        }
+        w.strategy(3, 101, share_strategy(2, 0.5), {1, 2});
+        c = w.load();
+        s = std::make_unique<Strategies>(
+            c, *w.now, events, std::set<std::uint32_t>{},
+            [this](const FromStrategy& m) {
+                delete m.spec;
+                if (auto* t = std::get_if<TargetWeight>(&m.msg))
+                    sent[t->bar_close_ns][t->instrument_id] = t->weight;
+            },
+            [] {});
+        drain(); // 装上
+    }
+    void drain() {
+        while (s->step(*w.now)) {
+        }
+    }
+    void feed(std::uint32_t id, std::int64_t open, bool backfill = false) {
+        Kline k = FakeGateway::bar(c.refdata.at(id - 1), open);
+        k.backfill = backfill ? 1 : 0;
+        s->on_market({.msg = k, .mono_ns = 0}, *w.now);
+    }
+    void hold(double weight) {
+        s->on_core(StrategyView{.strategy_id = 3, .instrument_id = 2, .position_weight = weight});
+    }
+
+    World w;
+    Config c;
+    Events events;
+    std::map<std::int64_t, Legs> sent; // 收盘时刻 → 品种 → 目标
+    std::unique_ptr<Strategies> s;
+};
+
+} // namespace
+
+// 离开名单的品种要给一个
+// 0，可是没有行情的不能给：核心线程等不到它的价格，别的品种的目标也跟着作废。
+// 等它有了行情，仓位又还在，再补上。
+TEST(TraderStrategies, ALeaverWithoutPricesDoesNotHoldUpTheOthers) {
+    const std::int64_t leaves = kNoon + 3 * kMinuteNs;
+    Listing l(json::array({json::array({0, leaves})}));
+    auto& [w, c, events, sent, s] = l;
+    auto drain = [&] { l.drain(); };
+    auto feed = [&](std::uint32_t id, std::int64_t open) { l.feed(id, open); };
+    *w.now = leaves - kMinuteNs + kSecondNs; // 品种 2 的历史等了两分钟也没来，不等了
+    for (std::int64_t t = kNoon - 5 * kMinuteNs; t < leaves - kMinuteNs; t += kMinuteNs)
+        feed(1, t);
+    drain();
+    EXPECT_TRUE(sent.empty());
+
+    l.hold(0.1);
+    *w.now = leaves;
+    feed(1, leaves - kMinuteNs);
+    *w.now += c.bar_wait_ns;
+    drain();
+    EXPECT_EQ(sent.at(leaves), (Legs{{1, 0.5}}));
+
+    *w.now = leaves + kMinuteNs;
+    feed(2, leaves);
+    feed(1, leaves);
+    drain();
+    EXPECT_EQ(sent.at(leaves + kMinuteNs), (Legs{{1, 0.5}, {2, 0.0}}));
+
+    // 走了的不等它。它的线晚到，本来就不给策略看，不用报
+    *w.now += kMinuteNs;
+    feed(1, leaves + kMinuteNs);
+    drain();
+    EXPECT_TRUE(sent.contains(leaves + 2 * kMinuteNs));
+    events.take();
+    feed(2, leaves + kMinuteNs);
+    EXPECT_TRUE(events.take().empty());
+}
+
+// 停机期间下架的：交易所的历史接口可能照样给平线，盘口却再也没有。只有补来的线，不算有行情。
+TEST(TraderStrategies, BackfilledBarsAreNotProofOfAPrice) {
+    Listing l(json::array({json::array({0, kNoon - 2 * kMinuteNs})}));
+    l.hold(0.1);
+    for (std::int64_t t = kNoon - 5 * kMinuteNs; t < kNoon; t += kMinuteNs)
+        for (std::uint32_t id : {1, 2})
+            l.feed(id, t, true);
+    l.drain(); // 预热完
+    *l.w.now = kNoon + kMinuteNs;
+    l.feed(2, kNoon, true);
+    l.feed(1, kNoon);
+    l.drain();
+    EXPECT_EQ(l.sent.at(kNoon + kMinuteNs), (Legs{{1, 0.5}}));
+
+    *l.w.now += kMinuteNs;
+    l.feed(2, kNoon + kMinuteNs); // 实时的来了
+    l.feed(1, kNoon + kMinuteNs);
+    l.drain();
+    EXPECT_EQ(l.sent.at(kNoon + 2 * kMinuteNs), (Legs{{1, 0.5}, {2, 0.0}}));
+}
+
+// 已经下架、名单还没重写的：策略归零时照样带上它。没有仓位的 0 不用发，发了整组都等不到价格。
+TEST(TraderStrategies, AnIdleZeroIsNotSentForAMemberWithoutAPrice) {
+    auto zero_sent = [](const json& members, double held) {
+        Listing l(members);
+        l.hold(held);
+        *l.w.now = kNoon + 2 * kMinuteNs + kSecondNs; // 品种 2 一根线都没有，等够两分钟
+        for (std::int64_t t = kNoon - 5 * kMinuteNs; t < kNoon + 2 * kMinuteNs; t += kMinuteNs)
+            l.feed(1, t);
+        l.drain();
+        *l.w.now = kNoon + 3 * kMinuteNs;
+        l.feed(1, kNoon + 2 * kMinuteNs);
+        *l.w.now += l.c.bar_wait_ns;
+        l.drain();
+        const Legs legs = l.sent.at(kNoon + 3 * kMinuteNs);
+        EXPECT_EQ(legs.at(1), 0.5);
+        return legs.contains(2);
+    };
+    const json open = json::array({json::array({0, nullptr})});
+    EXPECT_FALSE(zero_sent(open, 0));
+    EXPECT_TRUE(zero_sent(open, 0.1));  // 有仓位的是真要平，不能悄悄去掉
+    EXPECT_TRUE(zero_sent(nullptr, 0)); // 没写成员段的，和以前一样
 }
 
 // 没有签名的模块要限时，有签名的不限：限时看的是钟，机器顿一下不该停掉一个实盘策略。

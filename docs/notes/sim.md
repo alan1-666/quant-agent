@@ -78,9 +78,11 @@ Uniswap 的池子没有订单簿，用另一套成交规则，见 `docs/notes/am
 
 `venue` 是场所，也是数据目录的名字；`kind` 是 `perp` 或 `spot`。这两项必须写明，缺了就报错，不默认成永续：现货被当成永续，回测会让它做空、还能借钱，结果看起来正常但全是错的。
 
+按成交额进出名单的币多一项 `"members": [[起, 止], …]`：哪几段时间在名单里，单位纳秒，左闭右开，从早到晚、不重叠。止写 `null` 是一直有效。没有这一项就是一直在。写错的（空的、倒着的、重叠的、不是整数的）读的时候就报错。怎么用见 `backtest.md`「成员会变的策略」，怎么来的见 `multicoin.md`。
+
 现货还要带池子的参数：`"pool": {"base_decimals": 18, "quote_decimals": 6, "gas_units": 300000, "max_impact": "0.001"}`。
 
-币安的由 `research.data.binance refdata` 从交易所的品种信息生成，池子的由 `research.chain.bars refdata` 生成；各写各的场所，不动别人的。
+币安的由 `research.data.binance refdata` 从交易所的品种信息生成（会进出名单的币由 `universe` 命令写），池子的由 `research.chain.bars refdata` 生成；各写各的场所，不动别人的。
 
 ## 验证
 

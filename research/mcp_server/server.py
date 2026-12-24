@@ -227,6 +227,8 @@ def _visible(cfg: Config, out: Path, rolling: bool) -> Config:
     - 锁箱期才有行情的。留着的话，报错不一样，就能数出锁箱期里新进了几个币。
     - 策略没声明 rolling_members 时，名单里的币（BTC、ETH 除外）。它中途离开名单会被当成停牌，
       仓位一直拿着，绩效不可信；报错和警告还会写出它哪天到哪天有行情。
+
+    留下的也不带成员段（members）：研究用的行情本来就按它切好了，回测结果一样，带上只会从报错里漏出去。
     """
     hidden = frozenset() if rolling else cfg.pool - set(COMPLETE)
     doc = json.loads(cfg.refdata.read_text())
@@ -235,6 +237,8 @@ def _visible(cfg: Config, out: Path, rolling: bool) -> Config:
         if _edges_if_visible(cfg, i["venue"], i["symbol"])
         and not (i["venue"] == "binance_um" and i["symbol"] in hidden)
     ]  # fmt: skip
+    for i in doc["instruments"]:
+        i.pop("members", None)
     (out / "refdata.json").write_text(json.dumps(doc))
     return replace(cfg, refdata=out / "refdata.json")
 

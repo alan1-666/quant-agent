@@ -1,17 +1,19 @@
 // backtest --strategy x.wasm --data data/col --refdata data/refdata.json --out runs/x
 //          [--from 2026-09-01] [--to 2026-12-01] [--capital 10000] [--leverage 1]
 //          [--fee-mult 1] [--slip-mult 1] [--algo passive|immediate] [--input-log 文件]
-// backtest --replay 输入日志 --strategy x.wasm --out runs/x
+// backtest --replay 输入日志 --strategy x.wasm --out runs/x [--refdata data/refdata.json]
 //
 // 日期是 UTC，--from 含、--to 不含。倍数最多四位小数。
 // --input-log 顺便写一份策略输入日志；文件已经有了就接着追加，相当于重启了一次。
 // --replay 不撮合，只把日志里的输入逐条喂给策略，写出每次的目标仓位（见 replay.hpp）。
+// 成员会变的策略要带 --refdata：对齐测试得知道每个币哪几段时间在名单里。
 
 #include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <exception>
 #include <map>
+#include <stdexcept>
 #include <string>
 
 #include "engine.hpp"
@@ -49,9 +51,12 @@ std::int64_t parse_number(const std::string& s, int exp, const char* name) {
 
 // 日志和模块对不上、日志损坏、模块装不上都是「没法重放」，退出码
 // 1；策略当时就崩了的照样算重放成功。
-int run_replay(const std::string& strategy, const std::string& log, const std::string& out) {
+int run_replay(const std::string& strategy, const std::string& log, const std::string& refdata,
+               const std::string& out) {
     try {
-        auto r = backtest::replay(strategy, log);
+        auto r = backtest::replay(strategy, log, refdata);
+        if (r.rolling && refdata.empty())
+            throw std::runtime_error("这个策略的成员会变，要带上交易进程当时用的 --refdata");
         backtest::write(r, out);
         std::printf("重放 %zu 次调用（%zu 次启动），输出 %zu 个目标仓位\n", r.calls.size(), r.boots,
                     r.targets.size());
@@ -92,10 +97,10 @@ int main(int argc, char** argv) {
     backtest::Params p;
     p.strategy = take("strategy", true);
     if (auto log = take("replay"); !log.empty()) {
-        std::string out = take("out", true);
+        std::string out = take("out", true), refdata = take("refdata");
         if (!args.empty())
             usage("重放时不能带 --" + args.begin()->first);
-        return run_replay(p.strategy, log, out);
+        return run_replay(p.strategy, log, refdata, out);
     }
     p.data = take("data", true);
     p.refdata = take("refdata", true);

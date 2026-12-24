@@ -3,15 +3,26 @@
 #include "strategy_host.hpp"
 
 #include <algorithm>
+#include <cstdint>
+#include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <random>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <tuple>
+#include <utility>
+#include <vector>
 
 #include <gtest/gtest.h>
 #include <unistd.h>
 #include <wasmtime.hh>
 
 #include "quant/core/colfile.hpp"
+#include "quant/core/refdata.hpp"
+#include "quant/wasm/input_log.hpp"
 
 using namespace quant;
 using namespace quant::core;
@@ -391,6 +402,277 @@ TEST(Engine, MembersComeAndGoAndLeaveWithNoPosition) {
 
     write(r, w.params(), w.root / "out");
     EXPECT_NE(slurp(w.root / "out/result.json").find("\"close_outs\": 2"), std::string::npos);
+}
+
+// ---- 名单：refdata 里的 members ----
+
+namespace {
+
+constexpr std::int64_t at(int minute) {
+    return kStart + minute * kMin;
+}
+
+// 给 ETH 加上成员段。
+std::string with_members(std::string text, const std::string& members) {
+    return text.insert(text.find("\"tick\"", text.find("ETH")), "\"members\":" + members + ",");
+}
+std::string json_of(const std::vector<Member>& members) {
+    std::string out;
+    for (const auto& m : members)
+        out += (out.empty() ? "[[" : ",[") + std::to_string(m.start_ns) + "," +
+               (m.end_ns == INT64_MAX ? "null" : std::to_string(m.end_ns)) + "]";
+    return out + "]";
+}
+void put(const fs::path& path, const std::string& text) {
+    std::ofstream(path, std::ios::binary | std::ios::trunc) << text;
+}
+
+// 列文件只留名单里的那几段，和 research/align/fetch.py 切出来的一样。资金费多留离开那一刻的一次。
+void cut(const fs::path& dir, const std::vector<Member>& members) {
+    for (const auto& [name, time, tail] :
+         {std::tuple{"bars", "open_time_ns", 0}, {"funding", "funding_time_ns", 1}}) {
+        {
+            Dataset in(dir / name);
+            DatasetWriter out(dir / "cut" / name);
+            const auto t = in.i64(time);
+            auto copy = [&](const char* column, auto values) {
+                std::vector<typename decltype(values)::value_type> kept;
+                for (std::size_t i = 0; i < t.size(); ++i)
+                    if (std::ranges::any_of(members, [&](const Member& m) {
+                            return m.start_ns <= t[i] && t[i] < m.end_ns + tail;
+                        }))
+                        kept.push_back(values[i]);
+                out.add(column, std::span<const typename decltype(values)::value_type>(kept));
+            };
+            for (const char* c : {"open_time_ns", "open", "high", "low", "close", "funding_time_ns",
+                                  "rate", "price"})
+                if (in.has(c))
+                    copy(c, in.i64(c));
+            if (in.has("volume"))
+                copy("volume", in.f64("volume"));
+            out.finish();
+        }
+        fs::remove_all(dir / name);
+        fs::rename(dir / "cut" / name, dir / name);
+    }
+}
+
+// 每次喂给策略的线。持仓比例不比：一边是强制平掉的，一边是下单平掉的，差几分钟。
+struct Fed {
+    std::int64_t now_ns{};
+    std::vector<wasm::layout::BarInput> bars;
+};
+std::vector<Fed> fed(const fs::path& log) {
+    std::vector<Fed> out;
+    wasm::InputLogReader reader(log);
+    while (reader.next()) {
+        if (reader.is_boot())
+            continue;
+        wasm::layout::InputHeader head{};
+        std::memcpy(&head, reader.input().data(), sizeof(head));
+        Fed& f = out.emplace_back(Fed{head.now_ns, {}});
+        f.bars.resize(head.n_bars);
+        std::memcpy(f.bars.data(), reader.input().data() + sizeof(head),
+                    head.n_bars * sizeof(wasm::layout::BarInput));
+        for (auto& b : f.bars)
+            b.position_weight = 0;
+    }
+    return out;
+}
+
+void expect_same_files(const fs::path& a, const fs::path& b) {
+    std::size_t files = 0;
+    for (const auto& f : fs::recursive_directory_iterator(a))
+        if (f.is_regular_file()) {
+            ++files;
+            const auto name = fs::relative(f.path(), a);
+            EXPECT_EQ(slurp(f.path()), slurp(b / name)) << name;
+        }
+    EXPECT_GT(files, 10u);
+}
+
+} // namespace
+
+TEST(Members, AreReadAndChecked) {
+    PairWorld w;
+    const auto path = w.root / "refdata.json";
+    const auto plain = slurp(path);
+    EXPECT_EQ(load_refdata(path)[1].next_listed(7), 7); // 没写就是一直在
+
+    put(path, with_members(plain, "[[10,60],[60,90],[120,null]]")); // 头尾相接的可以
+    const auto eth = load_refdata(path)[1];
+    for (const auto& [from, next] : {std::pair{0, 10},
+                                     {10, 10},
+                                     {59, 59},
+                                     {60, 60},
+                                     {89, 89},
+                                     {90, 120},
+                                     {119, 120},
+                                     {120, 120},
+                                     {1'000, 1'000}})
+        EXPECT_EQ(eth.next_listed(from), next) << from;
+    put(path, with_members(plain, "[[10,60]]"));
+    EXPECT_EQ(load_refdata(path)[1].next_listed(60), INT64_MAX); // 走了就不再回来
+
+    for (const char* bad : {"[]", "null", "{}", "7", "[10,60]", "[[10]]", "[[10,60,90]]",
+                            "[[\"10\",60]]", "[[10.5,60]]", "[[null,60]]", "[[60,60]]", "[[60,10]]",
+                            "[[10,60],[59,90]]", "[[60,90],[10,20]]", "[[10,null],[60,90]]"}) {
+        put(path, with_members(plain, bad));
+        try {
+            load_refdata(path);
+            ADD_FAILURE() << bad << " 没有被拒绝";
+        } catch (const std::invalid_argument& e) {
+            EXPECT_NE(std::string(e.what()).find("ETH：members"), std::string::npos) << e.what();
+        }
+    }
+}
+
+// 行情已经按名单切好的，refdata 里写不写成员段，结果一个字节都不能变：以前跑出来的成绩要还算数。
+TEST(Members, ChangeNothingWhenTheDataIsAlreadyCut) {
+    PairWorld w(true);
+    const auto path = w.root / "refdata.json";
+    const auto plain = slurp(path);
+    const auto listed = with_members(
+        plain, json_of({{at(kListed), at(kAway)}, {at(kAway + kAwayLen), at(kDelisted)}}));
+    auto same = [&](std::int64_t from, std::int64_t to) {
+        auto p = w.params();
+        p.from_ns = from;
+        p.to_ns = to;
+        for (const auto& [out, text] : {std::pair{"plain", &plain}, {"listed", &listed}}) {
+            put(path, *text);
+            write(run(p), p, w.root / out);
+        }
+        expect_same_files(w.root / "plain", w.root / "listed");
+    };
+    same(0, INT64_MAX);
+    same(0, at(kAway));     // 正好停在它离开的那一刻：一直拿到最后，不算离开
+    same(0, at(kDelisted)); // 同上，下架
+    same(at(kAway) - kMin, at(kAway) + 24 * kHour);
+    same(at(kAway), at(kAway + kAwayLen)); // 整段都不在
+
+    // 成员固定的策略不看名单
+    PairWorld fixed;
+    const auto old = run(fixed.params());
+    put(fixed.root / "refdata.json", with_members(slurp(fixed.root / "refdata.json"), "[[0,1]]"));
+    EXPECT_EQ(run(fixed.params()).equity, old.equity);
+}
+
+// 行情一直都有的（交易进程收到的就是这样），段外的不给策略看，离开的那一刻给一个 0。策略看到的、
+// 生效的目标，和用切好的行情跑的逐位相同。
+TEST(Members, MakeUncutDataLookLikeCutData) {
+    PairWorld w;
+    const std::vector<Member> members = {{at(kListed + 1440), at(kAway)},
+                                         {at(kAway + kAwayLen), at(kDelisted - 1440)}};
+    const auto wasm = flip_flop(true);
+    put(w.root / "pair.wasm", {wasm.begin(), wasm.end()});
+    const auto path = w.root / "refdata.json";
+    const auto plain = slurp(path);
+
+    put(path, with_members(plain, json_of(members)));
+    auto p = w.params();
+    p.input_log = w.root / "uncut.log";
+    auto uncut = run(p);
+
+    put(path, plain);
+    cut(p.data / "binance_um/ETH", members);
+    p.input_log = w.root / "cut.log";
+    auto expected = run(p);
+
+    // 同一刻的几个目标谁先谁后不算数：强制平仓的 0 记在策略那几个的前面，补的 0 在后面
+    for (auto* r : {&uncut, &expected})
+        std::ranges::sort(r->targets, {},
+                          [](const auto& t) { return std::pair(t.ts_ns, t.instrument_id); });
+    ASSERT_EQ(uncut.targets.size(), expected.targets.size());
+    std::size_t zeros = 0;
+    for (std::size_t k = 0; k < expected.targets.size(); ++k) {
+        const auto &a = uncut.targets[k], &b = expected.targets[k];
+        EXPECT_EQ(std::tuple(a.ts_ns, a.instrument_id, a.weight),
+                  std::tuple(b.ts_ns, b.instrument_id, b.weight));
+        zeros += b.instrument_id == 2 && b.weight == 0;
+    }
+    EXPECT_EQ(zeros, 2u);
+    EXPECT_EQ(expected.close_outs, 2u);
+    EXPECT_EQ(uncut.close_outs, 0u); // 有行情，自己下单平掉，不用强制平仓
+
+    const auto a = fed(w.root / "uncut.log"), b = fed(w.root / "cut.log");
+    ASSERT_EQ(a.size(), b.size());
+    std::size_t without = 0;
+    for (std::size_t k = 0; k < a.size(); ++k) {
+        ASSERT_EQ(a[k].now_ns, b[k].now_ns);
+        ASSERT_EQ(a[k].bars.size(), b[k].bars.size()) << (a[k].now_ns - kStart) / kMin;
+        ASSERT_EQ(std::memcmp(a[k].bars.data(), b[k].bars.data(),
+                              a[k].bars.size() * sizeof(wasm::layout::BarInput)),
+                  0);
+        without += a[k].bars.size() == 1;
+    }
+    EXPECT_GT(without, static_cast<std::size_t>(kAwayLen));
+
+    std::int64_t position = 0;
+    for (const auto& f : uncut.fills)
+        if (f.instrument_id == 2) {
+            position += f.side == Side::Buy ? f.qty : -f.qty;
+            // 离开以后只剩平仓：一单挂出去没成交再吃单，几分钟的事
+            const bool out = f.ts_ns > at(kAway) + kHour && f.ts_ns < at(kAway + kAwayLen);
+            EXPECT_FALSE(out || f.ts_ns > at(kDelisted - 1440) + kHour);
+        }
+    EXPECT_EQ(position, 0);
+}
+
+// 门 5 只取最近几天的行情，早就离开名单的品种没有目录。这不是数据缺了；该有却没有的照样报错。
+TEST(Members, ExcuseAMissingDirectoryOnlyWhenTheyWereAwayTheWholeTime) {
+    PairWorld w(true);
+    const auto path = w.root / "refdata.json";
+    const auto plain = slurp(path);
+    fs::remove_all(w.root / "col/binance_um/ETH");
+    auto fails = [&](Params p) {
+        try {
+            run(p);
+            ADD_FAILURE() << "没有报错";
+        } catch (const wasm::StrategyError& e) {
+            ADD_FAILURE() << "缺数据不是策略的错：" << e.what();
+        } catch (const std::runtime_error& e) {
+            EXPECT_NE(std::string(e.what()).find("ETH"), std::string::npos) << e.what();
+        }
+    };
+    auto p = w.params();
+    p.from_ns = at(kAway);
+    p.to_ns = at(kAway + kAwayLen);
+    fails(p); // refdata 里没写成员段
+
+    const auto listed =
+        with_members(plain, json_of({{at(kListed), at(kAway)}, {at(kAway + kAwayLen), INT64_MAX}}));
+    put(path, listed);
+    const auto r = run(p);
+    EXPECT_EQ(r.bars, static_cast<std::size_t>(kAwayLen));
+    EXPECT_FALSE(r.fills.empty());
+    for (const auto& t : r.targets)
+        EXPECT_EQ(t.instrument_id, 1u);
+
+    auto touching = p;
+    touching.from_ns -= kMin; // 它在名单里的最后一分钟
+    fails(touching);
+    touching = p;
+    touching.to_ns += kMin; // 它回来的第一分钟
+    fails(touching);
+    // 门 5 就是这样跑的：--from 写得很早，行情只有最近一段
+    // 临时目录是同一个，w 从这里起不能再用
+    PairWorld late(true);
+    fs::remove_all(late.root / "col/binance_um/ETH");
+    put(late.root / "refdata.json", listed);
+    auto early = late.params();
+    early.from_ns = 0;
+    early.to_ns = p.to_ns;
+    fails(early); // BTC 的行情从头就有，那时候 ETH 在名单里
+    cut(late.root / "col/binance_um/BTCUSDT", {{p.from_ns, p.to_ns}});
+    EXPECT_EQ(run(early).equity, r.equity);
+
+    PairWorld fixed; // 成员固定的策略，缺了就是缺了
+    put(fixed.root / "refdata.json", listed);
+    fs::remove_all(fixed.root / "col/binance_um/ETH");
+    auto q = fixed.params();
+    q.from_ns = p.from_ns;
+    q.to_ns = p.to_ns;
+    fails(q);
 }
 
 // 两个品种共用一个现金账户，仍然能从成交明细一分不差地重算出来。资金费也独立重算，

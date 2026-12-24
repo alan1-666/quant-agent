@@ -20,6 +20,7 @@ import numpy as np
 REPO = Path(__file__).resolve().parents[2]
 MINUTE_NS = 60_000_000_000
 DAY_NS = 86_400_000_000_000
+ZEROS = (0, 1 << 63)  # 0.0 和 -0.0 的位模式
 BAR_FIELDS = ("open", "high", "low", "close", "volume")
 RULES = ("match_minutes", "max_unmatched", "max_price_bp", "max_position_gap", "max_fee_bp", "max_return_bp")  # fmt: skip
 
@@ -112,9 +113,30 @@ def compare_targets(
 
     策略「沿用上次」时不发消息，所以重放输出为空的那一刻，core 里也必须什么都没有。
     同一时刻可能有几次输出（重启前后各一次），配对见 _align。
+
+    calls 带着 members 的是成员会变的策略。重放是直接调模块，没有经过交易进程的加工，所以先把两边
+    本来就会不一样的去掉，去完是空的就当没有输出：
+      - 那一刻不在名单里的。重放那边全去掉：交易进程不管模块说多少，都按 0 算。core 那边只去掉 0：
+        别的数说明名单没起作用，要报出来。
+      - 重放那边，权重是 0、两边又都从来没给过仓位的品种。多半是配置里没列它，交易进程不发。
+        只看 core 不行：昨天开的仓今天才平，今天的日志里可能就没有它，漏发的平仓会被当成没事。
+    离开名单的那一刻要平仓的 0 是交易进程补的，重放里没有，所以单独查：core 从那一刻起第一次提到它
+    必须是 0。
     """
+    members = calls.get("members")
+    own = core[core["strategy_id"] == strategy_id]
+    traded = {*own["instrument_id"].tolist(), *targets["instrument_id"][targets["weight"] != 0].tolist()}  # fmt: skip
+
+    def listed(t: int, instrument: int) -> bool:
+        spans = members.get(instrument)
+        return spans is None or any(a <= t and (b is None or t < b) for a, b in spans)
+
+    def away(t: int, instrument: int) -> bool:
+        return not (listed(t - MINUTE_NS, instrument) and listed(t, instrument))
+
     outputs: dict[int, list[dict]] = defaultdict(list)  # 收盘时刻 → 这一刻的非空输出
     silent: dict[int, str] = {}  # 有调用但没有输出的时刻，和原因
+    formal: set[int] = set()  # 不是预热的调用
     n_calls = row = 0
     boots = calls["boot"].tolist()
     ids, bits = targets["instrument_id"].tolist(), _bits(targets["weight"])
@@ -128,10 +150,14 @@ def compare_targets(
             silent.setdefault(t, "预热，输出不算")
             continue
         n_calls += 1
-        if n > 0:
+        formal.add(t)
+        legs = list(zip(ids[first:row], bits[first:row], strict=True))
+        if members is not None:
+            legs = [(k, w) for k, w in legs if not away(t, k) and (w not in ZEROS or k in traded)]
+        if legs:
             # 进程在记下输入之后、发出目标之前死掉，这一次就只有重放有
             last = i + 1 < len(boots) and boots[i + 1] != boots[i]
-            outputs[t].append({"legs": list(zip(ids[first:row], bits[first:row], strict=True)),
+            outputs[t].append({"legs": legs,
                                "boot": boots[i], "last_before_restart": last})  # fmt: skip
         else:
             silent[t] = "策略出错" if n < 0 else "输出为空，沿用上一次的目标"
@@ -140,6 +166,18 @@ def compare_targets(
 
     diffs = []
     sent = _core_outputs(core, strategy_id, start_ns, end_ns)
+    if members is not None:
+        for t, groups in sent.items():
+            for g in groups:
+                kept = [(k, w) for k, w in g["legs"] if not (w in ZEROS and away(t, k))]
+                g["n"] -= len(g["legs"]) - len(kept)
+                g["legs"] = kept
+            sent[t] = [g for g in groups if g["n"]]
+        for k, t in sorted((k, t) for k in traded & members.keys() for t in formal
+                           if listed(t - MINUTE_NS, k) and not listed(t, k)):  # fmt: skip
+            after = own["weight"][(own["instrument_id"] == k) & (own["bar_close_ns"] >= t)]
+            if len(after) == 0 or after[0] != 0:
+                diffs.append({"kind": "not_closed", "bar_close_ns": t, "instrument_id": k})
     for t in sorted(outputs.keys() | sent.keys()):
         mine, theirs = outputs.get(t, []), sent.get(t, [])
         for a, b in _align(mine, theirs):

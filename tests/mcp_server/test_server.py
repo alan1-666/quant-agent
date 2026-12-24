@@ -351,7 +351,7 @@ def coins(cfg, spans):
         folder.mkdir(parents=True)
         np.array([first, last], dtype="<i8").tofile(folder / "open_time_ns.bin")
         entries.append({"id": i, "venue": "binance_um", "kind": "perp", "symbol": symbol, "price_exp": 2,
-                        "qty_exp": 3, "maker_fee": "0.0002", "taker_fee": "0.0005"})  # fmt: skip
+                        "qty_exp": 3, "maker_fee": "0.0002", "taker_fee": "0.0005", "members": [[first, None]]})  # fmt: skip
     cfg.refdata.write_text(json.dumps({"instruments": entries}))
     cfg.instruments = {"binance_um": {s: i for s, (i, *_) in spans.items()}}
     cfg.pool = frozenset(spans)
@@ -410,6 +410,7 @@ def test_pool_coins_only_exist_for_rolling_strategies(cfg, source, sees):
     seen = []
 
     def engine(cfg, wasm, params, out):  # 真程序遇到没有的编号就是这么报的
+        assert "members" not in cfg.refdata.read_text()  # 哪几个月在名单里，一个字都不能给
         seen.extend(i["id"] for i in json.loads(cfg.refdata.read_text())["instruments"])
         return 4, "回测失败：refdata 里没有策略要的品种 17"
 
