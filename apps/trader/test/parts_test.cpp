@@ -13,6 +13,7 @@
 #include <thread>
 #include <utility>
 
+#include "admin.hpp"
 #include "check.hpp"
 #include "paper_gateway.hpp"
 #include "recorder.hpp"
@@ -303,7 +304,8 @@ TEST(TraderState, RoundTrip) {
     s.accounts[101] = {.strategy_id = 3,
                        .marks = {.day = 20'000, .day_start = 7, .peak = INT64_MAX},
                        .fees = -1,
-                       .funding = 2};
+                       .funding = 2,
+                       .gas = 3};
     s.disabled = {4, 5};
     s.leftovers[101] = {{1, 1}, {2, INT64_MIN}};
     save_state(path, s);
@@ -311,6 +313,11 @@ TEST(TraderState, RoundTrip) {
     EXPECT_EQ(to_json(back), to_json(s));
     EXPECT_EQ(back.accounts, s.accounts);
     EXPECT_EQ(back.leftovers, s.leftovers);
+    // 以前的存盘没有 gas 这一项。当 0，不能当成坏文件拒绝启动
+    json old = to_json(s);
+    old["accounts"]["101"].erase("gas");
+    s.accounts[101].gas = 0;
+    EXPECT_EQ(state_from_json(old).accounts, s.accounts);
 }
 
 // ---- 重放能不能发现不一致 ----
@@ -864,6 +871,132 @@ TEST(TraderResults, KeepsLinesUntilTheDiskWorksAgain) {
     EXPECT_EQ(w.results("event").size(), 2u);
     EXPECT_EQ(w.results("event")[1]["seq"], 2);
     EXPECT_EQ(w.results("equity").size(), 1u);
+}
+
+// 直接喂给 admin 线程一串核心线程的消息，等它处理完、写完。
+void through_admin(World& w, const std::vector<CoreOut>& messages, SavedState saved = {}) {
+    const Config c = w.load();
+    for (const auto& dir : {c.state_dir, c.results_dir})
+        fs::create_directories(dir);
+    Events events;
+    std::atomic<std::size_t> given{0};
+    static std::atomic<std::int64_t> boot{42}; // 每次的结果文件名要不一样
+    Admin admin(c, ++boot, std::string(64, 'c'), std::move(saved), events,
+                {.next =
+                     [&](CoreOut& out) {
+                         if (given == messages.size())
+                             return false;
+                         out = messages[given++];
+                         return true;
+                     },
+                 .command = [](const AdminCmd&) {},
+                 .metrics = [](std::string&) {},
+                 .healthy = [] { return true; },
+                 .clock = w.clock()});
+    admin.start();
+    World::wait_until([&] { return given == messages.size(); }, "消息都取走");
+    admin.stop();
+}
+
+FillView fill_of(std::uint32_t account, std::uint32_t instrument, Side side, std::int64_t price,
+                 std::int64_t qty, Money fee) {
+    ExecReport r;
+    r.ts_ns = kNoon;
+    r.cl_id = 9;
+    r.instrument_id = instrument;
+    r.side = side;
+    r.status = qty > 0 ? OrderStatus::Filled : OrderStatus::Canceled;
+    r.fill_price = price;
+    r.fill_qty = qty;
+    r.fee = fee;
+    return {.strategy_id = 3, .exec = {.recv_ts = kNoon, .account_id = account, .report = r}};
+}
+
+// 有人在这个账户上手工买卖了配置之外的币。那个品种的编号最高位是 1，数据库的列放不下，
+// 灌库会永远停在这一行，后面所有账户的权益和成交都进不去。
+TEST(TraderAdmin, AFillInAnUnknownInstrumentBecomesAnEvent) {
+    World w;
+    through_admin(w, {fill_of(101, 1, Side::Buy, 5'000'000, 100, 250),
+                      fill_of(101, 0x80000005, Side::Sell, 123, 7, 11)});
+    const auto fills = w.results("fill");
+    ASSERT_EQ(fills.size(), 1u);
+    EXPECT_EQ(fills[0]["instrument_id"], 1);
+    const auto told = w.events("foreign_fill");
+    ASSERT_EQ(told.size(), 1u);
+    EXPECT_EQ(told[0]["scope"], "account:101");
+    EXPECT_EQ(told[0]["detail"]["instrument_id"], 0x80000005);
+    EXPECT_EQ(told[0]["detail"]["side"], -1);
+    EXPECT_EQ(told[0]["detail"]["price"], 123);
+    EXPECT_EQ(told[0]["detail"]["qty"], 7);
+    EXPECT_EQ(told[0]["detail"]["fee"], 11);
+    const auto saved = load_state((w.root / "state/state.json").string());
+    EXPECT_EQ(saved.accounts.at(101).fees, 261); // 钱确实花了，照样累计
+}
+
+// 链上实盘的权益里没有 gas，回测和模拟盘是扣过的。不扣的话，衰减监控拿实盘和回测比，永远偏好看。
+TEST(TraderAdmin, OnChainEquityRowsHaveTheGasTakenOut) {
+    World w;
+    json ref = three_venues();
+    put(w.root / "refdata.json", ref.dump());
+    w.config["venues"] = {{{"name", "uniswap_v3_arb"}, {"gateway", "fake"}}};
+    w.config["accounts"] = {{{"account_id", 301},
+                             {"venue", "uniswap_v3_arb"},
+                             {"mode", "live"},
+                             {"gateway", json::object()}},
+                            {{"account_id", 302},
+                             {"venue", "uniswap_v3_arb"},
+                             {"mode", "paper"},
+                             {"paper_cash", "10000"}}};
+    // 一个 ETH 3000 美元，池子收 0.05%。gas 每次 0.01 美元
+    constexpr Money kGas = 1'000'000, kEquity = 5'000 * kMoneyOne;
+    // 卖一个：3000 × 0.0005 = 1.5；买一个：3000 × 0.0005 / 0.9995 = 1.500750375…
+    const Money sold = 150'000'000 + kGas, bought = 150'075'038 + kGas;
+    auto messages = [&](std::uint32_t account) {
+        auto row = [&](std::int64_t minute) {
+            return EquityView{.ts = kNoon + minute * kMinuteNs,
+                              .account_id = account,
+                              .strategy_id = 3,
+                              .equity = kEquity};
+        };
+        AccountView a{};
+        a.account_id = account;
+        a.strategy_id = 3;
+        return std::vector<CoreOut>{a,
+                                    row(0),
+                                    fill_of(account, 3, Side::Sell, 30'000'000, 10'000, sold),
+                                    row(1),
+                                    fill_of(account, 3, Side::Buy, 30'000'000, 10'000, bought),
+                                    row(2),
+                                    fill_of(account, 3, Side::Buy, 0, 0, kGas), // 回滚，只花了 gas
+                                    row(3)};
+    };
+    auto equity = [&](std::uint32_t account) {
+        std::vector<Money> out;
+        for (const auto& e : w.results("equity"))
+            if (e["account_id"] == account)
+                out.push_back(e["equity"]);
+        return out;
+    };
+    through_admin(w, messages(301));
+    through_admin(w, messages(302));
+    EXPECT_EQ(equity(301), (std::vector<Money>{kEquity, kEquity - kGas, kEquity - 2 * kGas,
+                                               kEquity - 3 * kGas}));
+    EXPECT_EQ(equity(302), (std::vector<Money>{kEquity, kEquity, kEquity, kEquity})); // 已经扣过了
+
+    // 重启以后接着累计；换了策略从头算
+    const std::string path = (w.root / "state/state.json").string();
+    AccountView next{};
+    next.account_id = 301;
+    next.strategy_id = 4;
+    const EquityView later{
+        .ts = kNoon + kHourNs, .account_id = 301, .strategy_id = 3, .equity = kEquity};
+    SavedState saved = load_state(path);
+    saved.accounts[301] = {.strategy_id = 3, .marks = {}, .fees = 0, .funding = 0, .gas = 7};
+    through_admin(w, {later, next, later}, saved);
+    const auto rows = equity(301);
+    ASSERT_EQ(rows.size(), 6u);
+    EXPECT_EQ(rows[4], kEquity - 7);
+    EXPECT_EQ(rows[5], kEquity);
 }
 
 // ---- 看门狗 ----

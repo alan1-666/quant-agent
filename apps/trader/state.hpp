@@ -28,10 +28,11 @@ struct SavedState {
         std::uint32_t strategy_id{}; // 换了策略，参照点就从头算
         risk::EquityMarks marks;
         Money fees{}, funding{}; // 这个策略在这个账户上累计的
+        Money gas{};             // fees 里有多少是 gas。只有链上的实盘账户才记，见 admin.cpp
         friend bool operator==(const Account& a, const Account& b) {
             return a.strategy_id == b.strategy_id && a.marks.day == b.marks.day &&
                    a.marks.day_start == b.marks.day_start && a.marks.peak == b.marks.peak &&
-                   a.fees == b.fees && a.funding == b.funding;
+                   a.fees == b.fees && a.funding == b.funding && a.gas == b.gas;
         }
     };
     std::map<std::uint32_t, Account> accounts;

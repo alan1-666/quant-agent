@@ -80,6 +80,14 @@ std::optional<AdminCmd::Kind> parse_kind(std::string_view text) {
     return std::nullopt;
 }
 
+// 池子收走的手续费，倒推出来的：回报里的 fee 是它加上 gas。成交均价不含手续费，买入时多付的部分
+// 按付出去的总数收，所以要除以 (1 − 费率)，和 libs/venues/uniswap_v3 的 settle 是同一个口径。
+// 没成交（只花了 gas）时数量是 0，算出来也是 0。
+Money pool_fee(const Instrument& i, const ExecReport& r) {
+    return mul_div_round(notional(r.fill_price, i.price_exp, r.fill_qty, i.qty_exp), i.taker_fee,
+                         r.side == Side::Buy ? kMoneyOne - i.taker_fee : kMoneyOne);
+}
+
 } // namespace
 
 struct Admin::Server {
@@ -183,7 +191,7 @@ void Admin::take(const CoreOut& m) {
     if (auto* a = std::get_if<AccountView>(&m)) {
         auto& saved = saved_.accounts[a->account_id];
         if (saved.strategy_id != a->strategy_id)
-            saved = {.strategy_id = a->strategy_id, .marks = {}, .fees = 0, .funding = 0};
+            saved = {.strategy_id = a->strategy_id, .marks = {}, .fees = 0, .funding = 0, .gas = 0};
         saved.marks = a->marks;
         if (a->start_sec > saved_.start_sec) {
             saved_.start_sec = a->start_sec;
@@ -203,11 +211,29 @@ void Admin::take(const CoreOut& m) {
     } else if (auto* p = std::get_if<PositionView>(&m)) {
         positions_[{p->account_id, p->instrument_id}] = *p;
     } else if (auto* f = std::get_if<FillView>(&m)) {
-        if (f->exec.report.fill_qty > 0) {
+        const std::uint32_t account = f->exec.account_id;
+        const ExecReport& r = f->exec.report;
+        const Instrument* i = config_.instrument(r.instrument_id);
+        if (r.fill_qty > 0 && i) {
             results_.fill(*f);
             ++fills_;
+        } else if (r.fill_qty > 0) {
+            // 有人在这个账户上手工买卖了配置之外的币。编号是网关临时编的，最高位是 1，数据库的列
+            // 放不下，灌库会永远停在这一行；和行情、回测也对不上。所以只记成事件，不写成交行
+            events_.add(kThread, {.ts = r.ts_ns,
+                                  .kind = "foreign_fill",
+                                  .scope = scope_name(AdminCmd::Scope::Account, account),
+                                  .detail = {{"instrument_id", r.instrument_id},
+                                             {"side", r.side == Side::Buy ? 1 : -1},
+                                             {"price", r.fill_price},
+                                             {"qty", r.fill_qty},
+                                             {"fee", r.fee},
+                                             {"why", "配置之外的品种，多半是有人手工下的单"}}});
         }
-        saved_.accounts[f->exec.account_id].fees += f->exec.report.fee;
+        auto& saved = saved_.accounts[account];
+        saved.fees += r.fee;
+        if (i && i->kind == Kind::Spot && config_.accounts.at(account).mode == approval::Mode::Live)
+            saved.gas += r.fee - pool_fee(*i, r);
         urgent_ = true;
     } else if (auto* paid = std::get_if<FundingView>(&m)) {
         saved_.accounts[paid->account_id].funding += paid->paid;
@@ -223,8 +249,13 @@ void Admin::take(const CoreOut& m) {
                                 {"position", format_fixed(l->position, i ? i->qty_exp : 0)},
                                 {"why", "小于最小名义价值，交易所不收，留在账户里了"}}});
     } else if (auto* e = std::get_if<EquityView>(&m)) {
+        // 链上实盘的权益是「现金加持仓市值」，gas 用 ETH
+        // 付，不在里面；回测和模拟盘是从现金里扣掉的。
+        // 衰减监控拿两边的日收益比，所以写结果时补扣。下单和风控用的权益不动
         const auto& saved = saved_.accounts[e->account_id];
-        results_.equity(*e, saved.fees, saved.funding);
+        EquityView row = *e;
+        row.equity -= saved.gas;
+        results_.equity(row, saved.fees, saved.funding);
     } else if (auto* l = std::get_if<LevelView>(&m)) {
         const SavedState::LevelKey key{l->level.scope, l->level.id};
         levels_[key] = l->level;
