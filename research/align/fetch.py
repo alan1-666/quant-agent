@@ -19,7 +19,7 @@ import numpy as np
 import polars as pl
 
 from research.align.compare import AlignError
-from research.align.load import day_range, instruments, rest_path
+from research.align.load import day_range, instruments, recorded_from_path, rest_path
 from research.data import hyperliquid
 from research.data.binance import HOUR_MS, REST, DataError, _pages, build_bars, build_funding
 from research.data.colfile import write_dataset
@@ -71,7 +71,8 @@ def _missing(day: date, bars: pl.DataFrame | None) -> str:
 def _hyperliquid(client: httpx.Client, root: Path, info: dict, days: list[date]) -> tuple[dict, dict, dict]:  # fmt: skip
     """用录制的行情。录满第一天以后，一分钟都不能少，缺的全部列出来，不拿别家的去填。
 
-    录满第一天之前的，价格和成交量借币安的，只够拿来预热；借了多少根写在返回值里。
+    录满第一天之前的，价格和成交量借币安的，只够给看价格的指标预热：成交量比自己的大好几倍，看成交量的策略不能拿它预热。
+    借了多少根写在返回值里；从哪天起全是自己录的，fetch() 还会写在列文件旁边，比对的日子落在它之前就不给比。
     官方按预言机价格结算资金费，没有录过，用那个整点的开盘价代替；结尾那个零点还没有下一根线，用最后一根的收盘价。
     """
     coin, lake = info["symbol"], root / "lake/hyperliquid"
@@ -113,9 +114,13 @@ def fetch(client: httpx.Client, root: Path, info: dict, first: date, last: date)
         raise AlignError("日期范围不对：结束那天要已经过完（UTC）")
     days = [first + timedelta(i) for i in range((last - first).days + 1)]
     bars, funding, note = convert(client, root, info, days)
-    out = root / "align/col" / info["venue"] / info["symbol"]
-    write_dataset(out / "bars", bars)
-    write_dataset(out / "funding", funding)
+    # 标记先删，最后才写：中途断掉就当整份是借的，不会拿旧的日期给新的列文件作保
+    mark = recorded_from_path(root / "align/col", info)
+    mark.unlink(missing_ok=True)
+    write_dataset(mark.parent / "bars", bars)
+    write_dataset(mark.parent / "funding", funding)
+    if note:
+        mark.write_text(note["recorded_from"])
     return {"bars": len(bars["open_time_ns"]), "funding": len(funding["rate"])} | note
 
 

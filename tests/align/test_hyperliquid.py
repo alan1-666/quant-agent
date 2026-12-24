@@ -60,7 +60,7 @@ def root(tmp_path):
     return tmp_path
 
 
-def binance(asked: list) -> httpx.Client:
+def binance(asked: list, premium: float = 45.37) -> httpx.Client:
     """假的币安：同一时刻比 Hyperliquid 贵 45.37 美元，也就是 10 个基点：错用它的价格，门 5 过不了。"""
 
     def reply(request):
@@ -73,7 +73,7 @@ def binance(asked: list) -> httpx.Client:
         first, last = -(-int(q["startTime"]) // M) * M, int(q["endTime"])
         rows = [candle((t - T0) // M) for t in range(first, last + 1, M)][: int(q["limit"])]
         asked.extend(r["t"] for r in rows)
-        return httpx.Response(200, json=[[r["t"], *(f"{float(r[k]) + 45.37:.2f}" for k in "ohlc"), "10.000", r["T"]] for r in rows])  # fmt: skip
+        return httpx.Response(200, json=[[r["t"], *(f"{float(r[k]) + premium:.2f}" for k in "ohlc"), "10.000", r["T"]] for r in rows])  # fmt: skip
 
     return httpx.Client(transport=httpx.MockTransport(reply))
 
@@ -103,6 +103,23 @@ def test_recorded_days_become_columns_and_only_the_warmup_is_borrowed(root):
     assert np.array_equal(funding["rate"], 1000 + np.arange(N // 60 + 1))
     assert np.array_equal(funding["price"][4 * 24 : -1], OPEN[k::60] * 10)
     assert (funding["price"][0], funding["price"][-1]) == (450_454, CLOSE[-1] * 10)
+
+    # 从哪天起是自己录的，写在列文件旁边，比成交的时候要看。没写的那份，整份都是借的
+    refdata = root / "refdata.json"
+    assert load.instruments(refdata)[1]["recorded_from_ns"] == ms(FULL) * 10**6
+    assert "recorded_from_ns" not in load.instruments(refdata, root / "col")[1]
+
+
+def test_a_fetch_that_died_halfway_does_not_vouch_for_the_new_columns(root, monkeypatch):
+    def full_disk(*_):
+        raise OSError("磁盘满了")
+
+    with binance([]) as client:
+        fetch.fetch(client, root, BTC, FIRST, LAST)
+        monkeypatch.setattr(fetch, "write_dataset", full_disk)
+        with pytest.raises(OSError):
+            fetch.fetch(client, root, BTC, FIRST, LAST)
+    assert "recorded_from_ns" not in load.instruments(root / "refdata.json")[1]
 
 
 def test_everything_that_was_not_recorded_is_listed(root):
@@ -140,7 +157,7 @@ def test_a_pool_has_nothing_to_fetch(root):
 @pytest.mark.skipif(
     not BACKTEST.exists() or not SEED.exists(), reason="需要编好的回测程序和种子策略"
 )
-def test_a_hyperliquid_strategy_passes_the_paper_gate(root, conn, tmp_path):
+def test_a_hyperliquid_strategy_passes_the_paper_gate_on_recorded_days_only(root, conn, tmp_path):
     """种子策略预热 7 天，2026-01-01 进模拟盘，跑满 14 天。模拟盘是另一次回测：全程看 Hyperliquid 自己的行情，成交晚 300 毫秒。"""
     truth = tmp_path / "truth/hyperliquid/BTC"
     top, bottom = np.maximum(OPEN, CLOSE) + 5, np.minimum(OPEN, CLOSE) - 5
@@ -174,3 +191,13 @@ def test_a_hyperliquid_strategy_passes_the_paper_gate(root, conn, tmp_path):
     assert got["passed"], got["detail"]["failures"]
     assert got["detail"]["paper_fills"] > 20
     assert REPO not in cfg.data_dir.parents  # 用的是造的行情，不是本机那份
+
+    # 录制要是 1 月 12 日傍晚才开始，比的 14 天里有 12 天是币安的价格。只差 3 个基点，五个指标都在阈值以内，
+    # 所以不能靠它们拦，一开始就不给比
+    for f in (root / "lake/hyperliquid/klines_1m/BTC").glob("*.parquet"):
+        if f.stem < "2026-01-13":
+            f.unlink()
+    with binance([], premium=13) as client:
+        assert fetch.fetch(client, root, BTC, FIRST, LAST)["recorded_from"] == "2026-01-13"
+    with pytest.raises(load.AlignError, match="2026-01-13 起才是自己录的.*从 2026-01-01 开始.*最早 2026-01-27"):  # fmt: skip
+        gate.run_paper_gate(cfg, conn, cid, gate.aligned, now)

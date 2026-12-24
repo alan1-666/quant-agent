@@ -31,8 +31,23 @@ def messages(paths: list[Path], kind: str) -> np.ndarray | None:
     return np.concatenate(parts) if parts else None
 
 
-def instruments(refdata: Path) -> dict[int, dict]:
-    return {i["id"]: i for i in json.loads(refdata.read_text())["instruments"]}
+def recorded_from_path(data: Path, info: dict) -> Path:
+    """fetch 写在列文件旁边的一个日期：从这天起行情全是自己录的，之前是借的。"""
+    return data / info["venue"] / info["symbol"] / "recorded_from"
+
+
+def instruments(refdata: Path, data: Path | None = None) -> dict[int, dict]:
+    """refdata 里的品种，按编号。价格会借自别家（price_from）、又有自己录的，多带一项 recorded_from_ns，
+    compare_fills 靠它不让借来的价格进比对。
+
+    data 是同期回测读的那份列文件（回测的 --data），不给就当是 fetch 写的 align/col。
+    """
+    data = data or refdata.parent / "align/col"
+    known = {i["id"]: i for i in json.loads(refdata.read_text())["instruments"]}
+    for i in known.values():
+        if i.get("price_from") and (mark := recorded_from_path(data, i)).exists():
+            i["recorded_from_ns"] = day_range(date.fromisoformat(mark.read_text()))[0]
+    return known
 
 
 def rest_path(root: Path, symbol: str, day: date) -> Path:
@@ -76,10 +91,11 @@ def backtest_book(out: Path) -> tuple[Book, int]:
     回测的主动成交记在 K 线开盘的那一刻，也就是上一根收盘、记权益的那一刻，但那条权益里还没有它。
     往后挪 1 纳秒，它才和它的手续费、和模拟盘晚几百毫秒的同一笔落在同一天。挂单成交记在收盘时刻，不用动。
     """
-    initial = Decimal(json.loads((out / "result.json").read_text())["equity"]["initial"])
+    result = json.loads((out / "result.json").read_text())
+    initial = Decimal(result["equity"]["initial"])
     equity, fills = read_dataset(out / "equity"), dict(read_dataset(out / "fills"))
     fills["ts_ns"] = fills["ts_ns"] + (fills["is_maker"] == 0)
-    book = Book(fills, {"ts_ns": equity["time_ns"], "equity": equity["equity"]})  # fmt: skip
+    book = Book(fills, {"ts_ns": equity["time_ns"], "equity": equity["equity"]}, result.get("price_proxy", {}))  # fmt: skip
     return book, int(initial.scaleb(8))
 
 
