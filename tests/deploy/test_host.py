@@ -7,6 +7,7 @@ import re
 import shlex
 import shutil
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
@@ -185,14 +186,13 @@ def test_cleanup_keeps_what_it_must(tmp_path):
         put(tmp_path / "record/binance_um/market-new.rec", 13),
         put(tmp_path / "state/state.json", 400), put(tmp_path / "state/paper-101.json", 400), put(tmp_path / "state/loaded.json", 400),
         put(tmp_path / "journal/301.log", 400), put(tmp_path / "strategies/strategies.d/3/strategy.wasm", 400),
-        put(tmp_path / "state/inputs/3-new.log", 1),
-        # 第二旧的一次启动：有一个文件还新，三个都留
-        put(tmp_path / "state/core-200.rec", 40), put(tmp_path / "state/core-200.out", 5),
+        # 第二旧的一次启动：有一个文件还新，全都留
+        put(tmp_path / "state/core-200.rec", 40), put(tmp_path / "state/core-200.out", 5), put(tmp_path / "state/inputs/3-0a-200.log", 40),
         # 最后一次启动，跑了一年
-        put(tmp_path / "state/core-1000.rec", 365), put(tmp_path / "state/core-1000.out", 365),
+        put(tmp_path / "state/core-1000.rec", 365), put(tmp_path / "state/core-1000.out", 365), put(tmp_path / "state/inputs/3-0a-1000.log", 365),
     ]  # fmt: skip
     gone = [
-        put(tmp_path / "record/binance_um/market-old.rec", 15), put(tmp_path / "state/inputs/3-old.log", 31),
+        put(tmp_path / "record/binance_um/market-old.rec", 15), put(tmp_path / "state/inputs/3-0a-999.log", 31),
         put(tmp_path / "state/core-999.rec", 31), put(tmp_path / "state/core-999.accounts.jsonl", 31), put(tmp_path / "state/core-999.out", 31),
     ]  # fmt: skip
     assert cleanup.cleanup(tmp_path, NOW, free=lambda _: 2 * cleanup.MIN_FREE) is None
@@ -228,20 +228,35 @@ def test_cleanup_makes_room_oldest_first_and_says_when_it_cannot(tmp_path, capsy
 
 
 def test_cleanup_gives_up_old_core_logs_too(tmp_path):
-    """核心日志和录制长得一样快。只删录制的话，录制删光了，盘还是会被它写满。"""
+    """核心日志和录制长得一样快，策略输入日志每次启动又多一份。只删录制的话，录制删光了，盘还是会被它们写满。"""
 
     def boot(start: int, age: float) -> list[Path]:
-        return [put(tmp_path / f"state/core-{start}.{x}", age, 100) for x in ("rec", "out", "accounts.jsonl")]  # fmt: skip
+        return [put(tmp_path / f"state/{x}", age, 75) for x in (f"core-{start}.rec", f"core-{start}.out", f"core-{start}.accounts.jsonl", f"inputs/3-0a-{start}.log")]  # fmt: skip
 
     first, second, running = boot(100, 9), boot(200, 0.01), boot(300, 0)
     record = put(tmp_path / "record/v/a.rec", 5, 100)
     kept = lambda: [p for p in (*first, record, *second, *running) if p.exists()]  # noqa: E731
     used = lambda: sum(p.stat().st_size for p in kept())  # noqa: E731
-    # 差一点够：只删最旧的那次启动，三个文件一起
+    # 差一点够：只删最旧的那次启动，几个文件一起
     assert cleanup.cleanup(tmp_path, NOW, free=lambda _: cleanup.MIN_FREE + 750 - used()) is None
     assert kept() == [record, *second, *running]
     why = cleanup.cleanup(tmp_path, NOW, free=lambda _: 0)
     assert kept() == running and "重启 quant-trader" in why
+
+
+def test_cleanup_knows_the_names_the_real_trader_uses(tmp_path):
+    """文件名是 trader 起的。它改了名、清理没跟上，不会报错，只是再也不删，一直攒到盘满。"""
+    if not TRADER.exists():
+        pytest.skip("先编好 build/release")
+    with Trader(tmp_path) as t:
+        t.deploy(3)
+        t.start().recovered()
+        t.stop()
+        t.start().recovered()
+        cleanup.cleanup(tmp_path, time.time(), free=lambda _: 0)
+    state = tmp_path / "state"  # 只剩最后一次启动的：核心日志三个文件，3 号策略的输入日志一个
+    left = [*state.glob("core-*"), *(state / "inputs").iterdir()]
+    assert sorted(p.name.split("-")[0] for p in left) == ["3", "core", "core", "core"]
 
 
 # ---- 事件 ----
