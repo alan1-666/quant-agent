@@ -30,6 +30,7 @@ def script(path: Path, body: str) -> Path:
 def fake(tmp_path, monkeypatch):
     """PATH 上放一个假 sudo，它转去跑真的包装脚本；脚本里的 systemd-run 换成假的，把参数记下来再执行 -- 后面的命令。"""
     log = tmp_path / "argv.json"
+    (tmp_path / "tmp").mkdir()
     fake_run = script(
         tmp_path / "systemd-run",
         f"#!{sys.executable}\n"
@@ -39,7 +40,7 @@ def fake(tmp_path, monkeypatch):
         f"if os.path.exists({str(tmp_path / 'reply')!r}): exec(open({str(tmp_path / 'reply')!r}).read())\n"
         "cmd = argv[argv.index('--') + 1:]\n"
         "env = dict(a.removeprefix('--setenv=').split('=', 1) for a in argv if a.startswith('--setenv='))\n"
-        f"env |= {{'PATH': {os.environ['PATH']!r}, 'CARGO_HOME': {os.environ.get('CARGO_HOME', str(Path.home() / '.cargo'))!r}, 'RUSTUP_HOME': {os.environ.get('RUSTUP_HOME', str(Path.home() / '.rustup'))!r}}}\n"
+        f"env |= {{'TMPDIR': {str(tmp_path / 'tmp')!r}, 'PATH': {os.environ['PATH']!r}, 'CARGO_HOME': {os.environ.get('CARGO_HOME', str(Path.home() / '.cargo'))!r}, 'RUSTUP_HOME': {os.environ.get('RUSTUP_HOME', str(Path.home() / '.rustup'))!r}}}\n"
         f"cmd = [{sys.executable!r}, *(c.replace('/opt/quant-build/src', {str(REPO)!r}) for c in cmd[1:])]\n"
         "os.execve(cmd[0], cmd, env)\n",
     )
@@ -50,8 +51,7 @@ def fake(tmp_path, monkeypatch):
     monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
     monkeypatch.setenv("QUANT_BUILD_SANDBOX", "1")
     monkeypatch.setenv("QUANT_DATABASE_URL", "postgresql://secret")
-    yield log, tmp_path, wrapper
-    shutil.rmtree("/tmp/quant-build", ignore_errors=True)
+    return log, tmp_path, wrapper
 
 
 def props(argv: list[str]) -> dict[str, str]:

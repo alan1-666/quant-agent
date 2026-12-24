@@ -86,6 +86,8 @@ def test_one_account_serves_one_strategy(conn, paper):
     store.set_stage(conn, a, "PAPER", who="decay", why="")
     sign(conn, b)  # a 退出实盘，账户让出来了
     store.retire(conn, a, who="子", why="")
+    with pytest.raises(ValueError, match="账户 102 是模拟账户"):
+        sign(conn, b, account=102)  # 一个编号在交易机上只能是模拟或实盘中的一种
     paper("d", 101)  # 下线以后模拟账户也让出来
 
 

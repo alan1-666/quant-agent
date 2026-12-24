@@ -73,7 +73,7 @@ def aligned(cfg: Config, conn, d: dict, wasm: bytes, start_ns: int, end_ns: int)
     if first > start_ns or ((mine >= entered) & (mine <= start_ns)).any() and not (theirs <= start_ns).any():  # fmt: skip
         raise RuntimeError(f"到比对的起点 {_utc(start_ns)}，同期回测还没开始交易：{cfg.data_dir} 里的行情从 {_utc(first - 60 * 10**9)} 才有，"
                            f"多半是没预热完。research.align.fetch 的 --from 要从进模拟盘那天（{_utc(entered)[:10]}）再往前数，够策略预热")  # fmt: skip
-    r = compare.compare_fills(live, book, load.instruments(cfg.refdata), capital, start_ns, end_ns, compare.load_rules())  # fmt: skip
+    r = compare.compare_fills(live, book, load.instruments(cfg.refdata, cfg.data_dir), capital, start_ns, end_ns, compare.load_rules())  # fmt: skip
     s = r.summary
     return Deviation(
         ok=r.ok, paper_return=s["live_return"], backtest_return=s["backtest_return"],

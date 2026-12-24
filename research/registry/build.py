@@ -16,6 +16,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -158,7 +159,7 @@ def build(source: str) -> Result:
 
 def main() -> None:
     """隔离区里的入口，由 deploy/research/quant-build 拉起。每次都是空的 /tmp，编完整个丢掉。"""
-    res = _compile(sys.stdin.buffer.read().decode(), Path("/tmp/quant-build"))
+    res = _compile(sys.stdin.buffer.read().decode(), Path(tempfile.gettempdir(), "quant-build"))
     wasm = base64.b64encode(res.wasm).decode() if res.wasm is not None else None
     print(json.dumps({"fingerprint": fingerprint(), "wasm": wasm, "reject_kind": res.reject_kind, "detail": res.detail}))  # fmt: skip
 

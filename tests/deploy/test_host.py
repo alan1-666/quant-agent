@@ -156,8 +156,6 @@ def test_the_real_trader_accepts_the_example(tmp_path):
     """场所和账户里面的字段，trader 加了、去掉了，上面都看不出来，照样例写的配置要到交易机上才被拒绝。"""
     if not TRADER.exists():
         pytest.skip("先编好 build/release")
-    if "paper_cash" in (REPO / "config/trader.example.json").read_text():
-        pytest.skip("等 trader 那一路合进来：样例是照它写的，现在编的这个还不认识。合完删掉这两行")
     text = (HERE / "trader.example.json").read_text().replace("/var/lib/quant", str(tmp_path))
     text = text.replace("/etc/quant/refdata.json", str(REPO / "config/trader.refdata.example.json"))
     (tmp_path / "trader.json").write_text(text)

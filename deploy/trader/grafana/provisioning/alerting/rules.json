@@ -244,7 +244,7 @@
           "labels": {"from": "trader", "severity": "page"},
           "annotations": {
             "summary": "账户 {{ $labels.account }}（策略 {{ $labels.strategy }}）只许减仓，锁在 {{ $labels.scope }}，原因 {{ $labels.reason }}。重启不会放开。",
-            "action": "持仓还在，不会自动平。day_loss：看持仓，决定是留着还是 flatten；strategy_trap：把 state/inputs 里的日志拿去重放，查清以后先 enable（重新加载模块）再 resume，只 resume 会马上又锁上；unknown_order：到交易所网页上核对挂单；manual：人下的命令。查清以后 qctl.sh resume --scope {{ $labels.scope }}。"
+            "action": "持仓还在，不会自动平。day_loss：看持仓，决定是留着还是 flatten；strategy_trap：state/inputs 里一次启动一份日志，文件名最后一段是启动时刻，拿出事那次的去重放（原因写着「跑得太久」的重放不会重现，要改策略），查清以后先 enable（重新加载模块）再 resume，只 resume 会马上又锁上；unknown_order：到交易所网页上核对挂单；manual：人下的命令。查清以后 qctl.sh resume --scope {{ $labels.scope }}。"
           },
           "data": [
             {
@@ -842,7 +842,7 @@
           "labels": {"from": "trader", "severity": "ticket"},
           "annotations": {
             "summary": "{{ $labels.scope }} 最近 10 分钟有 {{ $labels.kind }}。",
-            "action": "详情在 journalctl -u quant-trader 里搜这个名字。原因写在那一行的 why 里。trapped 策略崩了，或者一次跑得太久；rejected 没有加载：签名、哈希、清单不对，或者配置里的 instruments、history_minutes 不够它用；orphan_account 停机期间策略被删，正在平掉；leftover_position 剩下的零头平不掉；funding_missed 停机时错过了资金费；funding_late、bar_* 行情晚到或缺了；short_history 补回来的历史缺了一段，不够它预热：攒够之前策略不会被调用，账户一直只许减仓，手里的仓位没有策略管。"
+            "action": "详情在 journalctl -u quant-trader 里搜这个名字。原因写在那一行的 why 里。trapped 策略崩了、一次跑得太久，或者给 instruments 里没有的品种设了目标；rejected 没有加载：签名、哈希、清单不对，加载要跑太久，或者配置里的 instruments、history_minutes 不够它用；orphan_account 停机期间策略被删，正在平掉；leftover_position 剩下的零头平不掉；funding_missed 停机时错过了资金费；funding_late、bar_* 行情晚到或缺了；short_history 补回来的历史缺了一段，不够它预热：攒够之前策略不会被调用，账户一直只许减仓，手里的仓位没有策略管；foreign_fill 有人在这个账户上手工买卖了配置之外的币；paper_not_reset 换策略时留着平不掉的零头，模拟账户的钱没有重置，和同期回测会对不上。"
           },
           "data": [
             {
@@ -855,7 +855,7 @@
                 "instant": true,
                 "range": false,
                 "editorMode": "code",
-                "expr": "sum by (kind, scope) (quant_events_recent{kind=~\"strategy_trapped|strategy_rejected|orphan_account|leftover_position|funding_missed|funding_late|bar_out_of_order|bar_too_late|short_history\"}) > bool 0"
+                "expr": "sum by (kind, scope) (quant_events_recent{kind=~\"strategy_trapped|strategy_rejected|orphan_account|leftover_position|funding_missed|funding_late|bar_out_of_order|bar_too_late|short_history|foreign_fill|paper_not_reset\"}) > bool 0"
               }
             },
             {

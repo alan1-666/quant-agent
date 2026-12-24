@@ -91,7 +91,6 @@ def test_every_trader_metric_is_real(page):
 # 规则和看板用到、这家网关却没有的指标，和为什么没有也行。三家合起来查的话，只要有一家有就过了：
 # Hyperliquid 被限频曾经就这样一直没有数，也没人知道
 ABSENT = {
-    ("hyperliquid", "rate_limited_total"): "还没有，gateways 那一路在加。合进来这条测试会红，删掉这一行就好",
     ("hyperliquid", "deadman_failures_total"): "没有计数，只写日志。续不上时新的限价单直接拒掉，已经挂着的到点由交易所撤",
     ("hyperliquid", "account_ready"): "它报的是 accounts_refused，同一条告警里两个都看",
     ("hyperliquid", "bad_frames_total"): "它叫 parse_errors_total，同一条告警里两个都看",
@@ -142,8 +141,8 @@ def test_other_metrics_are_agreed_ones():
 def test_event_names_in_the_rules_are_ones_trader_writes():
     source = "".join(p.read_text() for p in (REPO / "apps/trader").glob("*.cpp"))
     kinds = {k for e in EXPRS.values() for n, w in selectors(e) if n == "quant_events_recent" for k in w["kind"].split("|")}  # fmt: skip
-    assert len(kinds) == 10
-    assert [k for k in kinds if f'.kind = "{k}"' not in source] == []
+    assert len(kinds) == 12
+    assert [k for k in kinds if not re.search(rf'\.kind = [^,\n]*"{k}"', source)] == []
 
 
 def test_labels_in_the_messages_survive_the_query():

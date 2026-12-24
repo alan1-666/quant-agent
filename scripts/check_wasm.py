@@ -1,4 +1,4 @@
-"""检查策略模块：不能有任何导入，必须导出约定的四个函数和内存。
+"""检查策略模块：不能有任何导入，必须导出约定的四个函数和内存，大小不超过交易进程的上限。
 
 用法：python scripts/check_wasm.py <模块.wasm>
 """
@@ -6,6 +6,7 @@
 import sys
 
 REQUIRED = {"memory", "qs_spec", "qs_input", "qs_on_bar", "qs_panic_buf"}
+MAX = 1 << 20  # 和 libs/approval/src/approval.cpp 的 kWasmMax 一样，再大交易进程不加载
 
 
 def leb(data: bytes, at: int) -> tuple[int, int]:
@@ -48,9 +49,12 @@ def inspect(data: bytes) -> tuple[list[str], set[str]]:
 
 
 if __name__ == "__main__":
-    imports, exports = inspect(open(sys.argv[1], "rb").read())
+    data = open(sys.argv[1], "rb").read()
+    imports, exports = inspect(data)
     problems = [f"有导入：{i}" for i in imports] + [
         f"缺导出：{e}" for e in sorted(REQUIRED - exports)
     ]
+    if len(data) > MAX:
+        problems.append(f"模块有 {len(data)} 字节，最多 {MAX}：多半是源码里写了很大的常量表")
     print("\n".join(problems) or f"通过：没有导入，导出 {sorted(exports)}")
     sys.exit(bool(problems))

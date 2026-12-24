@@ -14,7 +14,7 @@ def fake_trader_config(root: Path) -> dict:
     dirs = {k: str(root / k) for k in ("strategies_dir", "state_dir", "record_dir", "results_dir")}
     return config | dirs | {
         "refdata": str(REPO / config["refdata"]), "admin_port": 0, "min_free_gb": 0,
-        # 样例里的历史是给真网关的，它一页页地取。假网关一口气全发出来，太长会把去策略线程的队列挤爆。种子策略只要 7 天
+        # 样例里的历史是给真网关的。假网关一口气全发出来，太长只会让测试白等，录制队列也会丢。种子策略只要 7 天
         "history_minutes": 10_200,
         # 其余照抄样例：以后加了必填项，这里不用跟着改
         "venues": [venue | {"gateway": "fake", "options": {"poll_ms": 200}}], "accounts": [account],

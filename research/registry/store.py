@@ -198,6 +198,8 @@ def record_approval(conn, candidate_id: int, *, was: str, payload: str, signatur
         ).fetchone()
         if taken:
             raise ValueError(f"账户 {p['account_id']} 正给候选 {taken['id']} 用，一个账户只能给一个策略")  # fmt: skip
+        if conn.execute("select 1 from deployment where paper_account_id = %s", (p["account_id"],)).fetchone():  # fmt: skip
+            raise ValueError(f"账户 {p['account_id']} 是模拟账户，实盘要用另一个编号")
         now = conn.execute("select stage from candidate where id = %s for update", (candidate_id,)).fetchone()  # fmt: skip
         if now is None or now["stage"] != was:
             raise ValueError(f"候选 {candidate_id} 的阶段在签的过程中变了：看的时候是 {was}，现在是 {now and now['stage']}。查清楚再重新批")  # fmt: skip

@@ -1,1 +1,1 @@
-"""研究侧 Python 代码：Polymarket 测量、策略研究、registry。"""
+"""研究侧 Python 代码：策略研究、登记库、数据、运维。"""
