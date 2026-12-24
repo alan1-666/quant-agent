@@ -68,12 +68,8 @@ struct Guarded {
         return json::parse(http(io, tls, guard->port(), {.target = "/state"}).body)["accounts"][0];
     }
     unsigned command(const std::string& cmd) const {
-        return static_cast<unsigned>(http(io, tls, guard->port(),
-                                          {.method = "POST",
-                                           .target = "/cmd",
-                                           .headers = {{"Content-Type", "application/json"}},
-                                           .body = json{{"cmd", cmd}, {"scope", "all"}}.dump()})
-                                         .status);
+        return static_cast<unsigned>(
+            test::command(io, tls, guard->port(), dir.str(), cmd, "all").status);
     }
 };
 

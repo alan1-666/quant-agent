@@ -183,6 +183,12 @@ TEST_F(GuardProcess, BadConfigIsRefusedWithoutLeaking) {
     refused("price_band_max", account(0, "price_band_max", "1"));
     refused("leverage", [](json& c) { c["accounts"][0]["gateway"]["leverage"] = 3; });
     refused("WETHUSDC_3000", account(2, "symbols", {"WETHUSDC_3000"}));
+    using venues::hyperliquid::Throttle;
+    for (const int weight : {Throttle::kMinWeight - 1, Throttle::kMaxWeight + 1}) // 限频器不收的
+        refused("weight_per_minute", [weight](json& c) {
+            c["interval_seconds"] = 60; // 查得慢，这时 249 其实够用
+            c["accounts"][1]["options"]["weight_per_minute"] = weight;
+        });
 }
 
 // 几个 Hyperliquid 账户共用一份限频。额度不够，锁住的那个会拖慢正常的那个
@@ -208,7 +214,7 @@ TEST_F(GuardProcess, HyperliquidAccountsShareOneBudget) {
         }
     };
     EXPECT_NE(load(2, {500}, 5).find("要写成一样的"), std::string::npos); // 第二个没写，是 400
-    EXPECT_NE(load(2, {500, 100}, 5).find("要写成一样的"), std::string::npos);
+    EXPECT_NE(load(2, {500, 300}, 5).find("要写成一样的"), std::string::npos);
     EXPECT_NE(load(2, {}, 5).find("至少要 496"), std::string::npos);
     EXPECT_EQ(load(2, {496, 496}, 5), "");
     EXPECT_EQ(load(1, {}, 1), "");
@@ -235,10 +241,6 @@ TEST_F(GuardProcess, ExitCodes) {
     refused("账户 101：币安的凭证必须是", [&](json& c) {
         c["accounts"][0]["gateway"]["credentials_file"] =
             file("bad.json", R"({"api_key":"abc-1","secret":"topsecret"})");
-    });
-    refused("账户 201：每分钟的权重", [](json& c) {
-        c["interval_seconds"] = 60;
-        c["accounts"][1]["options"]["weight_per_minute"] = 249; // 够用，但是限频器要 250
     });
     refused("账户 301：节点地址的格式不对", [&](json& c) {
         c["accounts"][2]["options"]["nodes_file"] = file("bad.json", R"({"nodes":["topsecret"]})");
@@ -325,13 +327,7 @@ TEST_F(GuardProcess, WholeLifeAgainstAFakeChain) {
     chain.wallet(me).weth = uni::test::Int(10'000'000'000'000'000);
     pid = start({"--config", path});
     ASSERT_TRUE(run_until(io, [&] { return weth() < uni::test::Int(100'000'000'000'000); }));
-    EXPECT_EQ(http(io, tls, port,
-                   {.method = "POST",
-                    .target = "/cmd",
-                    .headers = {{"Content-Type", "application/json"}},
-                    .body = R"({"cmd":"reset","scope":"account:301"})"})
-                  .status,
-              200);
+    EXPECT_EQ(command(io, tls, port, dir / "state", "reset", "account:301").status, 200);
     EXPECT_FALSE(state()["tripped"].get<bool>());
     ::kill(pid, SIGINT);
     EXPECT_EQ(wait(pid), 0);

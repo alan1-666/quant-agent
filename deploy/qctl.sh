@@ -12,7 +12,9 @@
 #   disable       停用一个策略。注意它会先平仓
 #   enable        重新启用，会重新加载策略模块
 #   trip          叫守护进程马上绕过 trader 撤单平仓，并锁住。trader 没反应时用
-#   reset         解开守护进程的锁，当日亏损从现在的权益重新算
+#   reset         解开守护进程的锁，当日亏损从现在的权益重新算。要用 root 跑：口令在守护自己的目录里。
+#                 它平过仓的话，还要 systemctl restart quant-trader，再 resume：trader 本地记的还是平仓前的持仓，
+#                 重启才会按交易所的实际持仓接管
 #
 # 范围：all、venue:<场所>、account:<号>、strategy:<号>。enable 和 disable 只能是 strategy，trip 和 reset 只能是 account 或 all。
 # 会动持仓的、会放开风控的（flatten、disable、trip、resume、reset）要输入 yes 确认，加 --yes 跳过。
@@ -32,13 +34,18 @@ confirm() {
     [ "$answer" = yes ] || { echo "没有做"; exit 1; }
 }
 
-# 发一条命令。body 里的内容前面都按白名单查过，拼不出别的东西
+# 发一条命令：端口，要不要口令。cmd 和 scope 前面都按白名单查过，拼不出别的东西。
+# 口令走标准输入给 curl，不写在参数里：别的用户用 ps 看得到参数
 post() {
-    local out
-    out=$(curl -sS -m 10 -w '\n%{http_code}' -H 'Content-Type: application/json' -d "$2" "http://127.0.0.1:$1/cmd") ||
+    local out secret=""
+    if [ -n "${2:-}" ]; then
+        secret=$(cat "$2") || { echo "没做成：读不到守护进程的口令。要在交易机上用 root 跑，而且守护进程要起来过" >&2; exit 1; }
+    fi
+    out=$(printf '{"cmd":"%s","scope":"%s"%s}' "$cmd" "$scope" "${secret:+,\"token\":\"$secret\"}" |
+        curl -sS -m 10 -w '\n%{http_code}' -H 'Content-Type: application/json' -d @- "http://127.0.0.1:$1/cmd") ||
         { echo "没做成：127.0.0.1:$1 没有应答" >&2; exit 1; }
     [ "${out##*$'\n'}" = 200 ] || { echo "没做成：${out%%$'\n'*}" >&2; exit 1; }
-    echo "已执行：$2"
+    echo "已执行：$cmd $scope"
 }
 
 # resume 只动写明的那一级。别的级还锁着、或者原因还在马上又锁上了，策略照样动不了，不能只说一句「已执行」
@@ -63,6 +70,9 @@ if left:
     print(f"没有全放开，{scope} 下面的策略还被这些锁着。每一条查清原因以后，照这个范围再 resume：", file=sys.stderr)
     for s in sorted(left):
         print(f"  --scope {s}    {locked[s]['latched']}，原因 {locked[s]['reason']}", file=sys.stderr)
+        if locked[s]["reason"] == "reconcile_diff":
+            print("    本地记的和交易所的持仓对不上，守护进程平过仓就会这样，光 resume 会马上又锁上。先确认交易所那边是对的，"
+                  "在交易机上 systemctl restart quant-trader，等它接管完，再 resume", file=sys.stderr)
     sys.exit(1)
 PY
 }
@@ -119,7 +129,8 @@ PY
 main() {
     local host="" yes="" cmd="" scope="" number='(0|[1-9][0-9]{0,9})'
     export no_proxy='*' # 只连本机，环境里设了代理也不走
-    trader=${QCTL_TRADER_PORT:-8088} guard=${QCTL_GUARD_PORT:-8089} # 改端口只给测试用
+    trader=${QCTL_TRADER_PORT:-8088} guard=${QCTL_GUARD_PORT:-8089} # 改这三个只给测试用
+    local token=${QCTL_RESET_TOKEN:-/var/lib/quant-guard/reset_token}
     while [ $# -gt 0 ]; do
         case $1 in
             --yes) yes=1 ;;
@@ -165,9 +176,10 @@ main() {
     fi
     case $cmd in
         status) status ;;
-        trip | reset) post "$guard" "{\"cmd\":\"$cmd\",\"scope\":\"$scope\"}" ;;
+        trip) post "$guard" ;;
+        reset) post "$guard" "$token" ;;
         *)
-            post "$trader" "{\"cmd\":\"$cmd\",\"scope\":\"$scope\"}"
+            post "$trader"
             [ "$cmd" != resume ] || still_locked
             ;;
     esac

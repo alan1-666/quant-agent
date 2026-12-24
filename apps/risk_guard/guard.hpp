@@ -11,10 +11,15 @@
 //
 // 查不到只告警，不动手：交易所一时不通的时候，按猜的持仓平更危险。
 //
-// 命令（POST /cmd）：{"cmd":"trip"|"reset","scope":"account:<号>"|"all"}
-//   trip   当作越线了，马上动手
-//   reset  解锁，参照点作废，从现在的权益重新算。出入金之后也用它。
-//          正在平仓的话马上停手：回答 200 之后不会再发新的平仓单
+// 命令（POST /cmd）：
+//   {"cmd":"trip","scope":"account:<号>"|"all"}                    当作越线了，马上动手
+//   {"cmd":"reset","scope":"account:<号>"|"all","token":"<口令>"}
+//       解锁，参照点作废，从现在的权益重新算。出入金之后也用它。
+//       正在平仓的话马上停手：回答 200 之后不会再发新的平仓单
+//
+// reset 要口令，因为本机上谁都连得到这个端口：trader 那个用户被攻破以后，只要不停地发 reset，
+// 守护就永远攒不够连续两次越线。口令每次启动随机生成，写在 <state_dir>/reset_token，
+// 只有守护自己和 root 读得到。trip 不要：多触发一次只会更安全。
 
 #include <cstdint>
 #include <map>
@@ -49,7 +54,7 @@ public:
 private:
     friend class Account;
 
-    bool save(); // 写不进去返回 false，之后每秒再试
+    bool save(); // 锁和参照点，还有口令。写不进去返回 false，之后每秒再试
     asio::awaitable<void> every_second();
     std::pair<unsigned, std::string> command(const std::string& body);
     std::string metrics() const;
@@ -60,7 +65,8 @@ private:
     bool dry_run_;
     std::string path_;
     Marks marks_;
-    bool save_failing_ = false;
+    std::string token_;
+    bool token_saved_ = false, save_failing_ = false;
     std::int64_t start_ns_;
     net::HttpClient trader_;
     std::vector<std::unique_ptr<class Account>> accounts_;
