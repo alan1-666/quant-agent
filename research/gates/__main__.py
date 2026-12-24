@@ -15,9 +15,10 @@ import time
 
 from research.gates import paper
 from research.gates.gates import run_all, run_gates
-from research.mcp_server.server import Config
-from research.registry import store
+from research.mcp_server.server import REPO, Config
+from research.registry import spec, store
 
+TRADER = REPO / "config/trader.example.json"
 NAMES = {1: "打分", 2: "稳健性", 3: "锁箱", 4: "去重"}
 
 
@@ -35,6 +36,21 @@ def describe(candidate_id: int, results: list[dict]) -> str:
     return head + f"停在门 {last['gate']}（{NAMES[last['gate']]}）\n{why}"
 
 
+def too_long(instrument: dict, wasm: bytes) -> str:
+    """预热比交易进程启动时补的历史还长，返回原因，够就是空的。
+
+    交易进程自己也查（apps/trader/strategies.cpp 的 confirm），但那时候已经部署了，而一个候选只能部署一次。
+    """
+    minutes, count = spec.bars(wasm)
+    trader = json.loads(TRADER.read_text())
+    venue = next(v for v in trader["venues"] if v["name"] == instrument["venue"])
+    most = venue.get("history_minutes", trader["history_minutes"])
+    if minutes * count <= most:
+        return ""
+    return (f"预热要 {minutes * count} 分钟的历史，交易进程在 {venue['name']} 启动时最多补 {most} 分钟，装不上。"
+            f"这个数来自 {TRADER.relative_to(REPO)}，交易机上补得更长的话先改它")  # fmt: skip
+
+
 def start_paper(cfg: Config, conn, argv: list[str]) -> None:
     parser = argparse.ArgumentParser(prog="python -m research.gates start-paper")
     parser.add_argument("candidate", type=int)
@@ -46,9 +62,13 @@ def start_paper(cfg: Config, conn, argv: list[str]) -> None:
     parser.add_argument("--leverage", type=int, default=1, help="整数倍")
     a = parser.parse_args(argv)
     ids = sorted({int(i) for i in a.instruments.split(",")})
-    known = {i["id"] for i in json.loads(cfg.refdata.read_text())["instruments"]}
-    if unknown := set(ids) - known:
+    known = {i["id"]: i for i in json.loads(cfg.refdata.read_text())["instruments"]}
+    if unknown := set(ids) - known.keys():
         raise SystemExit(f"{cfg.refdata.name} 里没有这些品种编号：{sorted(unknown)}")
+    if (wasm := store.wasm(conn, a.candidate)) is None:
+        raise SystemExit(f"候选 {a.candidate} 不存在或没有编译通过")
+    if why := too_long(known[ids[0]], wasm):
+        raise SystemExit(f"没有进模拟盘：{why}")
     strategy = store.start_paper(
         conn, a.candidate, account_id=a.account, capital=a.capital * 10**8, leverage_bp=a.leverage * 10_000, instruments=ids,
     )  # fmt: skip

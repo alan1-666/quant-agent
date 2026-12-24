@@ -66,15 +66,15 @@ chown quant-trader:quant-trader /etc/quant/db_tunnel_key && chmod 600 /etc/quant
    - `venues[].instruments`：这台机器在这个场所上要交易的品种编号，和品种表里的对应。网关只看这几个，品种表里别的品种不看也不核对。策略要的品种不在里面就加载不了。
 10. 推到 main，等 cpp 流水线通过，然后在自己电脑上 `deploy/trader/deploy.sh T`。
 11. 【你】在 Grafana「告警 → 联系点」里把 page 和 ticket 各测一次：一条响铃，一条不响。
-12. 研究机上 `python -m research.gates start-paper …` 放一个策略进模拟盘，一两分钟后 `deploy/qctl.sh --host T status` 能看到它。
+12. 研究机上 `python -m research.gates start-paper …` 放一个策略进模拟盘（预热比交易进程启动时补的历史还长的，它当场拒绝，不会用掉只有一次的部署机会），一两分钟后 `deploy/qctl.sh --host T status` 能看到它。
 13. 做 `drills.md` 里标着「真机」的演练。
 
 **五、上真钱**（模拟盘满 14 天、门 5 通过以后）
 
 14. 【你】在交易所建两套 Key：一套给 trader，一套给守护进程。只给交易权限，不给提币，绑这台机器的 IP。
 15. 【你】把 Key 写进 `/etc/quant/secrets/` 下的文件，格式见 `apps/common/venue_config.hpp`。trader 的归 `quant-trader`，守护的归 `quant-guard`，权限都是 600。不要发给我，也不要贴进对话。
-16. 照 `config/guard.example.json` 写 `/etc/quant/guard.json`。在 `trader.json` 里另加一个 `live` 账户，用新的编号，`public_keys` 写上你的公钥。原来的模拟账户留着：实盘降级以后要回到它上面，批准时也不收模拟账户的编号。
-17. 【你】在自己电脑上 `python -m research.approval approve …` 签字批准。私钥只在你这里。
+16. 照 `config/guard.example.json` 写 `/etc/quant/guard.json`。在 `trader.json` 里另加一个 `live` 账户，用新的编号，两个文件写一样的（样例里是 7、8、9，写法见 `config/trader.live.example.json`），`public_keys` 写上你的公钥。原来的模拟账户（101）留着，不要改成 `live`：实盘降级以后要回到它上面，批准时也不收模拟账户的编号。改了的话 trader 会拒绝启动：模拟盘的策略会被装到真账户上，把里面原有的单撤掉、仓平掉。
+17. 【你】在自己电脑上 `python -m research.approval approve 候选 --stage LIVE_SMALL --account 7 …` 签字批准。私钥只在你这里。它要在本地重跑登记库里最近一次回测来核对，而进化循环和晋级门都不往那张表里记：循环产出的候选，先让 agent 对它跑一次 `start_backtest`，不然会说「登记库里没有这个候选跑完的回测」。
 18. 再部署一次。每个实盘账户都要在 `guard.json` 里，而且两边写的是同一个：场所、网络、主账户、子账户，还有守护叫停 trader 用的端口，差一样就拒绝部署，并说出是哪一样。币安和 Uniswap 是哪个账户只写在凭证里，比不出来，所以换完之后还要求守护查到的权益大于 0。
 
 部署到一半断了线不用慌。交易机上会接着做完：换好，或者退回去。重新连上，看 `/var/log/quant-activate.log` 的最后几行。
@@ -113,9 +113,9 @@ deploy/qctl.sh --host T trip --scope all          # trader 没反应时，由守
 
 ```bash
 # 守护进程触发过：三步，顺序不能换
-deploy/qctl.sh --host T reset --scope account:101     # 解开守护进程自己的锁
+deploy/qctl.sh --host T reset --scope account:7       # 解开守护进程自己的锁
 ssh T systemctl restart quant-trader                  # 让 trader 按交易所的实际持仓重新接管，等 status 里接管完
-deploy/qctl.sh --host T resume --scope account:101    # 守护进程触发时，trader 那边锁的是账户
+deploy/qctl.sh --host T resume --scope account:7      # 守护进程触发时，trader 那边锁的是账户
 
 # 守护进程没有触发过：
 deploy/qctl.sh --host T resume --scope strategy:3     # 当日亏损、回撤、策略崩了，锁的是策略
@@ -124,10 +124,12 @@ deploy/qctl.sh --host T resume --scope strategy:3     # 当日亏损、回撤、
 中间为什么要重启：仓位是守护进程用它自己的 Key 平掉的，trader 不知道，本地记的还是原来的持仓。两边对不上（原因是 `reconcile_diff`），账户就一直停着，直接 `resume` 会马上又锁上。没有「以交易所为准」的命令，只有重启会按交易所的实际持仓接管。
 不是守护进程平的、`status` 里也写着 `reconcile_diff`，同样这么做，但是先查清差的那部分是哪来的。
 
+**原因是 `drawdown`（从最高点跌了 10%）的，`resume` 会顺手把最高点改成现在的权益**，从这里重新数 10%，重启以后也算数。所以放开它等于认下已经亏掉的，先想清楚这个策略还要不要跑。别的原因锁住的，`resume` 不动最高点。
+
 `reset` 要口令，`qctl.sh` 在交易机上以 root 去读，所以 SSH 别名得是 root。为什么要口令见 `risk-guard.md`。
 
 `--scope all` 只放开你自己用 `--scope all` 停下的那一把。做完它会再看一眼，还有别的锁着就列出来，并且返回失败。
-刚放开又锁上，说明原因还在：持仓对不上（见上面），当天还亏着，或者策略崩了没有重新加载（先 `enable`，再 `resume`）。
+刚放开又锁上，说明原因还在：持仓对不上（见上面）；当天还亏着 3% 以上（原因 `day_loss`，过了 UTC 零点再 `resume`）；或者策略崩了没有重新加载（先 `enable`，再 `resume`）。
 
 三件不要做的事：不要重启一个正在报「存不了盘」的进程，刚下的停机会丢；不要手动把时钟往回拨；磁盘满的时候不要删 `state.json`、`paper-*.json` 和 `journal/`。
 
@@ -139,11 +141,17 @@ deploy/qctl.sh --host T resume --scope strategy:3     # 当日亏损、回撤、
 | 只改了 `/etc/quant` 里的配置 | 再跑一次 `deploy.sh T`。同一个版本不会重传，只检查、重启 |
 | 停一个策略 / 再启用 | `qctl.sh --host T disable --scope strategy:3 --yes` / `enable`。停用会先平仓 |
 | 彻底下线一个策略 | 自己电脑上 `python -m research.approval retire …`，一分钟内拉到，平完仓卸载 |
-| 出入金以后 | `qctl.sh --host T reset --scope account:101`，守护进程分不清亏损和出金 |
+| 出入金以后 | 见下面「出入金」 |
 | 腾出核心日志占的硬盘 | 平时不用管：每周日 23:30 UTC 自动重启一次 trader，换一份新的，旧的归清理任务删。所以每周会有一条不响铃的「trader 重启了」。两个品种一天大约 5 GB；等不到周日就 `ssh T systemctl restart quant-trader` |
 | 这周不想让它自动重启 | `ssh T systemctl stop quant-restart.timer`，之后要 `start` 回来。下次部署也会把它打开 |
 | 复现一次事故 | 把那次启动的 `state/core-<启动时刻>.*` 和 `state/inputs/*-<启动时刻>.log` 拷走（空间不够时，以前各次启动的会被提前删），用同一个程序 `--replay-core` |
 | 留下某一段录制 | 14 天内（空间不够时更短）`scp 'T:/var/lib/quant/record/<场所>/<文件>' .`，过了就删了 |
+
+**出入金**：两个程序都分不清亏损和出金，转完要各自说一声。
+
+1. 守护进程：`qctl.sh --host T reset --scope account:7`，参照点重新算。大额出金会直接触发它，所以先停策略、平掉仓位再转；真的触发了，按上面「第四步」放开。
+2. trader：出金超过当天开始时的 3%，策略锁在只许减仓；离最高点超过 10%，锁在停机。`resume --scope strategy:3` 放开：停机那条，最高点改成现在的权益；3% 那条当天放不开，过了 UTC 零点再 `resume` 一次。想少等，就在 UTC 零点前转。
+3. 出金不到 10% 的不会停机，但是会占掉一部分回撤的余量，以后亏得少一点就会停。停了再 `resume`。入金不会锁，但当天的亏损会被它盖住。
 
 **有持仓时换版本**：直接部署。trader 停下时撤单、不平仓，起来后按交易所的实际持仓接管。
 只有一种情况要先平仓：新版本改了存盘格式，或者改了品种的精度。先 `flatten`，看到空仓，部署，再 `resume`。

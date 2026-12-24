@@ -1,5 +1,6 @@
 #!/bin/bash
 # 提交前在本机跑一遍和 CI 相同的检查。用法：./check.sh [quick]（quick 跳过两套检测构建）
+# systemd-analyze、shellcheck、promtool 本机没装的，对应的检查会跳过，只有 CI 上才跑
 set -euo pipefail
 cd "$(dirname "$0")"
 

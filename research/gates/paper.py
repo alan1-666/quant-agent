@@ -5,22 +5,26 @@
 为什么只比最近 14 天，不从进模拟盘那天比起：模拟盘从空仓开始，回测早就拿着仓位了。隔几天才换仓的策略，
 要等到下一个换仓日两边的仓位才一样，在那之前差出来的收益不是谁的错。从头比的话，这一截永远留在累计值里，
 跑多久都过不了。只比最近 14 天，这一截过两周就出去了，阈值对应的天数也固定。
+
+现货另外还要两边同时足额开始，见 _spot_data。
 """
 
 import json
 import tempfile
 from collections.abc import Callable
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 
+import numpy as np
 from psycopg.types.json import Jsonb
 
 from research.align import compare, load
+from research.data.colfile import read_dataset, write_dataset
 from research.gates.evaluate import START
 from research.gates.gates import fingerprint
 from research.mcp_server.server import DAY_NS, Config
-from research.registry import store
+from research.registry import spec, store
 
 MIN_DAYS = 14  # 至少连续跑满这么多天，比的也是最近这么多天
 MIN_COVER = 0.95  # 一天里至少这么多分钟有权益记录，才算跑满
@@ -48,15 +52,45 @@ class Deviation:
 Compare = Callable[[Config, object, dict, bytes, int, int], Deviation]
 
 
+def _spot_data(cfg: Config, conn, d: dict, wasm: bytes, known: dict[int, dict], out: Path) -> Config:  # fmt: skip
+    """现货的同期回测和模拟盘从同一根 K 线、同样足额的本金开始。把行情切到那时候往前正好够预热，写进 out。
+
+    永续一直按初始资金下单，之前赚了亏了不影响现在的仓位，从头跑就行。现货按本金和手里的权益里小的那个下单，
+    从头跑的回测带着上线之前的盈亏，只要有一边亏过本金，两边的数量、调仓次数和手续费就一直不一样，过多久都一样。
+    """
+    minutes, count = spec.bars(wasm)
+    bar = minutes * 60 * 10**9
+    who = (d["paper_account_id"], d["strategy_id"], store.entered_paper(conn, d["candidate_id"]))
+    first = "select min(ts_ns) as ts from {} where account_id = %s and strategy_id = %s and mode = 'paper' and ts_ns >= %s"
+    seen, traded = (conn.execute(first.format(t), who).fetchone()["ts"] for t in ("live_equity", "live_fill"))  # fmt: skip
+    # 装上以后第一根收盘的 K 线。权益每分钟才记一次，抢在第一条权益之前成交的，按成交算
+    start = -(-seen // bar) * bar
+    if traded is not None:
+        start = min(start, traded // bar * bar)
+    since = start - count * bar
+    for i in (known[i] for i in d["instruments"]):
+        path = Path(i["venue"]) / i["symbol"] / "bars"
+        columns = read_dataset(cfg.data_dir / path)
+        times = columns["open_time_ns"]
+        if times[0] > since:
+            raise RuntimeError(f"模拟盘从 {_utc(start)} 跑起，往前预热要从 {_utc(since)} 的行情，{cfg.data_dir / path} 从 {_utc(int(times[0]))} 才有")  # fmt: skip
+        at = np.searchsorted(times, since)
+        write_dataset(out / path, {k: v[at:] for k, v in columns.items()})
+    return replace(cfg, data_dir=out)
+
+
 def aligned(cfg: Config, conn, d: dict, wasm: bytes, start_ns: int, end_ns: int) -> Deviation:
     """跑一遍同期回测，交给对齐测试的第三项去比。两边的字段名只在这里对一次。"""
     end = datetime.fromtimestamp(end_ns // 10**9, UTC).date()
     params = {"from": START.isoformat(), "to": end.isoformat(), "fee_mult": 1.0, "slip_mult": 1.0, "algo": "passive",
               "capital": d["capital"], "leverage_bp": d["leverage_bp"]}  # fmt: skip
+    known = load.instruments(cfg.refdata, cfg.data_dir)
     with tempfile.TemporaryDirectory() as tmp:
         out = Path(tmp)
         (out / "strategy.wasm").write_bytes(wasm)
-        code, stderr = cfg.run_backtest(cfg, out / "strategy.wasm", params, out)
+        spot = known[d["instruments"][0]].get("kind") == "spot"  # 一个策略只能用一个场所的品种
+        use = _spot_data(cfg, conn, d, wasm, known, out / "data") if spot else cfg
+        code, stderr = cfg.run_backtest(use, out / "strategy.wasm", params, out)
         if code not in (0, 3):
             raise RuntimeError(f"回测程序退出码 {code}：{stderr.strip()}")
         book, capital = load.backtest_book(out)
@@ -73,7 +107,7 @@ def aligned(cfg: Config, conn, d: dict, wasm: bytes, start_ns: int, end_ns: int)
     if first > start_ns or ((mine >= entered) & (mine <= start_ns)).any() and not (theirs <= start_ns).any():  # fmt: skip
         raise RuntimeError(f"到比对的起点 {_utc(start_ns)}，同期回测还没开始交易：{cfg.data_dir} 里的行情从 {_utc(first - 60 * 10**9)} 才有，"
                            f"多半是没预热完。research.align.fetch 的 --from 要从进模拟盘那天（{_utc(entered)[:10]}）再往前数，够策略预热")  # fmt: skip
-    r = compare.compare_fills(live, book, load.instruments(cfg.refdata, cfg.data_dir), capital, start_ns, end_ns, compare.load_rules())  # fmt: skip
+    r = compare.compare_fills(live, book, known, capital, start_ns, end_ns, compare.load_rules())  # fmt: skip
     s = r.summary
     return Deviation(
         ok=r.ok, paper_return=s["live_return"], backtest_return=s["backtest_return"],
