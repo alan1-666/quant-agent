@@ -274,7 +274,7 @@ def warnings_for(params: dict, result: dict) -> list[str]:
     for symbol, source in result.get("price_proxy", {}).items():
         out.append(
             f"{symbol} 的价格和成交量都借自 {source}。持仓短于 1 小时的策略，结论不可信；"
-            "用到成交量的策略，结论也不可信：模拟盘和实盘里看到的是这个场所自己的成交量；"
+            "按成交量的绝对数量设门槛的，结论也不可信，两家差好几倍；拿成交量和近期均量比的，只能看方向；"
             "收益相差几个百分点以内的两个策略，分不出好坏"
         )
     return out
