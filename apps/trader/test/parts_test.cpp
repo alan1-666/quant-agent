@@ -23,6 +23,7 @@
 #include "paper_gateway.hpp"
 #include "recorder.hpp"
 #include "results.hpp"
+#include "state.hpp"
 #include "strategies.hpp"
 #include "trial_compile.hpp"
 
@@ -98,13 +99,13 @@ TEST(TraderCheck, LiveExampleAndItsMistakes) {
     w.config["public_keys"] = {w.key->public_hex()};
     const json good = w.config;
 
-    w.strategy(3, 101, constant_strategy(0.5), {1}, true, now + kDay);
-    w.strategy(4, 101, constant_strategy(0.5), {1}, true, now + kDay); // 账户被占了
-    w.strategy(5, 201, constant_strategy(0.5), {1}, true, now + kDay); // 不是这个场所的品种
+    w.strategy(3, 7, constant_strategy(0.5), {1}, true, now + kDay);
+    w.strategy(4, 7, constant_strategy(0.5), {1}, true, now + kDay); // 账户被占了
+    w.strategy(5, 8, constant_strategy(0.5), {1}, true, now + kDay); // 不是这个场所的品种
     const std::string list = check(w.load(), now);
-    EXPECT_NE(list.find("账户 101：binance_um，实盘"), std::string::npos) << list;
-    EXPECT_NE(list.find("策略 3：账户 101，资金 10000"), std::string::npos) << list;
-    EXPECT_NE(list.find("策略 4：不会加载。账户 101 已经被策略 3 占用"), std::string::npos) << list;
+    EXPECT_NE(list.find("账户 7：binance_um，实盘"), std::string::npos) << list;
+    EXPECT_NE(list.find("策略 3：账户 7，资金 10000"), std::string::npos) << list;
+    EXPECT_NE(list.find("策略 4：不会加载。账户 7 已经被策略 3 占用"), std::string::npos) << list;
     EXPECT_NE(list.find("策略 5：不会加载。"), std::string::npos) << list;
     EXPECT_EQ(list.find("TOPSECRET"), std::string::npos);
     EXPECT_TRUE(fs::is_empty(w.root / "journal")); // 只看，不占交易流水的锁
@@ -145,9 +146,9 @@ TEST(TraderCheck, LiveExampleAndItsMistakes) {
     put(w.root / "state/loaded.json", "{坏");
     bad("loaded.json 读不懂", [] {});
     fs::remove(w.root / "state/loaded.json");
-    put(w.root / "state/paper-101.json", "{坏");
-    EXPECT_NO_THROW(check(w.load(), now)); // 这个账户现在是实盘，用不到它
-    bad("paper-101.json 用不了", [&] {
+    put(w.root / "state/paper-7.json", "{坏");
+    bad("账户 7 跑过模拟盘", [] {}); // 模拟的编号改成实盘，会动到真账户里的仓
+    bad("paper-7.json 用不了", [&] {
         w.config["accounts"][0]["mode"] = "paper";
         w.config["accounts"][0].erase("gateway");
     });
@@ -243,6 +244,61 @@ TEST(TraderCheck, RefusesAStrategyThatCouldNeverSpeak) {
     w.config["venues"][0]["instruments"] = {1, 2};
     w.strategy(3, 101, pair_strategy(), {1, 2});
     expect("策略 3：账户 101，");
+}
+
+// 手里还可能有仓位的账户，改完配置就接管不了、或者平不掉的，动手换版本之前就要拦住。
+TEST(TraderCheck, RefusesToLetGoOfAnAccountThatMayHoldAPosition) {
+    World w;
+    w.go_live();
+    w.strategy(3, 101, pair_strategy(), {1, 2}, true, kNoon + kDay);
+    const AccountSpec spec{.strategy_id = 3,
+                           .account_id = 101,
+                           .capital = 10'000 * kMoneyOne,
+                           .leverage_bp = 10'000,
+                           .bar_minutes = 1,
+                           .instruments = {1, 2}};
+    put(w.root / "state/loaded.json", json::array({to_json(spec)}).dump());
+    const json good = w.config;
+    auto ok = [&] { EXPECT_NO_THROW(check(w.load(), *w.now)); };
+    auto bad = [&](const std::string& why) { throws_with(why, [&] { check(w.load(), *w.now); }); };
+    ok();
+
+    // 漏写了一个品种：策略装不上，仓位也平不掉
+    w.config["venues"][0]["instruments"] = {2};
+    bad("instruments 里没有品种 1");
+    w.remove_strategy(3); // 策略已经没了，要平的仓还在
+    bad("instruments 里没有品种 1");
+    // 同一个策略换了清单，不再要品种 1，手里的却还没平
+    w.strategy(3, 101, constant_strategy(0.5, 2), {2}, true, kNoon + kDay);
+    bad("instruments 里没有品种 1");
+    // 成员会变的策略声明的是历次名单，里面本来就有没列出的，接着跑的不拦
+    w.config["venues"][0]["instruments"] = {1};
+    w.strategy(3, 101, basket_strategy(1, 0.5, 2), {1, 2}, true, kNoon + kDay);
+    ok();
+
+    // 整个账户删掉了，留着的是另一个
+    w.config = good;
+    w.config["accounts"].erase(0);
+    bad("这台机器没有账户 101");
+    fs::remove_all(w.root / "strategies/strategies.d");
+    bad("这台机器没有账户 101"); // 策略目录读不了的时候也一样
+}
+
+// 实盘账户改成模拟：接管的是一个空的模拟账户，马上就「平完」下线，交易所里的真仓位没人管。
+TEST(TraderProcess, AnAccountThatWasLiveCannotComeBackAsPaper) {
+    World w;
+    w.go_live();
+    w.strategy(3, 101, constant_strategy(0.5), {1}, true, kNoon + kDay);
+    w.start();
+    ASSERT_TRUE(w.advance_until([&] { return !w.fake->received().empty(); }));
+    w.stop();
+    w.config["accounts"][0]["mode"] = "paper";
+    w.config["accounts"][0].erase("gateway");
+    const std::string why = "账户 101 上次是实盘";
+    throws_with(why, [&] { w.start(); });
+    throws_with(why, [&] { check(w.load(), *w.now); }); // 拒绝的那次也没留下模拟盘的存盘
+    put(w.root / "state/loaded.json", "[]");            // 平完下线以后可以改
+    EXPECT_NO_THROW(check(w.load(), *w.now));
 }
 
 // 配置里不该有密钥，但总有人会写进去。语法错误的报错会进日志，不能把原文带出来。

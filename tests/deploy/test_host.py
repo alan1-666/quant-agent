@@ -152,6 +152,17 @@ def test_example_config_uses_the_agreed_paths():
     assert cleanup.MIN_FREE > c["min_free_gb"] * 2**30
 
 
+def test_live_examples_do_not_reuse_the_paper_accounts():
+    """一个编号只能是模拟或实盘中的一种。样例要是一样，照着抄就会把正在跑模拟盘的账户改成实盘。"""
+
+    def ids(name: str) -> list[int]:
+        return [a["account_id"] for a in json.loads((REPO / name).read_text())["accounts"]]
+
+    live = ids("config/trader.live.example.json")
+    assert ids("config/guard.example.json") == live  # 守护看的就是这几个
+    assert not set(live) & {*ids("config/trader.example.json"), *ids("deploy/trader/trader.example.json")}  # fmt: skip
+
+
 def test_the_real_trader_accepts_the_example(tmp_path):
     """场所和账户里面的字段，trader 加了、去掉了，上面都看不出来，照样例写的配置要到交易机上才被拒绝。"""
     if not TRADER.exists():

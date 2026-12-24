@@ -70,12 +70,12 @@ NOOP = (
     "npm cmake ninja clang++ cc rustup cargo flock visudo useradd id grafana-server pg_dump psql uv"
 )
 FAKES = {
-    # 远端的 /opt、/etc、/usr/local 都换成临时目录下的。解包之后，装进去的 install.sh 也照样换
+    # 远端的 /opt、/etc、/usr/local、/usr/include 都换成临时目录下的。解包之后，装进去的 install.sh 也照样换
     "ssh": """
-cmd=$(sed -E "s#/(opt|etc|usr/local)/#$ROOT/\\1/#g" <<< "$2")
+cmd=$(sed -E "s#/(opt|etc|usr/local|usr/include)/#$ROOT/\\1/#g" <<< "$2")
 bash -c "$cmd" || exit
 installer=$ROOT/opt/quant-build/src.new/deploy/research/install.sh
-case "$2" in *"tar -x"*) sed -E "s#/(opt|etc|usr/local)/#$ROOT/\\1/#g" "$installer" > "$installer.x"; cat "$installer.x" > "$installer"; rm "$installer.x" ;; esac""",
+case "$2" in *"tar -x"*) sed -E "s#/(opt|etc|usr/local|usr/include)/#$ROOT/\\1/#g" "$installer" > "$installer.x"; cat "$installer.x" > "$installer"; rm "$installer.x" ;; esac""",
     "scp": 'cp "$2" "$ROOT${3#*:}"',
     # 换了用户就算 quant 有机会动手：TAMPER=1 时，它把自己能写的地方里的单元文件都改掉
     "sudo": """
@@ -111,8 +111,9 @@ def machine(tmp_path, monkeypatch):
     for cmd in (["init", "-q"], ["add", "."], ["commit", "-qm", "x"]):
         subprocess.run([*git, *cmd], check=True)
     bin_.mkdir()
-    for d in ("opt/quant/venv/bin", "opt/quant/data/col", "etc/systemd/system", "etc/quant", "etc/grafana", "etc/sudoers.d", "usr/local/sbin", "usr/local/bin"):  # fmt: skip
+    for d in ("opt/quant/venv/bin", "opt/quant/data/col", "etc/systemd/system", "etc/quant", "etc/grafana", "etc/sudoers.d", "usr/local/sbin", "usr/local/bin", "usr/include/openssl"):  # fmt: skip
         (root / d).mkdir(parents=True)
+    (root / "usr/include/openssl/ssl.h").touch()
     for f in ("research.env", "grafana.env", "model.json", "db_tunnel.conf"):
         (root / "etc/quant" / f).write_text("A=1\n")
     fakes = FAKES | dict.fromkeys(NOOP.split(), "")
@@ -164,6 +165,13 @@ def test_deploy_refuses_what_it_should(machine):
     assert machine("box", "agent")[0].returncode == 0
     r, log = machine("box")  # 装过 agent 了
     assert r.returncode == 1 and "装过 agent" in r.stdout and "uv" not in log
+
+
+def test_a_missing_openssl_header_is_named_before_anything_is_built(machine):
+    (machine.root / "usr/include/openssl/ssl.h").unlink()
+    r, log = machine("box", "agent")
+    assert r.returncode == 1 and "libssl-dev" in r.stderr and "cmake" not in log
+    assert machine("box", "dashboard")[0].returncode == 0  # 只放数据库的那台不编程序，用不着
 
 
 def test_what_quant_writes_never_reaches_root(machine, monkeypatch):

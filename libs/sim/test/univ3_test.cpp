@@ -13,7 +13,7 @@
 using namespace quant::sim::univ3;
 
 // 每行：类型 是否向下 交易前价格 流动性 交易后价格 投入 得到。
-// 仓库里带约 600 笔；环境变量 QUANT_SWAPS 可以指向更大的一份（docs/notes/amm.md 有导出办法）。
+// 仓库里带约 600 笔；环境变量 QUANT_SWAPS 可以指向更大的一份，格式相同。
 TEST(Univ3, ReplaysRealSwapsBitForBit) {
     const char* file = std::getenv("QUANT_SWAPS");
     std::ifstream in(file ? file : QUANT_SWAPS_FIXTURE);

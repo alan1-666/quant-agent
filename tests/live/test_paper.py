@@ -12,7 +12,7 @@ from research.data import colfile
 from research.gates import paper as gate
 from research.gates.__main__ import check_paper, start_paper
 from research.mcp_server.server import DAY_NS, Config
-from research.registry import build, store
+from research.registry import build, spec, store
 from tests.approval.test_stages import sign
 
 TODAY = (datetime(2030, 1, 1, tzinfo=UTC) - datetime(1970, 1, 1, tzinfo=UTC)).days
@@ -24,7 +24,7 @@ GOOD = gate.Deviation(ok=True, paper_return=0.0098, backtest_return=0.01, paper_
 @pytest.fixture
 def cfg(tmp_path):
     refdata = tmp_path / "refdata.json"
-    refdata.write_text(json.dumps({"instruments": [{"id": 1}, {"id": 2}]}))
+    refdata.write_text(json.dumps({"instruments": [{"id": i, "venue": "binance_um", "price_exp": 2, "qty_exp": 3} for i in (1, 2)]}))  # fmt: skip
     return Config(database_url="", lockbox_start=date(2026, 6, 1), data_dir=tmp_path, refdata=refdata)  # fmt: skip
 
 
@@ -251,7 +251,8 @@ def test_only_for_strategies_in_paper(cfg, conn, running):
         run(cfg, conn, running)
 
 
-def test_start_paper_command(cfg, conn, capsys):
+def test_start_paper_command(cfg, conn, capsys, monkeypatch):
+    monkeypatch.setattr(spec, "bars", lambda wasm: (60, 168))
     cid = store.submit(conn, "fn x() {}", build=lambda s: build.Result(wasm=b"\0asm"))["id"]
     args = [str(cid), "--account", "101", "--capital", "5000", "--leverage", "2", "--instruments"]
     with pytest.raises(SystemExit, match="没有这些品种编号：\\[9\\]"):
@@ -263,3 +264,92 @@ def test_start_paper_command(cfg, conn, capsys):
     d = store.deployments(conn)[0]
     assert (d["stage"], d["capital"], d["leverage_bp"], d["instruments"]) == ("PAPER", 5000 * 10**8, 20_000, [1, 2])  # fmt: skip
     assert f"策略号 {d['strategy_id']}" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("venue, most", [("binance_um", 288_000), ("hyperliquid", 4_900), ("uniswap_v3_arb", 60)])  # fmt: skip
+def test_a_warmup_longer_than_the_trader_loads_never_uses_up_the_deployment(cfg, conn, monkeypatch, venue, most):  # fmt: skip
+    """交易进程会拒绝它。一个候选只能部署一次，所以要在部署之前说。"""
+    cid = store.submit(conn, "fn x() {}", build=lambda s: build.Result(wasm=b"\0asm"))["id"]
+    store.set_stage(conn, cid, "DEDUP", who="gates", why="")
+    cfg.refdata.write_text(json.dumps({"instruments": [{"id": 9, "venue": venue}]}))
+    args = [str(cid), "--account", "101", "--instruments", "9"]
+    monkeypatch.setattr(spec, "bars", lambda wasm: (1, most + 1))
+    with pytest.raises(SystemExit, match=f"预热要 {most + 1} 分钟的历史，交易进程在 {venue} 启动时最多补 {most} 分钟"):  # fmt: skip
+        start_paper(cfg, conn, args)
+    assert store.deployments(conn) == [] and store.get(conn, cid)["stage"] == "DEDUP"
+    monkeypatch.setattr(spec, "bars", lambda wasm: (1, most))
+    start_paper(cfg, conn, args)
+    assert len(store.deployments(conn)) == 1
+
+
+def test_the_skill_tells_the_same_history_as_the_trader_config():
+    """技能里的数字是给模型看的，只能写死，所以和样例对一遍。"""
+    trader = json.loads((build.REPO / "config/trader.example.json").read_text())
+    want = {v["name"]: v.get("history_minutes", trader["history_minutes"]) for v in trader["venues"]}  # fmt: skip
+    text = (build.REPO / "agent/skills/strategy-research/SKILL.md").read_text()
+    rows = [[c.strip() for c in line.strip("|").split("|")] for line in text.splitlines() if line.startswith("|")]  # fmt: skip
+    (head,) = [r for r in rows if "`binance_um`" in r[1]]
+    (row,) = [r for r in rows if r[0].startswith("预热最多")]
+    got = {re.search("`(.*)`", h)[1]: int(re.match(r"\d+", c)[0]) for h, c in zip(head[1:], row[1:], strict=True)}  # fmt: skip
+    assert got == want
+
+
+def test_the_spec_is_read_from_the_module_itself():
+    wasm = build.REPO / "target/wasm32-unknown-unknown/release/strategy_module.wasm"
+    if not wasm.exists():
+        pytest.skip("先编好种子策略：scripts/build_strategy.sh")
+    assert spec.bars(wasm.read_bytes()) == (60, 168)  # strategies/seed 声明的
+    with pytest.raises(ValueError, match="读不出策略的声明"):
+        spec.bars(b"\0asm")
+
+
+@pytest.mark.parametrize(
+    "entered, loaded, traded, first_bar",
+    [
+        ((10, 17, 3), (10, 19, 0), (11, 0, 2), 11),  # 装上以后的第一根整点线
+        ((10, 59, 30), (11, 1, 0), (11, 0, 2), 11),  # 11 点那根已经做了，第一条权益才记下来
+        ((10, 59, 30), (11, 1, 0), (15, 0, 2), 12),
+        ((11, 0, 0), (11, 0, 0), None, 11),
+    ],
+)
+def test_spot_is_compared_with_a_backtest_that_starts_when_the_paper_run_did(cfg, conn, running, monkeypatch, entered, loaded, traded, first_bar):  # fmt: skip
+    """现货按手里剩的钱下单，所以两边要同一根 K 线、同样足额开始，往前只多给预热。"""
+    day = TODAY - 20
+    ns = lambda hms: day * DAY_NS + (hms[0] * 3600 + hms[1] * 60 + hms[2]) * 10**9  # noqa: E731
+    monkeypatch.setattr(spec, "bars", lambda wasm: (60, 50))
+    cfg.refdata.write_text(json.dumps({"instruments": [{"id": 1, "venue": "v", "symbol": "S", "kind": "spot", "price_exp": 2, "qty_exp": 3}]}))  # fmt: skip
+    conn.execute("update stage_change set created = %s where to_stage = 'PAPER'", (datetime.fromtimestamp(ns(entered) // 10**9, UTC),))  # fmt: skip
+    first = loaded[0] * 60 + loaded[1]
+    minutes(conn, -20, 1440 - first, first=first)
+    for d in range(-19, 0):
+        minutes(conn, d)
+    if traded:
+        fill(conn, 1, (ns(traded) / DAY_NS) - TODAY)
+    fill(conn, 2, -10)
+
+    def bars(since):
+        at = np.arange(since, TODAY * DAY_NS, 60 * 10**9, dtype="<i8")
+        colfile.write_dataset(cfg.data_dir / "v/S/bars", {"open_time_ns": at, "open": at + 1})
+
+    seen = []
+
+    def backtest(cfg_, wasm, params, out):
+        got = colfile.read_dataset(cfg_.data_dir / "v/S/bars")
+        assert (got["open"] == got["open_time_ns"] + 1).all()
+        seen.append(int(got["open_time_ns"][0]))
+        at = np.arange(seen[0], TODAY * DAY_NS + 1, 60 * 10**9, dtype="<i8")
+        colfile.write_dataset(out / "equity", {"time_ns": at, "equity": np.full(len(at), 10**12, dtype="<i8")})  # fmt: skip
+        ones = dict.fromkeys(("instrument_id", "side", "price", "qty"), np.ones(1, dtype="<i8"))
+        zeros = dict.fromkeys(("is_maker", "fee"), np.zeros(1, dtype="<i8"))
+        colfile.write_dataset(out / "fills", {"ts_ns": np.array([seen[0] + DAY_NS]), **ones, **zeros})  # fmt: skip
+        (out / "result.json").write_text(json.dumps({"equity": {"initial": "10000"}, "params": {"leverage_bp": 10_000}}))  # fmt: skip
+        return 0, ""
+
+    cfg.run_backtest = backtest
+    want = day * DAY_NS + (first_bar - 50) * 3600 * 10**9
+    bars(want + 60 * 10**9)
+    with pytest.raises(RuntimeError, match="往前预热要从 2029-12-"):  # 少一分钟都不拿短的凑合
+        gate.run_paper_gate(cfg, conn, running, gate.aligned, NOW)
+    bars(want - 30 * DAY_NS)
+    gate.run_paper_gate(cfg, conn, running, gate.aligned, NOW)
+    assert seen == [want]

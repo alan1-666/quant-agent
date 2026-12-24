@@ -66,9 +66,9 @@ def run(params: dict, out: Path, wasm: Path = WASM) -> dict:
 
 
 @cache
-def paper_book(wasm: Path, start: datetime, capital: int) -> tuple[dict, dict]:
-    """一个 start 那一刻空仓开始的模拟盘。种子策略要 7 天预热，从 7 天前跑起，到 start 正好开始下单。"""
-    params = {"from": f"{start - timedelta(7):%Y-%m-%d}", "to": f"{CFG.lockbox_start}", "fee_mult": 1.0, "slip_mult": 1.0,
+def paper_book(wasm: Path, start: datetime, capital: int, warmup: int) -> tuple[dict, dict]:
+    """一个 start 那一刻空仓开始的模拟盘。策略要 warmup 天预热，从那么多天前跑起，到 start 正好开始下单。"""
+    params = {"from": f"{start - timedelta(warmup):%Y-%m-%d}", "to": f"{CFG.lockbox_start}", "fee_mult": 1.0, "slip_mult": 1.0,
               "algo": "passive", "capital": capital, "leverage_bp": 10_000}  # fmt: skip
     with tempfile.TemporaryDirectory() as tmp:
         run(params, Path(tmp), wasm)
@@ -79,16 +79,16 @@ def paper_book(wasm: Path, start: datetime, capital: int) -> tuple[dict, dict]:
 class Paper:
     """已经在模拟盘的候选，和它这段时间的结果。改掉哪一处，由各条测试自己来。"""
 
-    def __init__(self, conn, folder: Path, wasm: Path = WASM, start: datetime = START):
-        self.conn, self.folder, self.wasm, self.start = conn, folder, wasm, start
+    def __init__(self, conn, folder: Path, wasm: Path = WASM, start: datetime = START, instrument: int = 1, warmup: int = 7):  # fmt: skip
+        self.conn, self.folder, self.wasm, self.start, self.warmup = conn, folder, wasm, start, warmup  # fmt: skip
         self.cid = store.submit(conn, SEED.read_text(), build=lambda _: build.Result(wasm=wasm.read_bytes()))["id"]  # fmt: skip
         store.set_stage(conn, self.cid, "DEDUP", who="gates", why="过了 4 道门")
-        self.sid = store.start_paper(conn, self.cid, account_id=101, capital=CAPITAL, leverage_bp=10_000, instruments=[1])  # fmt: skip
+        self.sid = store.start_paper(conn, self.cid, account_id=101, capital=CAPITAL, leverage_bp=10_000, instruments=[instrument])  # fmt: skip
         conn.execute("update stage_change set created = %s where to_stage = 'PAPER'", (start,))
 
     def ship(self, *, strategy_id=None, capital=CAPITAL, keep_fill=lambda i: True, price=lambda side, p: p, off=(), now=NOW):  # fmt: skip
         who = {"account_id": 101, "mode": "paper", "strategy_id": strategy_id or self.sid}
-        fills, equity = paper_book(self.wasm, self.start, capital)
+        fills, equity = paper_book(self.wasm, self.start, capital, self.warmup)
         start = int(self.start.timestamp()) * 10**9
         rows = []
         for i in range(len(fills["ts_ns"])):
@@ -238,3 +238,34 @@ def test_history_from_the_day_it_started_minus_the_warmup_is_enough(on_paper, tm
         on_paper.gate(cfg=since("2026-05-02"))
     got = on_paper.gate(cfg=since("2026-04-30"))
     assert got["passed"], got["detail"]["failures"]
+
+
+@pytest.fixture(scope="module")
+def spot(tmp_path_factory) -> Path:
+    """技能里的示例换成 Uniswap 的品种，回看两天整：均价上方满仓，下方空仓。"""
+    text = (REPO / "agent/skills/strategy-research/SKILL.md").read_text()
+    source = text.split("```rust\n")[1].split("```")[0]
+    for old, new in (("InstrumentId = 1;", "InstrumentId = 3;"), ("N: usize = 50;", "N: usize = 48;")):  # fmt: skip
+        assert source.count(old) == 1
+        source = source.replace(old, new)
+    got = build.build(source)
+    assert got.wasm, got.detail
+    path = tmp_path_factory.mktemp("spot") / "strategy.wasm"
+    path.write_bytes(got.wasm)
+    return path
+
+
+@pytest.mark.parametrize("start", ["2025-01-26", "2025-02-20", "2025-03-22", "2025-04-20", "2025-05-09"])  # fmt: skip
+def test_a_faithful_spot_run_passes_whatever_day_it_starts(conn, tmp_path, spot, start):
+    """现货按本金和手里的权益里小的那个下单。同期回测要是带着上线之前的盈亏，一笔不差照做的模拟盘也对不上。"""
+    bars = DATA / "uniswap_v3_arb/WETHUSDC_500/bars"
+    begin = datetime.fromisoformat(start + "T00:00+00:00")
+    now = int((begin + timedelta(days=16, hours=5)).timestamp()) * 10**9
+    if not bars.exists() or colfile.read_dataset(bars)["open_time_ns"][-1] < now:
+        pytest.skip("本机没有 Uniswap 的行情")
+    book = Paper(conn, tmp_path, spot, begin, instrument=3, warmup=2)
+    book.ship(now=now)
+    got = book.gate(now)
+    assert got["passed"], got["detail"]["failures"]
+    assert got["detail"]["paper_fills"] == got["detail"]["backtest_fills"] > 5
+    assert got["detail"]["metrics"]["unmatched"] == got["detail"]["metrics"]["fee_bp"] == 0

@@ -40,6 +40,8 @@ dashboard() {
 # 跑 agent 和编译的那台
 agent() {
     need node npm cmake ninja clang++ cc rustup cargo flock visudo ssh python3
+    # 回测程序要 OpenSSL 3 的头文件。缺的是文件不是命令，上面那行查不出来
+    [ -f /usr/include/openssl/ssl.h ] || die "没有 /usr/include/openssl/ssl.h：apt install libssl-dev"
     [ "$(node -p 'process.versions.node.split(".")[0]')" -ge 24 ] || die "Node 要 24 以上"
     secret /etc/quant/research.env
     [ -f /etc/quant/model.json ] || die "没有 /etc/quant/model.json。照 model.json.example 建一份"

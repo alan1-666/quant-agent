@@ -79,6 +79,19 @@ def gate_results(conn, candidate_id: int) -> dict[int, dict]:
     return {r["gate"]: r for r in rows}
 
 
+def notes(conn, candidate_id: int) -> str:
+    """对话里提的候选，理由在 proposal；进化循环写的，说明在 strategy_note。那张表是循环自己建的，没跑过循环的库里没有。"""
+    where = [("提案理由", "proposal", "rationale")]
+    if conn.execute("select to_regclass('strategy_note') as t").fetchone()["t"]:
+        where.append(("进化循环写的说明", "strategy_note", "text"))
+    out = []
+    for name, table, column in where:
+        row = conn.execute(f"select {column} as text from {table} where candidate_id = %s", (candidate_id,)).fetchone()  # fmt: skip
+        if row:
+            out.append(f"{name}：\n{row['text']}")
+    return "\n\n".join(out)
+
+
 def demotions(conn, candidate_id: int) -> list[dict]:
     return conn.execute(
         "select created, who, why from stage_change where candidate_id = %s and from_stage = any(%s) and to_stage = 'PAPER' order by id",
@@ -114,6 +127,7 @@ def approve(
         raise Refused(f"只有 {'、'.join(store.LIVE_STAGES)} 要批准")
     if min(account_id, capital, leverage_bp, days) <= 0:
         raise Refused("账户、资金、杠杆和有效天数都要大于 0")
+    store.check_account(conn, account_id, candidate_id, live=True)  # 签完存的时候还会再查一次
     cand = store.get(conn, candidate_id)
     deployed = next((d for d in store.deployments(conn) if d["candidate_id"] == candidate_id), None)
     if cand is None or deployed is None:
@@ -136,11 +150,10 @@ def approve(
     train = evaluate.backtest(cfg, wasm, *evaluate.train_range(cfg))
     locked = evaluate.circuit(train, evaluate.rules()["circuit"], leverage_bp)
 
-    note = conn.execute("select rationale from proposal where candidate_id = %s", (candidate_id,)).fetchone()  # fmt: skip
     money = f"{Decimal(capital).scaleb(-8).normalize():,f}"
     show(f"==== 源码 ====\n{plain(cand['source'])}")
     show(
-        f"==== 策略说明 ====\n{plain(note['rationale']) if note else '没有。说不出道理的策略不该批'}"
+        f"==== 策略说明 ====\n{plain(notes(conn, candidate_id)) or '没有。说不出道理的策略不该批'}"
     )
     show("==== 晋级门 ====")
     for g, r in gates.items():

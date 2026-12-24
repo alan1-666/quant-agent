@@ -171,7 +171,7 @@ TEST_F(GuardProcess, BadConfigIsRefusedWithoutLeaking) {
     refused("state_dir", [](json& c) { c.erase("state_dir"); });
     refused("refdata", [](json& c) { c.erase("refdata"); });
     refused("accounts", [](json& c) { c["accounts"] = json::array(); });
-    refused("account_id", account(1, "account_id", 101));
+    refused("account_id", account(1, "account_id", 7));
     refused("venue", account(0, "venue", "okx"));
     refused("symbols", account(0, "symbols", json::array()));
     refused("symbols", account(0, "symbols", {"BTCUSDT", "BTCUSDT"}));
@@ -238,19 +238,19 @@ TEST_F(GuardProcess, ExitCodes) {
         EXPECT_TRUE(log.has(mention)) << log.text();
         EXPECT_FALSE(log.has("topsecret")) << log.text();
     };
-    refused("账户 101：币安的凭证必须是", [&](json& c) {
+    refused("账户 7：币安的凭证必须是", [&](json& c) {
         c["accounts"][0]["gateway"]["credentials_file"] =
             file("bad.json", R"({"api_key":"abc-1","secret":"topsecret"})");
     });
-    refused("账户 301：节点地址的格式不对", [&](json& c) {
+    refused("账户 9：节点地址的格式不对", [&](json& c) {
         c["accounts"][2]["options"]["nodes_file"] = file("bad.json", R"({"nodes":["topsecret"]})");
     });
-    refused("账户 301：", [&](json& c) {
+    refused("账户 9：", [&](json& c) {
         c["accounts"][2]["gateway"]["credentials_file"] =
             file("bad.json", R"({"private_key":"topsecret"})");
     });
     std::filesystem::create_directories(dir / "old");
-    refused("账户 301：流水文件第 0 字节处的记录坏了", [&](json& c) {
+    refused("账户 9：流水文件第 0 字节处的记录坏了", [&](json& c) {
         file("old/uniswap_v3-42161-" + evm::to_hex(me.bytes) + ".jsonl", "topsecret\n");
         c["accounts"][2]["options"]["journal_dir"] = dir / "old";
     });
@@ -321,17 +321,17 @@ TEST_F(GuardProcess, WholeLifeAgainstAFakeChain) {
     ASSERT_TRUE(poll_until(io, [&] { return state()["positions"].empty(); }));
     ::kill(pid, SIGTERM);
     EXPECT_EQ(wait(pid), 0);
-    EXPECT_TRUE(load_marks(dir / "state/state.json").at(301).tripped);
+    EXPECT_TRUE(load_marks(dir / "state/state.json").at(9).tripped);
 
     // 重启之后 trader 又买了一点，不到上限，但是锁着就要清掉
     chain.wallet(me).weth = uni::test::Int(10'000'000'000'000'000);
     pid = start({"--config", path});
     ASSERT_TRUE(run_until(io, [&] { return weth() < uni::test::Int(100'000'000'000'000); }));
-    EXPECT_EQ(command(io, tls, port, dir / "state", "reset", "account:301").status, 200);
+    EXPECT_EQ(command(io, tls, port, dir / "state", "reset", "account:9").status, 200);
     EXPECT_FALSE(state()["tripped"].get<bool>());
     ::kill(pid, SIGINT);
     EXPECT_EQ(wait(pid), 0);
-    EXPECT_FALSE(load_marks(dir / "state/state.json").at(301).tripped);
+    EXPECT_FALSE(load_marks(dir / "state/state.json").at(9).tripped);
     ::close(fd);
 }
 

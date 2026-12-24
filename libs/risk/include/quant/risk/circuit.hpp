@@ -86,6 +86,8 @@ public:
     void on_md_status(const core::MdStatus& s);
 
     CircuitState level(Scope scope, std::uint32_t id) const;
+    // 这一级从上次恢复到现在，有没有因为 why 触发过。最严的那次是别的原因也算。
+    bool tripped(Scope scope, std::uint32_t id, Reason why) const;
     // 四级合起来，取最严。
     CircuitState effective(core::Venue venue, std::uint32_t account_id,
                            std::uint32_t strategy_id) const;

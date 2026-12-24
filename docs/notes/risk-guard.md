@@ -97,9 +97,9 @@ risk_guard --config /etc/quant/guard.json
 解锁的顺序：先查清原因，再 reset 守护，然后重启 trader，等它接管完，最后在 trader 里恢复账户：
 
 ```
-deploy/qctl.sh --host T reset --scope account:101
+deploy/qctl.sh --host T reset --scope account:7
 ssh T systemctl restart quant-trader
-deploy/qctl.sh --host T resume --scope account:101
+deploy/qctl.sh --host T resume --scope account:7
 ```
 
 中间要重启，是因为仓位是守护平掉的，trader 本地记的还是原来的持仓。两边对不上，它就一直停着，直接恢复会马上又锁上；重启才会按交易所的实际持仓接管。
@@ -107,11 +107,11 @@ deploy/qctl.sh --host T resume --scope account:101
 `qctl.sh` 会自己去读口令。手工发的话，在交易机上用 root（口令走标准输入，别的用户用 `ps` 看不到）：
 
 ```
-printf '{"cmd":"reset","scope":"account:101","token":"%s"}' "$(cat /var/lib/quant-guard/reset_token)" |
+printf '{"cmd":"reset","scope":"account:7","token":"%s"}' "$(cat /var/lib/quant-guard/reset_token)" |
     curl -H 'Content-Type: application/json' -d @- http://127.0.0.1:8089/cmd
 ```
 
-**出入金之后都要 reset 一次。** 守护分不清亏损和出金。入金之后不 reset，参照点偏低，要先亏掉入的那部分才会触发。大额出金会直接触发，所以先停策略、平掉仓位再转，触发后没有东西可平，确认之后 reset。
+**出入金之后都要 reset 一次。** 守护分不清亏损和出金。入金之后不 reset，参照点偏低，要先亏掉入的那部分才会触发。大额出金会直接触发，所以先停策略、平掉仓位再转，触发后没有东西可平，确认之后 reset。trader 那边怎么放开，见 `trade-host.md`「出入金」。
 
 退出：SIGTERM 直接退出，不平仓。锁着时重启，起来接着清。
 

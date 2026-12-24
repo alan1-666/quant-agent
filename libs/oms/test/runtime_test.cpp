@@ -1194,6 +1194,42 @@ TEST(Live, SavedMarksSurviveARestart) {
     EXPECT_EQ(r.state(), CircuitState::Halted);
 }
 
+// 峰值自己不会降。不重置的话，回撤停机以后恢复多少次都马上又锁上，策略等于停死。
+TEST(Live, ResumingADrawdownStartsThePeakOver) {
+    auto cfg = account(7, 3);
+    cfg.marks = {.day = kT0 / (86'400 * kSec), .day_start = 10'000 * kUsd, .peak = 12'000 * kUsd};
+    for (bool flattened : {false, true}) { // 锁上以后人又平过仓：最严的原因变成人工，也一样
+        SCOPED_TRACE(flattened);
+        Rig r(cfg);
+        r.boot({{1, 200}}, 10'000 * kUsd);
+        r.tick(kSec);
+        ASSERT_EQ(r.state(), CircuitState::Halted);
+        if (flattened)
+            r.admin(AdminCmd::Kind::Flatten, Scope::Strategy, 7);
+        r.admin(AdminCmd::Kind::Resume, Scope::Account, 3); // 不是锁住的那一级，什么都不变
+        EXPECT_EQ(r.rt().marks().peak, 12'000 * kUsd);
+        r.admin(AdminCmd::Kind::Resume, Scope::Strategy, 7);
+        EXPECT_EQ(r.rt().marks().peak, 10'000 * kUsd);
+        EXPECT_EQ(r.rt().marks().day_start, 10'000 * kUsd); // 当日亏损照旧算
+        EXPECT_EQ(r.desk.circuits().level(Scope::Strategy, 7), CircuitState::Active);
+        r.market(450'000); // 从新的峰值再跌 10%，照样锁
+        r.tick(kSec);
+        EXPECT_EQ(r.desk.circuits().level(Scope::Strategy, 7), CircuitState::Halted);
+    }
+}
+
+TEST(Live, ResumingAnythingElseKeepsThePeak) {
+    auto cfg = account(7, 3);
+    cfg.marks = {.day = kT0 / (86'400 * kSec), .day_start = 10'000 * kUsd, .peak = 10'500 * kUsd};
+    Rig r(cfg);
+    r.boot({}, 10'000 * kUsd); // 离峰值 4.8%，没到线
+    r.admin(AdminCmd::Kind::Halt, Scope::Strategy, 7);
+    r.tick(kSec);
+    r.admin(AdminCmd::Kind::Resume, Scope::Strategy, 7);
+    EXPECT_EQ(r.desk.circuits().level(Scope::Strategy, 7), CircuitState::Active);
+    EXPECT_EQ(r.rt().marks().peak, 10'500 * kUsd);
+}
+
 TEST(Live, LiquidationDistanceAndMarginRatio) {
     Rig r;
     r.boot({{1, -100}});
@@ -1676,6 +1712,25 @@ TEST(Offline, UnloadedBeforeTheSnapshotStillWaitsForIt) {
     auto flat = r.new_order();
     r.report(flat, OrderStatus::Filled, 40);
     EXPECT_TRUE(r.desk.accounts().empty());
+}
+
+// 配置里漏写了一个品种：它的仓位还在账户里，网关只能用别的编号报上来，我们平不掉。
+// 这时说「已经下线」，名单上就没有这个账户了，仓位从此没人管。
+TEST(Offline, APositionWeCannotNameKeepsTheAccount) {
+    Rig r;
+    r.boot({{0, 499'900'000}});
+    r.desk.on(
+        StrategyStatus{.ts = r.now, .strategy_id = 7, .state = StrategyStatus::State::Unloaded},
+        r.out);
+    r.tick(100 * kMs);
+    ASSERT_EQ(r.desk.accounts().size(), 1u);
+    EXPECT_TRUE(r.desk.take_unloaded().empty());
+    r.sync({{0, 499'900'000}});
+    ASSERT_EQ(r.desk.accounts().size(), 1u);
+    EXPECT_TRUE(r.desk.circuits().tripped(Scope::Account, 3, Reason::ReconcileDiff)); // 停着告警
+    r.sync({}); // 人在交易所平掉了
+    EXPECT_TRUE(r.desk.accounts().empty());
+    EXPECT_EQ(r.desk.take_unloaded().size(), 1u);
 }
 
 // 场所正断着的时候加进来：不能以为撤单已经送到了。行情也要补给它，不然要等下一条才能下单。

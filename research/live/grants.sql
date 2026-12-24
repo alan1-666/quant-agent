@@ -1,5 +1,5 @@
--- 数据库的两个账号（架构文档 §1）。用建表的那个管理员跑，可以反复跑；加了新表要再跑一次：
---     psql "$QUANT_DATABASE_URL" -f research/live/grants.sql
+-- 数据库的两个账号（架构文档 §1）。用能建角色的管理员跑，研究机上是 postgres，不是建表的 quant。
+-- 可以反复跑；加了新表要再跑一次。命令在 docs/notes/trade-host.md 第 3 步。
 -- 密码不写在这里，建好以后用 \password research、\password trader 设。
 do $$
 declare

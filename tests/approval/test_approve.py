@@ -248,6 +248,39 @@ def test_wrong_requests_are_refused(world, more, why):
     world.refused(why, **more)
 
 
+def test_an_account_that_cannot_be_used_is_refused_before_anything_runs(world, paper):
+    """重跑回测、看源码、输口令要好几分钟，编号不对要在这之前说。"""
+    world.cfg.run_backtest = None  # 走到重跑这一步就会报别的错
+    with pytest.raises(ValueError, match="账户 101 是模拟账户"):
+        world.approve(account_id=101)
+    other = paper("b", 102)
+    store.record_approval(world.conn, other, was="PAPER", payload='{"stage": "LIVE_SMALL", "account_id": 7}', signature="", key_id="", who="子")  # fmt: skip
+    with pytest.raises(ValueError, match=f"账户 7 正给候选 {other} 用"):
+        world.approve()
+    assert world.shown == []
+
+
+def test_the_human_sees_the_note_the_evolution_loop_wrote(world):
+    """进化循环的说明存在它自己的表里。只建了登记库的库没有那张表，不能报错。"""
+
+    def shown():
+        world.shown.clear()
+        world.approve()
+        return "\n".join(world.shown)
+
+    assert "赌的是动量" in shown() and "进化循环" not in shown()
+    world.conn.execute((keys.REPO / "research/evolve/schema.sql").read_text())
+    write = "insert into strategy_note (candidate_id, model, prompt_version, text) values (%s, 'm', 'v', %s)"
+    world.conn.execute(write, (world.cid, "七天涨跌定方向\x1b"))
+    text = shown()
+    assert "赌的是动量" in text and "七天涨跌定方向<U+001B>" in text
+    world.conn.execute("delete from proposal")
+    text = shown()
+    assert "七天涨跌定方向" in text and "说不出道理" not in text
+    world.conn.execute("delete from strategy_note")
+    assert "没有。说不出道理的策略不该批" in shown()
+
+
 def test_nothing_is_signed_unless_the_sentence_matches(world):
     for answer in ("", "y", "批准", f"批准候选 {world.cid} 进入 LIVE_SMALL，账户 7，资金 5000"):
         world.answer = answer

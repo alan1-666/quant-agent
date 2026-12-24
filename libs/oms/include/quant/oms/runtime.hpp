@@ -77,6 +77,8 @@ public:
     void start(std::int64_t now_ns, std::vector<core::GatewayCmd>& out);
     // 按最新的事实算一遍实时风控，只改熔断状态，不发命令。
     void evaluate(std::int64_t now_ns);
+    // 回撤从现在的权益重新算起。只在人恢复了因为回撤锁住的策略时用。
+    void reset_peak() { marks_.peak = equity_; }
     // 不是给这个账户、这个策略的消息直接忽略。
     void on(const core::Msg& msg, std::vector<core::GatewayCmd>& out);
 

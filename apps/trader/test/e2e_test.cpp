@@ -386,6 +386,38 @@ TEST(EndToEnd, EquityMarksSurviveARestart) {
     w.stop();
 }
 
+// 回撤停机以后人工恢复：峰值从那时的权益重新算，而且要存下来，不然下一次重启又锁上。
+TEST(EndToEnd, ResumingADrawdownSurvivesARestart) {
+    World w;
+    w.strategy(3, 101, constant_strategy(0)); // 空仓，权益一直是 10000
+    w.start();
+    w.advance(2 * kMinuteNs);
+    w.stop();
+    const fs::path file = w.root / "state/state.json";
+    json saved = json::parse(read_all(file.string()));
+    saved["accounts"]["101"]["marks"]["peak"] = 12'000 * kMoneyOne;
+    put(file, saved.dump());
+    w.start();
+    // 看策略那一级：账户刚起来时也是停机，那是在等恢复，不是回撤
+    ASSERT_TRUE(w.advance_until([&] {
+        const json all = w.state();
+        return std::ranges::any_of(all["circuits"], [](const json& c) {
+            return c["scope"] == "strategy:3" && c["reason"] == "drawdown";
+        });
+    }));
+    w.cmd("resume", "strategy:3");
+    ASSERT_TRUE(w.advance_until([&] { return w.account(101)["state"] == "active"; }));
+    for (int boot = 0; boot < 2; ++boot) {
+        w.advance(kMinuteNs);
+        EXPECT_EQ(w.account(101)["state"], "active") << boot;
+        EXPECT_EQ(std::stod(w.account(101)["peak"].get<std::string>()), 10'000) << boot;
+        w.stop();
+        if (boot == 0)
+            w.start();
+    }
+    w.check_replays();
+}
+
 // 正常退出要撤掉挂单。用实盘账户加假网关：它收了单从不成交，挂单一定还在。
 TEST(EndToEnd, ShutdownCancelsRestingOrders) {
     World w;

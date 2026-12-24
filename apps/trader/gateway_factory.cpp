@@ -8,15 +8,35 @@
 
 #include "fake_gateway.hpp"
 #include "json_object.hpp"
+#include "paper_gateway.hpp"
 #include "quant/evm/sign.hpp"
+#include "strategies.hpp"
 
 namespace quant::trader {
 
 std::vector<LiveAccount> live_accounts(const Config& config, core::Venue venue) {
     std::vector<LiveAccount> out;
     for (const auto& [id, a] : config.accounts)
-        if (a.venue == venue && a.mode == approval::Mode::Live)
+        if (a.venue == venue && a.mode == approval::Mode::Live) {
+            // 模拟盘留下的策略会被装到真账户上，再因为没有实盘批准而下线：真账户里的单被撤掉、仓被平掉
+            if (std::filesystem::exists(PaperGateway::path_of(config.state_dir, id)))
+                throw std::invalid_argument("账户 " + std::to_string(id) +
+                                            " 跑过模拟盘，实盘要用另一个编号");
             out.push_back({id, a.gateway});
+        }
+    // 反过来，实盘改成模拟：接管的是一个空的模拟账户，马上就「平完」下线，交易所里的真仓位没人管。
+    // 模拟账户一启动就有存盘，所以名单上有它、却没有存盘的，上次就是实盘
+    for (const AccountSpec& o : load_orphans(config.state_dir)) {
+        const auto a = config.accounts.find(o.account_id);
+        if (a != config.accounts.end() && a->second.venue == venue &&
+            a->second.mode == approval::Mode::Paper &&
+            !std::filesystem::exists(PaperGateway::path_of(config.state_dir, o.account_id)))
+            throw std::invalid_argument(
+                "账户 " + std::to_string(o.account_id) +
+                " 上次是实盘（loaded.json 里有它，却没有模拟盘的存盘），交易所里可能还有仓位。"
+                "先改回 live，让策略 " +
+                std::to_string(o.strategy_id) + " 平仓下线，模拟盘另用一个编号");
+    }
     return out;
 }
 
