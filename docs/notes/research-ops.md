@@ -41,7 +41,7 @@ B 连 A 的数据库走 SSH 隧道，A 的 Postgres 不对外开端口。两台�
 2. 我：装软件、建用户和目录。
 
 ```bash
-apt install -y build-essential clang cmake ninja-build rustup python3-venv rsync   # 另外装 Node 24
+apt install -y build-essential clang cmake ninja-build libssl-dev rustup python3-venv rsync   # 另外装 Node 24
 adduser --system --group --home /opt/quant --shell /usr/sbin/nologin quant
 chown root:quant /opt/quant && chmod 750 /opt/quant   # 这一层归 root，原因见取舍第 9 条
 install -d -o quant -g quant /opt/quant/venv /opt/quant/data
@@ -154,7 +154,7 @@ systemd-run：用户 quant-build，没有网络，看不见 /etc/quant、/opt/qu
 - `RestrictAddressFamilies=none` 写在单元文件里是对的，传给 systemd-run 会报错，得留空。翻 systemd 255 的源码才发现。
 - 新的网络空间里不一定只有 `lo`，有些内核会自动放几块没启用的隧道网卡。自检改成看路由。
 - `PrivateDevices=yes` 会把宿主机的 `/dev/shm` 原样带进来，`ProtectSystem=strict` 又不管 `/dev`。只看这两个名字会以为都挡住了，其实编译进程能在那里给下一次编译留文件。现在单独挡掉，自检里也加了这一项。
-- 服务失败后等自动重启的那段时间，systemd 不算它 failed。链上索引失败后每 10 分钟重试，永远不会出现在 `systemctl --failed` 里，所以自检按子状态 `auto-restart` 一起查。
+- 服务失败后等自动重启的那段时间，systemd 不算它 failed。链上索引一般的失败每 10 分钟重试一次，一直不成也不会出现在 `systemctl --failed` 里，所以自检按子状态 `auto-restart` 一起查。
 - 重跑晋级门时，停在第一道没过的门，后面几道上次的行还留在表里。看板一度把这些作废的结果算成通过。现在前面有一道没过，后面的行就不算。
 - 外壳那个 crate 编不过，原来被当成「编译环境坏了」抛异常。外壳是固定的，它编不过只能是策略没导出 `Entry`，现在算源码的问题。
 

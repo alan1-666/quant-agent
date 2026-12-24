@@ -24,7 +24,7 @@
 
 - **开发机（Mac）**：Apple 自带的 clang、CMake 3.25 以上、Ninja、rustup（版本和 wasm 目标由 `rust-toolchain.toml` 锁定）、uv、Node 24（跑 harness）、OpenSSL 3（`brew install openssl@3`）、Postgres 17（登记库和 agent 的测试要连）。C++ 的依赖由 CMake 按写死的版本和校验值下载，不用 vcpkg。Homebrew 的 LLVM 只有长时间 fuzz 才要，因为 Apple 的 clang 不带 libFuzzer；平时用自带的驱动，每个目标当普通测试跑 2 秒。
 - **CI**：GitHub Actions 的 Linux x86-64 runner，见 §6。仓库是公开的，所以密码、IP、Key 一律不进仓库。
-- **研究机**：现有一台 2 核 8 GB 的 VPS，放 Postgres、行情录制和链上索引，记录见 [research-host.md](notes/research-host.md)。跑 agent、编译和运行模型写的策略要另一台，**还没有**，装法见 [research-ops.md](notes/research-ops.md)。两台都不放交易所 Key，模型的 Key 只放第二台。
+- **研究机**：现有一台 2 核 7 GB 的 VPS，放 Postgres、行情录制和链上索引，记录见 [research-host.md](notes/research-host.md)。跑 agent、编译和运行模型写的策略要另一台，**还没有**，装法见 [research-ops.md](notes/research-ops.md)。两台都不放交易所 Key，模型的 Key 只放第二台。
 - **交易机**：**还没有**。Linux x86-64，长期开着，区域不限。要单独一台，不和研究机共用，原因和装法见 [trade-host.md](notes/trade-host.md)。
 - **交易所**：子账户和 API Key 由你自己建。Key 只放交易机上权限 600 的文件里，不进仓库、不进对话。下单先在币安合约测试网跑通，再上小资金。
 
@@ -147,7 +147,7 @@ Hyperliquid 的 1 分钟 K 线只留最近 3.5 天，录不到的补不回来，
 | 1.2 | evaluator：复用 A1.2 的编译，加上 walk-forward 回测、打分、报错原文反馈 | Claude | 故意出错的候选都记 0 分，并带回报错原文 | **完成（12-23）**。讲解 [gates.md](notes/gates.md) |
 | 1.2b | 多币种：引擎支持成员会变，按当时成交额选币，下载数据，跑第一批比强弱的策略 | Claude（下载你确认） | 账能独立重算；老策略结果不变；策略规则先登记再跑 | **本机测过（12-23）**：引擎、名单、下载工具和 10 个策略都写好了，规则先登记了（[batch-02](research/batch-02.md)）。行情没下载，策略只在造出来的行情上跑过。讲解 [multicoin.md](notes/multicoin.md) |
 | 1.3 | OpenEvolve 配置，在种子策略里标出 EVOLVE-BLOCK | Claude | 循环能跑起来 | **本机测过（12-23）**：用假模型跑通，强杀、断点续跑、预算用完都验过。讲解 [evolve.md](notes/evolve.md) |
-| 1.4 | 晋级门 1–4 | Claude | 按规则批量出结果 | **完成（12-23）**：用 31 个现成策略试跑，锁箱用的是假日期。阈值已确认。第一批 10 个策略没有一个过第二道门（[batch-01](research/batch-01.md)），真的锁箱没有开过 |
+| 1.4 | 晋级门 1–4 | Claude | 按规则批量出结果 | **完成（12-23）**：用 31 个现成策略试跑，锁箱用的是假日期。阈值已确认，门 3 后加的两个（锁箱期满 90 天、相关 0.99 算同一个策略）还是暂定。第一批 10 个策略没有一个过第二道门（[batch-01](research/batch-01.md)），真的锁箱没有开过 |
 | 1.5 | 看板加上候选数、失败分布、各门通过率；OpenEvolve 的费用记进同一本账；入选策略的说明文档 | Claude | 看板有数据；预算到顶自动暂停并发通知；每个过了门 4 的候选都有一页说明 | **本机测过（12-23）**：费用进同一本账，到顶自动暂停。看板和通知没在机器上装过；说明只用假模型写过，也还没有过了门 4 的候选。讲解 [evolve.md](notes/evolve.md)、[research-ops.md](notes/research-ops.md) |
 | 1.6 | 无人值守验收 | 一起 | 连续 72 小时，候选持续入库，单个候选出错不中断循环 | **没做** |
 
@@ -157,7 +157,7 @@ Hyperliquid 的 1 分钟 K 线只留最近 3.5 天，录不到的补不回来，
 |---|---|---|---|---|
 | 2.1 | `spsc_ring` 和变长记录的字节环 | Claude | 单测 + TSan 下的多线程压力测试 | **完成（12-23）**。讲解 [core-rt.md](notes/core-rt.md) |
 | 2.2 | `venues/binance` 行情部分：WS、保活、23 小时换连接、REST 补数 | Claude | 断线重连后 K 线序列没有洞、没有重复 | **真行情跑过（12-23）**：两次各一小时，K 线一分钟不缺，实时的和查询接口逐字段相同。断线、换连接在本机假交易所上测。讲解 [binance.md](notes/binance.md) |
-| 2.3 | `libs/md`：归一化、去重、陈旧检测 | Claude | 单测；fuzz 目标跑满约定时长不崩 | **真行情跑过（12-23）**：盘口用币安的真实增量重建，拿 REST 快照的前 10 档核对，全部一致。三家的解析器各有一个 fuzz 目标，平时每次测试各跑 2 秒；Hyperliquid 和 Uniswap 的另外跑过 60 秒，再长的没有跑。讲解 [md.md](notes/md.md) |
+| 2.3 | `libs/md`：归一化、去重、陈旧检测 | Claude | 单测；fuzz 目标跑满约定时长不崩 | **真行情跑过（12-23）**：盘口用币安的真实增量重建，拿 REST 快照的前 10 档核对，全部一致。三家的解析器各有一个 fuzz 目标，平时每次测试各跑 2 秒，另外各跑过一次 60 到 90 秒的，再长的没有跑。讲解 [md.md](notes/md.md) |
 | 2.4 | `apps/trader`：线程装配、core 循环、等待策略、输入日志、paper 撮合 | Claude | 本机连真实行情跑通，paper 子账户能成交 | **完成（12-23）**：接三家真实的公开行情跑过两次，各一小时，四个模拟账户，成交和当时的盘口逐笔对过，对账差额全是 0。讲解 [trader.md](notes/trader.md) |
 | 2.5 | recorder（归一化行情和原始帧两份记录文件，Python 转 Parquet）、admin（/metrics、/state、/cmd、结果入库、watchdog） | Claude | 看板上能看到数据 | **真行情跑过（12-23）**：录制和指标在那两小时里都开着。看板没在机器上装过。和原来的设计有一处不同：trader 不连数据库，结果写成本机的文件，由 `research/live/ship.py` 灌进 Postgres，库断了不影响交易 |
 | 2.6 | 分段延迟打点和直方图；`apps/mdbench` | Claude | 直方图上看板；mdbench 有基线记录 | **本机测过（12-24）**：基线都是 Mac 上的，Linux 上要重测；看板没装过。讲解 [mdbench.md](notes/mdbench.md) |
