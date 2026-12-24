@@ -5,7 +5,7 @@
 ## 机器
 
 - 2 核、内存 7 GB、硬盘 96 GB，Ubuntu 24.04。
-- 这台机器还有别的用途，所以**只放不执行模型生成代码的东西**：采集、订单簿重建、机会计算、Postgres、看板。模型写的策略的编译和运行、OpenEvolve、agent 放到另一台机器上。
+- 这台机器还有别的用途，所以**只放不执行模型生成代码的东西**：行情录制、链上索引、Postgres、看板（看板写好了，还没装）。模型写的策略的编译和运行、OpenEvolve、agent 放到另一台机器上。
 
 ## 2026-12-18 初始化
 
@@ -76,6 +76,8 @@ ssh <别名> 'systemctl status quant-hl-record --no-pager | head -5; journalctl 
 | 单元 | 作用 |
 |---|---|
 | `quant-chain-index.timer` | 每 12 小时（UTC 06:20、18:20）触发一次 `quant-chain-index.service` |
-| `quant-chain-index.service` | 依次做三件事：把 WETH/USDC 0.05% 池的事件追到链头附近、取每分钟的 gas 价、转成 1 分钟 K 线；第一次从 2024-12-01 拉起，要几个小时；失败 10 分钟后自动重试 |
+| `quant-chain-index.service` | 依次做三件事：把 WETH/USDC 0.05% 池的事件追到链头附近、取每分钟的 gas 价、转成 1 分钟 K 线；第一次从 2024-12-01 拉起，要几天（公共网关每天限流量）；失败 10 分钟后自动重试，节点要密钥的除外 |
 
 同样只读公开接口，以 `quant` 身份运行，只能写 `/opt/quant/data`。
+
+12-24 起公共网关不带密钥就不让用，事件停在已经拉到的地方，这个单元每次触发都会以退出码 2 失败。要接着拉，先弄一个带密钥的地址，写成节点文件（见 `chain-indexer.md`），再给仓库里 `deploy/quant-chain-index.service` 的第一条命令加上 `--node-file`。直接改机器上的没用，下次部署会盖掉。

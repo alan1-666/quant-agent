@@ -13,7 +13,7 @@
 
 ```
 研究机                               开发机（人）                 交易机
-门 4 过 → start-paper（自动）  ────────────────────────────→  pull.py 写本地目录 → trader 进模拟账户
+门 4 过 → start-paper（人敲）  ────────────────────────────→  pull.py 写本地目录 → trader 进模拟账户
 门 5：跑满 14 天，和回测比     ←──── ship.py 灌结果 ─────────  trader 写 jsonl
                                 approve：重跑回测、看源码、
                                 输入确认文字、输口令、签名 ──→  pull.py → trader 验签 → 进实盘账户
@@ -24,7 +24,7 @@ decay.py 每天查 → 降回 PAPER ──────────────�
 
 | 在哪跑 | 命令 | 多久一次 |
 |---|---|---|
-| 研究机 | `python -m research.gates start-paper 候选 --account 101 --instruments 1,2 [--capital 10000] [--leverage 1]` | 过了门 4 以后一次 |
+| 研究机 | `python -m research.gates start-paper 候选 --account 101 --instruments 1,2 [--capital 10000] [--leverage 1]` | 过了门 4 以后一次，没有东西会自动做。`--capital` 就是模拟账户的钱，整数美元 |
 | 研究机 | `python -m research.gates paper [候选 …]` | 想看就跑，每天一次也行 |
 | 研究机 | `python -m research.live.decay` | 每天，UTC 零点以后 |
 | 开发机 | `python -m research.approval keygen` | 一次 |
@@ -118,7 +118,7 @@ decay.py 每天查 → 降回 PAPER ──────────────�
 | 从 | 到 | 谁 |
 |---|---|---|
 | 门 1 到 4 之间 | 随结果来回 | 程序 |
-| `DEDUP` | `PAPER` | 程序（`start-paper`） |
+| `DEDUP` | `PAPER` | 人敲 `start-paper`，不用签名 |
 | `PAPER` | `LIVE_SMALL` | 人，要签名 |
 | `LIVE_SMALL` | `LIVE` | 人，再签一次 |
 | `LIVE_SMALL`、`LIVE` | `PAPER` | 程序（衰减监控） |

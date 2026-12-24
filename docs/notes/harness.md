@@ -57,7 +57,7 @@ agent export <编号>               # 会话记录进 Postgres
 
 ## 验证
 
-这一页的六条测试（`harness.test.ts`；预算和接 Claude 的在另一页），都是起真的命令行子进程、真的 pi-durable、真的 MCP 协议；假的只有模型（本地 HTTP 服务按脚本回复）和工具。每条测试用一个临时的 Postgres schema。
+这一页的测试（`harness.test.ts`；预算和接 Claude 的在另一页）都是起真的命令行子进程、真的 pi-durable、真的 MCP 协议；假的只有模型（本地 HTTP 服务按脚本回复）和工具。每条测试用一个临时的 Postgres schema。
 
 | 测试 | 核对了什么 |
 |---|---|
@@ -71,7 +71,7 @@ agent export <编号>               # 会话记录进 Postgres
 ## 还没做的
 
 - **真的模型还没跑过。** OpenAI 兼容和 Anthropic 两种接口都接好了，只用本机的假服务测过。等有 API Key 再跑。
-- **看板。** 账本和会话记录都在 Postgres 里了，还没有页面。
+- **看板没在机器上装过。** 费用、步数、工具报错、每次运行都有面板了（`deploy/research/grafana/`），数据取自 Postgres 里的账本和导出的会话，见 [research-ops.md](research-ops.md)。
 
 ## 面试追问
 
