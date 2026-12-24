@@ -85,7 +85,7 @@ def test_check_builds_before_it_tests(check):
     assert r.returncode == 0 and "asan" not in log and "pytest" in log
 
 
-@pytest.mark.parametrize("what", ["cmake --build --preset release", "ctest --preset release", "npm test", "cargo test", "uv run --group evolve pytest"])  # fmt: skip
+@pytest.mark.parametrize("what", ["cmake --build --preset release", "ctest --preset release", "ctest --preset asan", "npm test", "cargo test", "uv run --group evolve pytest"])  # fmt: skip
 def test_check_shows_why_it_failed(check, what):
     r, _ = check(FAIL=what)
     assert r.returncode != 0 and "坏在这里" in r.stdout + r.stderr and "全部通过" not in r.stdout
