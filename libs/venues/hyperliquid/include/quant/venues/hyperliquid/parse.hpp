@@ -11,6 +11,7 @@
 // 出错的约定：缺字段、类型不对、数字不合理都抛 ParseError，不给一半的结果。
 
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>

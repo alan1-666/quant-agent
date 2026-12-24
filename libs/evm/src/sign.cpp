@@ -1,6 +1,7 @@
 #include "quant/evm/sign.hpp"
 
 #include <algorithm>
+#include <cstddef>
 #include <stdexcept>
 
 #include <openssl/crypto.h>

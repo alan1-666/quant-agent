@@ -1,6 +1,7 @@
 #include "quant/evm/eip712.hpp"
 
 #include <algorithm>
+#include <cstddef>
 #include <stdexcept>
 
 #include "quant/evm/keccak.hpp"

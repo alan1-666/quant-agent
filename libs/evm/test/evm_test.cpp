@@ -1,6 +1,7 @@
 // 官方和公认的测试向量，每一组都注明出处。随机对照在 diff_test.cpp。
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <memory>

@@ -21,6 +21,12 @@ def test_actions_are_pinned_to_a_commit():
     assert "\n  workflow_dispatch:" in WORKFLOWS["cpp"]  # 产物过期了，靠它重编一份
 
 
+def test_a_broken_build_lists_every_error():
+    """平时在 Mac 上写，有的错只有在 Linux 上才编得出来。默认遇到第一个就停，那就只能修一个推一次。"""
+    for name in ("cpp", "engine"):
+        assert re.search(r"cmake --build \S.* -- -k 0\b", WORKFLOWS[name]), name
+
+
 def test_dependencies_are_pinned():
     declared = re.findall(r"FetchContent_Declare\((\w+)([^)]*)\)", CMAKE)
     assert len(declared) == CMAKE.count("FetchContent_Declare(") >= 8
