@@ -328,7 +328,9 @@ def test_ready_means_the_real_trader_has_taken_over(tmp_path):
         t.stop()
         t.start()
         until("都接管完", lambda: not check(), 30)
-        assert {a["account_id"]: a["phase"] for a in t.state()["accounts"]} == {101: "waiting_target", 102: "waiting_target"}  # fmt: skip
+        # 不能写成一定在「等第一个目标」：起来以后刚好跨过一个整分钟，策略就已经给了
+        phase = {a["account_id"]: a["phase"] for a in t.state()["accounts"]}
+        assert phase.keys() == {101, 102} and "reconciling" not in phase.values()
         assert "不是刚换上的" in ready.trader(t.http("metrics"), config, "别的程序")
         # 名单里有、它却没有接的
         path = tmp_path / "state/loaded.json"
