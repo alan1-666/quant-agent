@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <chrono>
+#include <cstdint>
 #include <filesystem>
 #include <map>
 #include <optional>
@@ -13,6 +14,7 @@
 #include <system_error>
 #include <type_traits>
 #include <variant>
+#include <vector>
 
 #include <fcntl.h>
 #include <sys/file.h>
@@ -36,8 +38,9 @@ struct Trader::Venue final : venues::EventSink {
     core::Venue id{};
     int cpu = -1;
     Clock clock;
-    std::unique_ptr<venues::Gateway> gateway;
-    Queue<Stamped, kMarketQueue> to_core{"io→core"}, to_strategy{"io→strategy"};
+    std::unique_ptr<PaperGateway> gateway;
+    Queue<Stamped, kMarketQueue> to_core{"io→core"};
+    Inbox<Stamped> to_strategy;
     Queue<Msg, kMarketQueue> to_recorder{"io→recorder"};
     byte_ring raw{std::size_t{1} << 24};
     std::atomic<std::uint64_t> raw_dropped{0};
@@ -46,26 +49,25 @@ struct Trader::Venue final : venues::EventSink {
     void on_event(const Msg& msg) override {
         const std::int64_t mono = mono_now_ns(), utc = clock();
         const auto* bar = std::get_if<Kline>(&msg);
-        const bool live = !bar || !bar->backfill; // 补的历史线不算延迟
+        const auto* funding = std::get_if<Funding>(&msg);
+        // 启动时补的历史：线和已经结算过的费率。只给策略预热，不算延迟，也不能让核心线程再记一次账
+        const bool past = (bar && bar->backfill) || (funding && funding->settled == 2);
         std::int64_t frame_mono = 0;
         bool market = false;
         std::visit(
             [&]<class M>(const M& m) {
                 if constexpr (requires { m.recv_ts; })
-                    if (live)
+                    if (!past)
                         frame_mono = mono - std::clamp<std::int64_t>(utc - m.recv_ts, 0, kMinuteNs);
                 market = std::is_same_v<M, Bbo> || std::is_same_v<M, Kline> ||
                          std::is_same_v<M, Funding> || std::is_same_v<M, MdStatus>;
             },
             msg);
         const Stamped s{msg, frame_mono};
-        if (bar) {
+        if (bar || funding)
             to_strategy.push(s);
-        } else {
+        if (!bar && !past)
             to_core.push(s);
-            if (std::holds_alternative<Funding>(msg))
-                to_strategy.push(s);
-        }
         if (market)
             to_recorder.try_push(msg); // 满了就丢，计在 dropped 里
         if (frame_mono)
@@ -112,10 +114,12 @@ Trader::Trader(Config config, Clock clock, Factory factory)
             live_ids.insert(a.account_id);
             log("main", "账户 " + std::to_string(a.account_id) + " 是实盘，会真的下单");
         }
-        std::vector<PaperAccount> paper;
+        std::map<std::uint32_t, std::uint32_t> paper; // 账户 → 最近在用它的策略
         for (const auto& [id, a] : config_.accounts)
-            if (a.venue == settings.venue && a.mode == approval::Mode::Paper)
-                paper.push_back({id, a.paper_cash});
+            if (a.venue == settings.venue && a.mode == approval::Mode::Paper) {
+                const auto last = saved_.accounts.find(id);
+                paper[id] = last == saved_.accounts.end() ? 0 : last->second.strategy_id;
+            }
         auto instruments = market.instruments;
         auto inner = factory(settings, std::move(market), live, clock_);
         // 不管有没有模拟账户都包一层：没有实盘账户时，命令没有路能走到真网关
@@ -130,7 +134,7 @@ Trader::Trader(Config config, Clock clock, Factory factory)
     recorder_ =
         std::make_unique<Recorder>(config_.record_dir, build_, config_.min_free_bytes, events_);
     strategies_ = std::make_unique<Strategies>(
-        config_, events_, saved_.disabled,
+        config_, boot_ns_, events_, saved_.disabled,
         [this](const FromStrategy& m) {
             // 断线很久以后补跑，策略一口气能给出几万个目标
             if (!strategy_to_core_.push_waiting(m, stop_core_))
@@ -218,19 +222,23 @@ void Trader::stop() {
 
 void Trader::run_strategy() {
     Idle idle(config_.idle);
+    std::vector<Stamped> batch;
     while (!stop_strategy_) {
         const std::int64_t now = clock_();
         bool worked = false;
-        Stamped m;
         for (auto& v : venues_)
-            for (int i = 0; i < 1024 && v->to_strategy.try_pop(m); ++i) {
-                strategies_->on_market(m, now);
+            if (v->to_strategy.take(batch)) {
+                for (const Stamped& m : batch)
+                    strategies_->on_market(m, now);
                 worked = true;
             }
         for (Msg c; core_to_strategy_.try_pop(c); worked = true)
             strategies_->on_core(c);
-        for (AdminCmd c; admin_to_strategy_.try_pop(c); worked = true)
+        // 一轮只处理一条：启用一个策略要编译、加载一遍，最多两秒多，几条连着做，别的就全停了
+        if (AdminCmd c; admin_to_strategy_.try_pop(c)) {
             strategies_->on_admin(c, now);
+            worked = true;
+        }
         worked |= strategies_->step(now);
         strategy_beat_.mono = mono_now_ns();
         if (worked) {
@@ -324,7 +332,7 @@ void Trader::run_core() {
     core_log_->finish();
 }
 
-venues::Gateway& Trader::gateway_of(std::uint32_t account) {
+PaperGateway& Trader::gateway_of(std::uint32_t account) {
     const auto venue = config_.accounts.at(account).venue;
     return *(*std::ranges::find(venues_, venue, [](const auto& v) { return v->id; }))->gateway;
 }
@@ -350,6 +358,9 @@ void Trader::process(const FromStrategy& in) {
             spec->leftovers = it->second;
         strategy_of_[spec->account_id] = spec->strategy_id;
         core_log_->account(*spec);
+        // 赶在 engine 发撤单、要快照之前。投递和命令走同一条路，先后不会乱
+        if (config_.accounts.at(spec->account_id).mode == approval::Mode::Paper)
+            gateway_of(spec->account_id).assign(spec->account_id, spec->strategy_id, spec->capital);
     }
     engine_->on(in.msg, spec ? &*spec : nullptr);
     for (const auto& c : engine_->commands()) {
@@ -581,7 +592,7 @@ void Trader::write_metrics(std::string& out) const {
         for (const auto& v : venues_) {
             const std::string venue(to_string(v->id));
             line("io-" + venue, "core", v->to_core.depth(), v->to_core.dropped());
-            line("io-" + venue, "strategy", v->to_strategy.depth(), v->to_strategy.dropped());
+            line("io-" + venue, "strategy", v->to_strategy.depth(), std::uint64_t{0}); // 不限长
             line("io-" + venue, "recorder", v->to_recorder.depth(), v->to_recorder.dropped());
             line("io-" + venue, "recorder_raw", std::uint64_t{0}, v->raw_dropped.load());
         }

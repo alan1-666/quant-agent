@@ -3,7 +3,7 @@
 // 交易进程：把网关、策略线程、核心线程、录制线程、admin 线程用队列接起来（架构文档 §2）。
 //
 //   io-<场所> ──▶ core        Bbo、Funding、MdStatus、回报、快照
-//             ──▶ strategy    1 分钟线、Funding
+//             ──▶ strategy    1 分钟线、Funding。这一条不限长，见 common.hpp 的 Inbox
 //             ──▶ recorder    全部行情；原始帧走字节环。满了丢掉并计数，其余的队列满了就退出进程
 //   strategy  ──▶ core        目标仓位、加载 / 出错 / 下线
 //   core      ──▶ strategy    持仓比例、「平完了」
@@ -41,6 +41,8 @@
 
 namespace quant::trader {
 
+class PaperGateway;
+
 class Trader {
 public:
     using Factory = std::function<std::unique_ptr<venues::Gateway>(
@@ -74,7 +76,7 @@ private:
     void publish_fill(const core::Exec& e);
     void forget(std::uint64_t cl_id); // 这张单结束了
     void shut_down_orders();
-    venues::Gateway& gateway_of(std::uint32_t account);
+    PaperGateway& gateway_of(std::uint32_t account);
 
     void write_metrics(std::string& out) const;
     bool healthy() const;

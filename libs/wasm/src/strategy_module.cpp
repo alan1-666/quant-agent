@@ -1,15 +1,19 @@
 #include "quant/wasm/strategy_module.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
 #include <numeric>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <tuple>
 #include <type_traits>
 #include <utility>
+#include <variant>
 
 #include <wasmtime.hh>
 
@@ -20,13 +24,16 @@ namespace quant::wasm {
 namespace {
 
 constexpr std::size_t kPanicTextMax = 1024;
+constexpr std::chrono::milliseconds kTick{50}; // 限时的模块多久看一次钟，也是最多晚多少才打断
 
 // 带类型的调用：签名只在加载时核对一次，参数和返回值走栈上的数组，不分配内存。
 using Fn1 = wasmtime::TypedFunc<std::uint32_t, std::uint32_t>;
 
-wasmtime::Engine make_engine() {
+// timed：编出来的代码在每个函数开头、每次循环回头时都看一眼引擎的计数器，到了数就中断。
+wasmtime::Engine make_engine(bool timed) {
     wasmtime::Config config;
     config.consume_fuel(true);
+    config.epoch_interruption(timed);
     // NaN 的位模式在不同 CPU 上可能不同，统一成一种，保证跨平台结果一致。
     config.cranelift_nan_canonicalization(true);
     // 策略不需要线程；relaxed-simd 的结果依赖 CPU，关掉。
@@ -38,7 +45,36 @@ wasmtime::Engine make_engine() {
     return wasmtime::Engine(std::move(config));
 }
 
+// 限时的模块共用这一个引擎：计数器是引擎的，要有个线程按时给它加一，共用就只要一个线程。
+// 它除了睡觉和加一什么都不碰，手里拿着引擎自己的一份引用，进程退出时不用等它。
+const wasmtime::Engine& timed_engine() {
+    static const wasmtime::Engine engine = [] {
+        wasmtime::Engine e = make_engine(true);
+        std::thread([e] {
+            for (;;) {
+                std::this_thread::sleep_for(kTick);
+                e.increment_epoch();
+            }
+        }).detach();
+        return e;
+    }();
+    return engine;
+}
+
+wasmtime::Module compile(wasmtime::Engine& engine, std::span<const std::uint8_t> wasm) {
+    std::vector<std::uint8_t> bytes(wasm.begin(), wasm.end());
+    auto compiled = wasmtime::Module::compile(engine, bytes);
+    if (!compiled)
+        throw LoadError("不是合法的 wasm 模块：" + compiled.err().message());
+    return compiled.ok();
+}
+
 } // namespace
+
+void check_compiles(std::span<const std::uint8_t> wasm) {
+    wasmtime::Engine engine = make_engine(true);
+    compile(engine, wasm);
+}
 
 struct StrategyModule::Impl {
     Limits limits;
@@ -50,7 +86,7 @@ struct StrategyModule::Impl {
     // qs_input 上一次给的缓冲区。够大就接着用，不再每根线问一遍地址。
     std::uint32_t in_addr = 0;
     std::uint32_t in_capacity = 0;
-    std::uint32_t panic_addr = 0;
+    std::uint32_t panic_addr = UINT32_MAX; // 还没问到地址：落在内存外面，panic_text 就是空
     Spec spec;
     std::vector<std::uint8_t> input;
     std::vector<Target> targets;
@@ -59,8 +95,11 @@ struct StrategyModule::Impl {
     bool dead = false;
     InputLogWriter* log = nullptr;
 
-    explicit Impl(Limits l) : limits(l), engine(make_engine()), store(engine) {
-        store.limiter(static_cast<std::int64_t>(limits.memory_bytes), -1, 1, -1, 1);
+    explicit Impl(Limits l)
+        : limits(l), engine(l.wall_ms > 0 ? timed_engine() : make_engine(false)), store(engine) {
+        // 表也占宿主的内存，一项 8 字节，不限的话模块每次调用都能再长几百 MB
+        store.limiter(static_cast<std::int64_t>(limits.memory_bytes), limits.table_elements, 1, -1,
+                      1);
     }
 
     std::span<std::uint8_t> mem() {
@@ -93,7 +132,22 @@ struct StrategyModule::Impl {
         std::memcpy(&len, m.data() + panic_addr, 4);
         if (len == 0 || len > kPanicTextMax || m.size() - panic_addr - 4 < len)
             return {};
-        return {reinterpret_cast<const char*>(m.data()) + panic_addr + 4, len};
+        // 到第一个 0 为止：这段文字是模块写的，夹一个 0 就能把后面真正的原因从 what() 里截掉
+        return std::string(reinterpret_cast<const char*>(m.data()) + panic_addr + 4, len).c_str();
+    }
+
+    // 从现在起最多再跑 wall_ms。多给一格：现在这一格已经过去了一部分。
+    void start_clock() {
+        if (limits.wall_ms > 0)
+            store.context().set_epoch_deadline(
+                (limits.wall_ms + kTick.count() - 1) / kTick.count() + 1);
+    }
+
+    std::string reason(const wasmtime::TrapError& e) const {
+        const auto* trap = std::get_if<wasmtime::Trap>(&e.data);
+        const bool late = trap && trap->code() == WASMTIME_TRAP_CODE_INTERRUPT;
+        return (late ? "跑得太久，一次最多 " + std::to_string(limits.wall_ms) + " 毫秒\n" : "") +
+               e.message();
     }
 
     // 调一个返回 u32 的导出函数。每次调用前把指令数额度加满。
@@ -104,7 +158,7 @@ struct StrategyModule::Impl {
         auto result = fn.call(store, params);
         fuel_used = limits.fuel_per_call - store.context().get_fuel().unwrap();
         if (!result) {
-            std::string why = result.err().message();
+            std::string why = reason(result.err());
             if (auto text = panic_text(); !text.empty())
                 why = text + "\n" + why;
             throw Error(std::string(name) + " 出错：" + why);
@@ -116,20 +170,18 @@ struct StrategyModule::Impl {
 StrategyModule::StrategyModule(std::span<const std::uint8_t> wasm, Limits limits)
     : impl_(std::make_unique<Impl>(limits)) {
     auto& s = *impl_;
-    std::vector<std::uint8_t> bytes(wasm.begin(), wasm.end());
-    auto compiled = wasmtime::Module::compile(s.engine, bytes);
-    if (!compiled)
-        throw LoadError("不是合法的 wasm 模块：" + compiled.err().message());
-    auto module = compiled.ok();
+    auto module = compile(s.engine, wasm);
 
     for (const auto& import : module.imports())
         throw LoadError("模块不允许有导入，但它导入了 " + std::string(import.module()) + "." +
                         std::string(import.name()));
 
+    // 下面几个函数都是模块的代码：实例化时的 start、qs_panic_buf、qs_spec。时间合在一起算
+    s.start_clock();
     s.store.context().set_fuel(limits.fuel_per_call).unwrap();
     auto created = wasmtime::Instance::create(s.store, module, {});
     if (!created)
-        throw LoadError("实例化失败：" + created.err().message());
+        throw LoadError("实例化失败：" + s.reason(created.err()));
     auto instance = created.ok();
 
     // 导出的函数必须存在，而且签名是「n 个 i32 → 一个 i32」。
@@ -214,6 +266,7 @@ StrategyModule::on_bar(std::int64_t now_ns, std::span<const layout::BarInput> ba
         s.log->append(s.input);
 
     s.dead = true; // 从这里到正常返回前都算出错；中途抛异常就一直是 true
+    s.start_clock();
     auto len = static_cast<std::uint32_t>(s.input.size());
     if (len > s.in_capacity) {
         s.in_addr = s.call<StrategyError>(*s.fn_input, len, "qs_input");

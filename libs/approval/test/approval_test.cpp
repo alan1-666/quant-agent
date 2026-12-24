@@ -155,6 +155,7 @@ TEST_F(Approval, PaperNeedsNoSignature) {
     EXPECT_EQ(s.capital, 10'000 * kOne);
     EXPECT_EQ(s.leverage_bp, 10'000);
     EXPECT_EQ(s.instruments, (std::vector<std::uint32_t>{1, 2}));
+    EXPECT_EQ(s.issued_at_ns, 0); // trader 靠它认有没有签名
     EXPECT_EQ(s.expires_at_ns, 0);
     EXPECT_EQ(std::string(s.wasm.begin(), s.wasm.end()), kWasm);
 }
@@ -165,6 +166,7 @@ TEST_F(Approval, SignedLiveLoads) {
     EXPECT_EQ(s.stage, Stage::LiveSmall);
     EXPECT_EQ(s.account_id, 7u);
     EXPECT_EQ(s.capital, 500 * kOne);
+    EXPECT_EQ(s.issued_at_ns, kIssued);
     EXPECT_EQ(s.expires_at_ns, kExpires);
 
     json m = live(); // 比批准的少用一点，可以
@@ -363,6 +365,11 @@ TEST_F(Approval, HugeFilesAreRefusedWithoutReadingThem) {
         refused("超过");
         fs::remove(dir() / name);
     }
+    good_live();
+    put("strategy.wasm", std::string((1 << 20) + 1, 'x')); // 模块最多 1 MB
+    refused("超过");
+    put("strategy.wasm", std::string(1 << 20, 'x'));
+    refused("sha256");
 }
 
 TEST_F(Approval, PathsCannotLeaveTheDirectory) {

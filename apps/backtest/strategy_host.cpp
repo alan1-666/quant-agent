@@ -7,14 +7,21 @@ namespace quant::backtest {
 
 using namespace core;
 
-StrategyHost::StrategyHost(std::span<const std::uint8_t> wasm, std::span<const Instrument> refdata)
-    : module_(wasm) {
+StrategyHost::StrategyHost(std::span<const std::uint8_t> wasm, std::span<const Instrument> refdata,
+                           wasm::Limits limits)
+    : module_(wasm, limits) {
     for (std::uint32_t id : spec().instruments) {
         auto it = std::find_if(refdata.begin(), refdata.end(),
                                [&](const Instrument& i) { return i.id == id; });
         if (it == refdata.end())
             throw wasm::StrategyError("refdata 里没有策略要的品种 " + std::to_string(id));
         instruments_.push_back(*it);
+        // 一个账户只在一个场所，实盘上配不出跨场所的策略。在回测和交易进程都要经过的这里拦，
+        // 免得研究做完、上了模拟盘才发现
+        if (const auto& first = instruments_.front(); it->venue != first.venue)
+            throw wasm::StrategyError("一个策略只能用一个场所的品种，" + std::to_string(first.id) +
+                                      " 在 " + first.venue + "，" + std::to_string(id) + " 在 " +
+                                      it->venue);
     }
     if (spot() && spec().rolling)
         throw wasm::StrategyError("成员会变的策略只能用永续");

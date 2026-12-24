@@ -96,6 +96,19 @@ void FakeGateway::send_bars(std::int64_t now) {
     }
 }
 
+// 第一次连上：补线之前，先从旧到新发一遍那段时间里已经结算过的费率。没有结算价，只给策略预热用。
+void FakeGateway::send_past_funding(std::int64_t now) {
+    for (const auto& i : market_.instruments)
+        for (std::int64_t t = (market_.bars_from_ns / kFundingEvery + 1) * kFundingEvery;
+             i.kind == Kind::Perp && t <= now; t += kFundingEvery)
+            sink_->on_event(Funding{.exch_ts = t,
+                                    .recv_ts = now,
+                                    .instrument_id = i.id,
+                                    .settled = 2,
+                                    .rate = rate(t),
+                                    .next_ns = t});
+}
+
 void FakeGateway::poll() {
     if (!stuck_)
         heartbeat_ = mono_now_ns();
@@ -105,6 +118,8 @@ void FakeGateway::poll() {
     if (const bool down = down_; was_down_ != down) {
         was_down_ = down;
         if (!down) { // 先补线再报恢复，和真网关一样
+            if (up_since_ == 0)
+                send_past_funding(now);
             up_since_ = now;
             send_bars(now);
         }

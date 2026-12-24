@@ -12,6 +12,7 @@
 #include "paper_gateway.hpp"
 #include "state.hpp"
 #include "strategies.hpp"
+#include "trial_compile.hpp"
 
 namespace quant::trader {
 
@@ -44,11 +45,12 @@ std::string check(const Config& config, std::int64_t now) {
     for (const VenueSettings& v : config.venues) {
         const std::string name(core::to_string(v.venue));
         const auto market = config.market_of(v, now);
-        std::vector<PaperAccount> paper; // 只查已经有存盘的：没有的，构造时会新建一份
+        // 只查已经有存盘的：没有的，构造时会新建一份。只看读不读得懂，不管是哪个策略的
+        std::map<std::uint32_t, std::uint32_t> paper;
         for (const auto& [id, a] : config.accounts)
             if (a.venue == v.venue && a.mode == approval::Mode::Paper &&
                 fs::exists(PaperGateway::path_of(config.state_dir, id)))
-                paper.push_back({id, a.paper_cash});
+                paper[id] = 0;
         try {
             check_gateway(v, market, live_accounts(config, v.venue));
             Events ignored;
@@ -63,9 +65,8 @@ std::string check(const Config& config, std::int64_t now) {
     }
     for (const auto& [id, a] : config.accounts)
         out += "账户 " + to_string(id) + "：" + std::string(core::to_string(a.venue)) +
-               (a.mode == approval::Mode::Live
-                    ? "，实盘，会真的下单\n"
-                    : "，模拟，起始资金 " + format_fixed(a.paper_cash, kMoneyExp) + "\n");
+               (a.mode == approval::Mode::Live ? "，实盘，会真的下单\n"
+                                               : "，模拟，资金按分到的策略来\n");
 
     const approval::Policy policy = policy_of(config);
     std::map<std::uint32_t, std::uint32_t> owner; // 账户 → 占用它的策略
@@ -82,7 +83,11 @@ std::string check(const Config& config, std::int64_t now) {
         try {
             const auto m = approval::load(config.strategies_dir, name, policy, now);
             AccountSpec spec = spec_of(m);
-            confirm(config, spec, backtest::StrategyHost(m.wasm, config.refdata));
+            if (m.issued_at_ns == 0) // 没签名的先试编，和 trader 加载时一样
+                if (const auto why = TrialCompile(config.program, m.wasm).wait(); !why.empty())
+                    throw std::invalid_argument(why);
+            confirm(config, spec,
+                    backtest::StrategyHost(m.wasm, config.refdata, limits_for(m.issued_at_ns)));
             if (const auto [it, first] = owner.emplace(m.account_id, m.strategy_id); !first)
                 throw std::invalid_argument("账户 " + to_string(m.account_id) + " 已经被策略 " +
                                             to_string(it->second) + " 占用");

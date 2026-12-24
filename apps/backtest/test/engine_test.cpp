@@ -1,5 +1,6 @@
 #include "engine.hpp"
 #include "quant/wasm/strategy_module.hpp"
+#include "strategy_host.hpp"
 
 #include <algorithm>
 #include <fstream>
@@ -255,7 +256,7 @@ struct PairWorld : World {
             l.push_back(std::min(open, price) - 3'000);
             v.push_back(1.0);
         }
-        DatasetWriter bars(root / "col/hyperliquid/ETH/bars");
+        DatasetWriter bars(root / "col/binance_um/ETH/bars");
         bars.add("open_time_ns", std::span<const std::int64_t>(t2));
         bars.add("open", std::span<const std::int64_t>(o));
         bars.add("high", std::span<const std::int64_t>(h));
@@ -263,14 +264,14 @@ struct PairWorld : World {
         bars.add("close", std::span<const std::int64_t>(c2));
         bars.add("volume", std::span<const double>(v));
         bars.finish();
-        DatasetWriter funding(root / "col/hyperliquid/ETH/funding");
+        DatasetWriter funding(root / "col/binance_um/ETH/funding");
         funding.add("funding_time_ns", std::span<const std::int64_t>(ft));
         funding.add("rate", std::span<const std::int64_t>(fr));
         funding.add("price", std::span<const std::int64_t>(fp));
         funding.finish();
         auto text = slurp(root / "refdata.json");
         text.replace(text.rfind("]}"), 0,
-                     R"(,{"id":2,"venue":"hyperliquid","kind":"perp","symbol":"ETH","price_exp":4,
+                     R"(,{"id":2,"venue":"binance_um","kind":"perp","symbol":"ETH","price_exp":4,
             "qty_exp":4,"tick":"0.0001","lot":"0.0001","min_notional":"10","maker_fee":"0.00015",
             "taker_fee":"0.00045","slippage":"0.0002"})");
         std::ofstream(root / "refdata.json", std::ios::trunc) << text;
@@ -287,6 +288,29 @@ struct PairWorld : World {
 };
 
 } // namespace
+
+// 一个账户只在一个场所。跨场所的策略回测放行，实盘上却配不出账户，前面几周的研究就白做了。
+// 现货和永续混用也在这里拦住：它们一定不在同一个场所。
+TEST(Engine, AStrategyMayOnlyUseOneVenue) {
+    PairWorld w;
+    const auto text = slurp(w.params().strategy);
+    const std::vector<std::uint8_t> wasm(text.begin(), text.end());
+    auto refdata = load_refdata(w.params().refdata);
+    EXPECT_NO_THROW(StrategyHost(wasm, refdata));
+    for (const auto& [venue, kind] :
+         {std::pair{"hyperliquid", Kind::Perp}, std::pair{"uniswap_v3_arb", Kind::Spot}}) {
+        refdata[1].venue = venue;
+        refdata[1].kind = kind;
+        try {
+            StrategyHost(wasm, refdata);
+            ADD_FAILURE() << venue << " 没有被拒绝";
+        } catch (const wasm::StrategyError& e) { // 退出码 4：策略自己的错
+            const std::string why = e.what();
+            for (const std::string part : {"binance_um", venue})
+                EXPECT_NE(why.find(part), std::string::npos) << why;
+        }
+    }
+}
 
 TEST(Engine, RunsOnlyTheSharedPeriodAndTreatsAHoleAsATradingHalt) {
     PairWorld w;

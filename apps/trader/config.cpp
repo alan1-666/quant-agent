@@ -2,11 +2,13 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <initializer_list>
 #include <set>
 #include <span>
 #include <stdexcept>
 #include <string_view>
+#include <utility>
 
 #include "json_object.hpp"
 #include "quant/wasm/input_log.hpp"
@@ -50,14 +52,10 @@ AccountSettings account(const json& j, const std::string& where) {
     if (mode != "paper" && mode != "live")
         bad_config(o.at("mode"), "只能是 paper 或 live");
     a.mode = mode == "live" ? approval::Mode::Live : approval::Mode::Paper;
-    if (a.mode == approval::Mode::Paper) {
-        o.need("paper_cash");
-        o.fixed("paper_cash", a.paper_cash);
-        if (o.find("gateway"))
-            bad_config(o.at("gateway"), "模拟账户不许配交易所凭证");
-    } else {
+    if (a.mode == approval::Mode::Live)
         a.gateway = o.need("gateway");
-    }
+    else if (o.find("gateway"))
+        bad_config(o.at("gateway"), "模拟账户不许配交易所凭证");
     if (const json* v = o.find("algo")) {
         if (*v == "immediate")
             a.algo = oms::Algo::Immediate;
@@ -88,15 +86,15 @@ const Instrument* Config::instrument(std::uint32_t id) const {
     return it == refdata.end() ? nullptr : &*it;
 }
 
-std::vector<Instrument> Config::instruments_of(Venue v) const {
-    std::vector<Instrument> out;
-    std::copy_if(refdata.begin(), refdata.end(), std::back_inserter(out),
-                 [&](const Instrument& i) { return venue_from(i.venue) == v; });
-    return out;
+const VenueSettings& Config::venue_of(std::uint32_t account) const {
+    return *std::ranges::find(venues, accounts.at(account).venue, &VenueSettings::venue);
 }
 
 venues::MarketConfig Config::market_of(const VenueSettings& v, std::int64_t now_ns) const {
-    return {.instruments = instruments_of(v.venue),
+    std::vector<Instrument> traded;
+    for (std::uint32_t id : v.instruments)
+        traded.push_back(*instrument(id));
+    return {.instruments = std::move(traded),
             .bars_from_ns = now_ns - now_ns % kMinuteNs - v.history_minutes * kMinuteNs,
             .raw = record_raw};
 }
@@ -158,6 +156,19 @@ Config load_config(const std::string& path) {
         s.gateway = v.text("gateway");
         if (const json* options = v.find("options"))
             s.options = *options;
+        for (const auto& id : array(v, "instruments")) {
+            const Instrument* i = id.is_number_unsigned() && id.get<std::uint64_t>() <= INT32_MAX
+                                      ? c.instrument(id)
+                                      : nullptr;
+            if (!i || venue_from(i->venue) != s.venue)
+                bad_config(v.at("instruments"), "refdata 里 " + std::string(to_string(s.venue)) +
+                                                    " 没有品种 " + id.dump());
+            if (std::ranges::find(s.instruments, i->id) != s.instruments.end())
+                bad_config(v.at("instruments"), "品种 " + id.dump() + " 写了两次");
+            s.instruments.push_back(i->id);
+        }
+        if (s.instruments.empty())
+            bad_config(v.at("instruments"), "至少要有一个品种");
         s.history_minutes = c.history_minutes;
         v.integer("history_minutes", s.history_minutes, 1, c.history_minutes);
         cpu(v, "cpu", s.cpu);
@@ -165,8 +176,6 @@ Config load_config(const std::string& path) {
         if (std::any_of(c.venues.begin(), c.venues.end(),
                         [&](const VenueSettings& x) { return x.venue == s.venue; }))
             bad_config("venues", "同一个场所写了两次");
-        if (c.instruments_of(s.venue).empty())
-            bad_config("venues", std::string(to_string(s.venue)) + " 在 refdata 里没有品种");
         c.venues.push_back(std::move(s));
     }
     if (c.venues.empty())

@@ -26,7 +26,6 @@ struct AccountSettings {
     std::uint32_t account_id{};
     core::Venue venue{};
     approval::Mode mode{};  // 必须明确写 paper 或 live，没有默认值
-    Money paper_cash{};     // 模拟账户第一次启动时的钱
     nlohmann::json gateway; // 实盘账户交给网关的凭证配置，内容由各家网关定。模拟账户不许有
 
     oms::Algo algo = oms::Algo::PassiveThenCross;
@@ -39,7 +38,11 @@ struct AccountSettings {
 
 struct VenueSettings {
     core::Venue venue{};
-    std::string gateway;                               // 网关的种类，见 gateway_factory.hpp
+    std::string gateway; // 网关的种类，见 gateway_factory.hpp
+    // 这台机器在这个场所交易哪些品种。refdata 里有研究用过的全部品种，已经下架的也在。
+    // 整份交给网关的话，死人开关的请求额度不够，进程起不来；还会因为查不到下架的那几个，
+    // 不让实盘账户下单。没列出的品种只用来认编号。
+    std::vector<std::uint32_t> instruments;
     nlohmann::json options = nlohmann::json::object(); // 原样交给网关
     // 启动时补多长的历史，不写就和全局的一样。各家给得出的不一样：Hyperliquid 只留最近 5000 根
     std::int64_t history_minutes{};
@@ -56,7 +59,7 @@ struct Config {
     std::vector<std::string> public_keys;
     std::uint16_t admin_port{}; // 只在 127.0.0.1 上听。0 表示随便挑一个，测试用
 
-    std::int64_t history_minutes = 14 * 1440;  // 留多长的 1 分钟线给策略预热
+    std::int64_t history_minutes = 14 * 1440;  // 留多长的 1 分钟线给策略预热，不够的策略不加载
     std::int64_t bar_wait_ns = 10 * kSecondNs; // 等齐同一分钟的线最多等多久
     std::int64_t tick_ns = 100'000'000;
     std::int64_t min_free_bytes = 10ll << 30; // 磁盘剩余少于这个就停止录制
@@ -68,10 +71,14 @@ struct Config {
     std::vector<VenueSettings> venues;
     std::map<std::uint32_t, AccountSettings> accounts;
 
+    // 试编模块时拉起的程序，就是 trader 自己。不从配置文件里读；测试程序不是 trader，才要另外指定
+    std::string program = self_path();
+
     std::string sha256; // 配置文件和 refdata 一起算。重放核心日志时要求相同
 
     const core::Instrument* instrument(std::uint32_t id) const;
-    std::vector<core::Instrument> instruments_of(core::Venue v) const;
+    // 账户所在的场所。账户和场所都核对过，一定有。
+    const VenueSettings& venue_of(std::uint32_t account) const;
     // 交给网关的行情配置。now 所在的这一分钟往前数。
     venues::MarketConfig market_of(const VenueSettings& v, std::int64_t now_ns) const;
 };

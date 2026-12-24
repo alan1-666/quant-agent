@@ -17,8 +17,10 @@ namespace {
 
 struct BinanceWorld : LiveWorld {
     explicit BinanceWorld(const fs::path& where = {}) : LiveWorld(where) {
-        config["venues"][0] = {
-            {"name", "binance_um"}, {"gateway", "binance"}, {"options", {{"network", "testnet"}}}};
+        config["venues"][0] = {{"name", "binance_um"},
+                               {"gateway", "binance"},
+                               {"instruments", {1, 2}},
+                               {"options", {{"network", "testnet"}}}};
         config["accounts"] = {
             {{"account_id", 101},
              {"venue", "binance_um"},

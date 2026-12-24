@@ -68,6 +68,7 @@ public:
 private:
     void loop();
     void poll();
+    void send_past_funding(std::int64_t now);
     void send_bars(std::int64_t now);
     void handle(const core::GatewayCmd& cmd);
 

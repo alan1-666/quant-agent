@@ -47,6 +47,7 @@ struct Strategy {
     std::vector<std::uint32_t>
         instruments; // 没有签名保护，加载后要和模块自己声明的比，不一致就不跑
     std::string sha256;
+    std::int64_t issued_at_ns{};    // 签名是什么时候签的；模拟盘是 0，没有签名
     std::int64_t expires_at_ns{};   // 签名什么时候过期；模拟盘是 0，表示不过期
     std::vector<std::uint8_t> wasm; // 核对过的就是这些字节。直接拿去加载，不要再按路径读一遍
 };

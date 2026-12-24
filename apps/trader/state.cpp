@@ -53,7 +53,8 @@ json to_json(const SavedState& s) {
         accounts[std::to_string(id)] = {{"strategy_id", a.strategy_id},
                                         {"marks", marks_json(a.marks)},
                                         {"fees", a.fees},
-                                        {"funding", a.funding}};
+                                        {"funding", a.funding},
+                                        {"gas", a.gas}};
     for (const auto& [id, m] : s.leftovers)
         leftovers[std::to_string(id)] = leftovers_json(m);
     return {{"version", 1},         {"start_sec", s.start_sec}, {"circuits", circuits},
@@ -80,7 +81,8 @@ SavedState state_from_json(const json& j) {
             .strategy_id = a.at("strategy_id"),
             .marks = marks_from(a.at("marks")),
             .fees = a.at("fees"),
-            .funding = a.at("funding")};
+            .funding = a.at("funding"),
+            .gas = a.value("gas", Money{0})}; // 后来加的，以前的存盘里没有
     s.disabled = j.at("disabled").get<std::set<std::uint32_t>>();
     for (const auto& [id, m] : j.at("leftovers").items())
         s.leftovers[static_cast<std::uint32_t>(std::stoul(id))] = leftovers_from(m);

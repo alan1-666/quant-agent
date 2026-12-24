@@ -18,12 +18,16 @@
 namespace quant::trader {
 
 void Events::add(const char* thread, Event e) {
-    log(thread, e.kind + " " + e.scope + " " + e.detail.dump());
+    // 说明里可能带着策略模块或者登记库给的文字，不一定是合法的 UTF-8。默认的写法会抛异常，
+    // 而这里常常就在 catch 里面，再抛就没人接，整个进程退出。和 results.cpp 一样换成替代符
+    using json = nlohmann::json;
+    log(thread, e.kind + " " + e.scope + " " +
+                    e.detail.dump(-1, ' ', false, json::error_handler_t::replace));
     std::lock_guard lock(m_);
     list_.push_back(std::move(e));
 }
 
-static std::string hash_of_self() {
+std::string self_path() {
 #ifdef __APPLE__
     std::uint32_t size = 0;
     ::_NSGetExecutablePath(nullptr, &size);
@@ -31,10 +35,14 @@ static std::string hash_of_self() {
     if (::_NSGetExecutablePath(path.data(), &size) != 0)
         throw std::runtime_error("取不到程序自己的路径");
     path.resize(path.find('\0'));
+    return path;
 #else
-    const std::string path = "/proc/self/exe";
+    return "/proc/self/exe"; // 磁盘上的程序换了新版，它指的还是正在跑的这一份
 #endif
-    const std::string bytes = read_all(path);
+}
+
+static std::string hash_of_self() {
+    const std::string bytes = read_all(self_path());
     const auto digest =
         wasm::sha256({reinterpret_cast<const std::uint8_t*>(bytes.data()), bytes.size()});
     std::string hex;

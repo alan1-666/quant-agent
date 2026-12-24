@@ -56,6 +56,7 @@ struct UniswapWorld : LiveWorld {
         config["venues"][0] = {
             {"name", "uniswap_v3_arb"},
             {"gateway", "uniswap_v3"},
+            {"instruments", json::array({kWeth})},
             {"options", {{"journal_dir", root / "journal"}, {"calls_per_second", 1'000}}}};
         config["accounts"] = {{{"account_id", 101},
                                {"venue", "uniswap_v3_arb"},
@@ -167,6 +168,9 @@ TEST_F(LiveUniswap, FillsDuringAnOutageAreRecoveredThenFlattened) {
     EXPECT_GE(spent, Int(4 * chain->gas_used) * chain->head().base_fee); // 两次授权，两次兑换
     const double expected = static_cast<double>(spent) / 1e18 * price;   // 美元
     EXPECT_NEAR(gas / 1e8, expected, expected * 0.02);
+    // 存盘里累计的 gas 也是这么多。每分钟的权益行就是扣掉它再写的
+    const auto saved = load_state((w->root / "state/state.json").string());
+    EXPECT_NEAR(static_cast<double>(saved.accounts.at(101).gas) / 1e8, expected, expected * 0.02);
     w->warmed_up(live, 1'500, 1'530);
     EXPECT_GT(w->check_replays(), 0u);
 }
