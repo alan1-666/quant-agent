@@ -177,8 +177,8 @@ TEST(TraderConfig, MistakesAreRefused) {
     bad("tick_ms", [](json& c) { c["tick_ms"] = 18446744073709551615ull; });
 }
 
-// refdata
-// 里有研究用过的几十个品种，早就下架的也在。都交给网关的话，它逐个去核对，查不到一个就整个不启动。
+// refdata 里有研究用过的几十个品种，早就下架的也在。都交给网关的话，要么请求额度不够起不来，
+// 要么因为查不到下架的那几个，不让实盘账户下单。
 TEST(TraderConfig, TheGatewayOnlySeesTheInstrumentsWeTrade) {
     World w;
     json ref = json::parse(read_all((w.root / "refdata.json").string()));

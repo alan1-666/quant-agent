@@ -39,9 +39,9 @@ struct AccountSettings {
 struct VenueSettings {
     core::Venue venue{};
     std::string gateway; // 网关的种类，见 gateway_factory.hpp
-    // 这台机器在这个场所交易哪些品种。refdata
-    // 里有研究用过的全部品种，已经下架的也在，整份交给网关的话，
-    // 启动时会逐个去核对，查不到一个就不肯启动。别的品种只用来认编号
+    // 这台机器在这个场所交易哪些品种。refdata 里有研究用过的全部品种，已经下架的也在。
+    // 整份交给网关的话，死人开关的请求额度不够，进程起不来；还会因为查不到下架的那几个，
+    // 不让实盘账户下单。没列出的品种只用来认编号。
     std::vector<std::uint32_t> instruments;
     nlohmann::json options = nlohmann::json::object(); // 原样交给网关
     // 启动时补多长的历史，不写就和全局的一样。各家给得出的不一样：Hyperliquid 只留最近 5000 根
