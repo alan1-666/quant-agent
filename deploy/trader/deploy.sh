@@ -5,6 +5,7 @@
 #
 # 程序用 CI 编好的那份，不在交易机上编：跑的就是测过的那一份，交易机上也不用装编译器和源码。
 # 找的是 main 分支上通过的 cpp 流水线，而且从那次到现在 C++ 一行没变过。需要本机装好 gh 并登录。
+# 产物 90 天过期。C++ 一直没改、过期了的话，手动跑一次：gh workflow run cpp.yml --ref main
 #
 # 换版本的顺序（真正动手的是交易机上的 activate.sh，部署和回滚走同一段）：
 #   全部查完（凭证、配置、--check）才动 → 切链接 → 先重启守护进程，等它查到全部账户 → 再重启 trader，等它接管完
@@ -38,9 +39,12 @@ sha=$(git rev-parse HEAD)
 if ! ssh -- "$host" "test -d /opt/quant/releases/$sha"; then # 已经传过的，直接激活
     tmp=$(mktemp -d)
     trap 'rm -rf "${tmp:?}"' EXIT
-    # 只认 main 上推送触发的：别人提的 PR 也会跑流水线，那里的产物不能拿来用
-    gh run list --workflow cpp.yml --branch main --event push --status success --limit 50 \
-        --json databaseId,headSha --jq '.[] | "\(.databaseId) \(.headSha)"' >"$tmp/runs"
+    # 只认 main 上推送的和手动跑的。不能省掉 --event：别人的仓库里也叫 main 的分支提了 PR，也会列在 main 下面，
+    # 那里的产物不能拿来用。合起来编号大的在前，也就是新的在前，旧的多半过期了
+    for event in push workflow_dispatch; do
+        gh run list --workflow cpp.yml --branch main --event "$event" --status success --limit 50 \
+            --json databaseId,headSha --jq '.[] | "\(.databaseId) \(.headSha)"'
+    done | sort -rn >"$tmp/runs"
     run=""
     while read -r id built; do
         git cat-file -e "$built^{commit}" 2>/dev/null || continue
@@ -52,7 +56,8 @@ if ! ssh -- "$host" "test -d /opt/quant/releases/$sha"; then # 已经传过的�
     [ -n "$run" ] || die "没有找到和当前 C++ 代码一样、而且通过了的流水线。先推到 main，等 cpp 跑完"
 
     mkdir -p "$tmp/release/bin" "$tmp/release/app"
-    gh run download "$run" --name trade-binaries --dir "$tmp/release/bin"
+    gh run download "$run" --name trade-binaries --dir "$tmp/release/bin" ||
+        die "流水线 $run 的产物取不下来，多半是过了 90 天。先跑 gh workflow run cpp.yml --ref main，等它通过再来"
     for p in trader risk_guard; do
         [ -f "$tmp/release/bin/$p" ] || die "流水线 $run 的产物里没有 $p"
         chmod 755 "$tmp/release/bin/$p"

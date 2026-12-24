@@ -17,7 +17,8 @@ owned() { # 文件 属主 说明
     ! grep -q '^[^#]*=.*<' "$1" || die "$1 里还有没填的 <…>"
 }
 
-# 连接断过的话，上一次可能还在后面接着做（见下面「换程序」）。两个一起换会互相覆盖
+# 连接断过的话，上一次可能还在后面接着做（见下面「换程序」）。两个一起换会互相覆盖。
+# 每周的定时重启（quant-restart.service）锁的也是这个文件，不会撞上部署
 exec 9>>"$log"
 flock -n 9 || die "上一次还没换完，等它：tail -f $log"
 
@@ -120,7 +121,7 @@ trader_ready || back "trader 两分钟内没有接管完：$why"
 # 程序已经好了，后面的没装完不退回，但是要说清楚：这时候可能没有告警
 trap 'say "程序换好了，可是监控和定时任务没装完。看 $log 最后几行，修好再部署一次"' EXIT
 say "== 定时任务和监控"
-systemctl enable -q --now quant-db-tunnel.service quant-pull.timer quant-ship.timer quant-events.timer quant-cleanup.timer
+systemctl enable -q --now quant-db-tunnel.service quant-pull.timer quant-ship.timer quant-events.timer quant-cleanup.timer quant-restart.timer
 systemctl restart quant-db-tunnel.service
 install -m 644 "$here/prometheus.yml" /etc/prometheus/quant.yml
 # 没有守护进程时不去抓它，也就不会为它告警

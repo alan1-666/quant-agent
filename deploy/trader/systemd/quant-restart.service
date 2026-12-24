@@ -1,0 +1,17 @@
+[Unit]
+Description=重启 trader，换一份新的核心日志（正在写的那份删不掉，不换就一直长到写满磁盘）
+
+[Service]
+Type=oneshot
+# 要用 root：别的用户重启不了 quant-trader
+User=root
+# trader 正好存不了盘时不能重启，刚下的停机会丢。问不到也不动它。这一次跳过，不算失败，下周再来
+ExecCondition=/bin/sh -c 'curl -fsS -m 5 http://127.0.0.1:8088/metrics | grep -qx "quant_trader_state_save_failing 0"'
+# 和部署抢同一把锁。正在部署就算了（-E 0：不算失败），部署自己会重启它。try-restart：人停掉的不会被拉起来
+ExecStart=/usr/bin/flock -n -E 0 /var/log/quant-activate.log /usr/bin/systemctl try-restart quant-trader.service
+TimeoutStartSec=300
+InaccessiblePaths=/etc/quant/secrets /var/lib/quant /var/lib/quant-guard
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes

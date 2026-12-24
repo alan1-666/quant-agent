@@ -24,7 +24,7 @@ risk_guard 是第三层，另一个进程，另一套 Key。它不链接 trader 
 4. 看持仓，按带价格保护的 IOC 只减仓单平掉，隔 1 秒再看。没平完就告警、再试，一轮最多平 5 次，然后回去再撤一遍单、再请 trader 停一次。
 5. 空仓以后也不解锁。每一轮照样撤单、看持仓，冒出新的就再清一遍。
 
-只有人工 reset 能解锁，重启不能。
+只有人工 reset 能解锁，重启不能。reset 要口令，见「关键取舍」。
 
 ## 文件
 
@@ -65,6 +65,9 @@ risk_guard 是第三层，另一个进程，另一套 Key。它不链接 trader 
 
 **解锁马上停手。** 误触发时，人最想做的就是止住它。reset 回答 200 之后，不会再发新的平仓单：还在本地排队的拿回来，后面的品种不再发。已经发出去的收不回来。
 
+**解锁要口令，触发不要。** 命令端口只听本机，但是本机上每个用户都连得到。trader 那个用户被攻破以后，只要每隔几秒发一次 reset，守护就永远攒不够「连着两次越线」，等于被悄悄关掉。所以守护每次启动随机生成一个口令，写进自己目录下的 `reset_token`，权限 600，只有它自己和 root 读得到，reset 不带就拒绝，什么都不动。trip 不要口令：多触发一次只会更安全，急的时候也不该先去找口令。
+没有按来源 IP 或者进程去认：都是 127.0.0.1，分不出是谁。口令放在文件里而不是配置里，是因为它不用人记，换一次启动就换一个。
+
 **订单号分段。** 守护的号最高位是 1，后面是微秒时间。trader 的号高 32 位是启动时的秒数，2038 年之前最高位都是 0。所以两边不会撞，守护重启后时间更晚，也不会和自己撞，不用存盘。
 
 **币安的品种规则直接问交易所。** 要平的可能是配置里没有的品种，而且不能因为一份旧文件里的步长不对，平仓单一直被拒。拉不到就一秒后再拉，因为没有它一张平仓单也发不出去；被限频了就照交易所说的时间等。看账户、列挂单、撤单都不用这张表，按 8 位小数读。这样交易所调了步长，留在盘口上的老单子也看得懂、撤得掉。限价还要夹在交易所允许的范围里：BTCUSDT 只收标记价上下 3% 以内的单，留一成余量，最多用 2.7%。
@@ -91,10 +94,21 @@ risk_guard --config /etc/quant/guard.json
 - Hyperliquid：单独一个 API 钱包。和 trader 共用会抢 nonce。
 - Uniswap：链上没有「只能交易」的钥匙，只能用同一个钱包的私钥，单独放一份文件。所以地址里只放愿意亏掉的钱，超过 `max_funds` 会告警。
 
-解锁的顺序：先查清原因，再 reset 守护，最后在 trader 里恢复账户。
+解锁的顺序：先查清原因，再 reset 守护，然后重启 trader，等它接管完，最后在 trader 里恢复账户：
 
 ```
-curl -H 'Content-Type: application/json' -d '{"cmd":"reset","scope":"account:101"}' http://127.0.0.1:8089/cmd
+deploy/qctl.sh --host T reset --scope account:101
+ssh T systemctl restart quant-trader
+deploy/qctl.sh --host T resume --scope account:101
+```
+
+中间要重启，是因为仓位是守护平掉的，trader 本地记的还是原来的持仓。两边对不上，它就一直停着，直接恢复会马上又锁上；重启才会按交易所的实际持仓接管。
+
+`qctl.sh` 会自己去读口令。手工发的话，在交易机上用 root（口令走标准输入，别的用户用 `ps` 看不到）：
+
+```
+printf '{"cmd":"reset","scope":"account:101","token":"%s"}' "$(cat /var/lib/quant-guard/reset_token)" |
+    curl -H 'Content-Type: application/json' -d @- http://127.0.0.1:8089/cmd
 ```
 
 **出入金之后都要 reset 一次。** 守护分不清亏损和出金。入金之后不 reset，参照点偏低，要先亏掉入的那部分才会触发。大额出金会直接触发，所以先停策略、平掉仓位再转，触发后没有东西可平，确认之后 reset。
@@ -111,6 +125,7 @@ curl -H 'Content-Type: application/json' -d '{"cmd":"reset","scope":"account:101
 - 币安的条件单（止损、止盈）不在挂单列表里，撤不到。它触发后开出来的仓位，下一轮会被清掉。
 - 币安把步长调大之后，剩下不到一个新步长的零头平不掉，会一直告警，要人处理。
 - Uniswap 的流水写不进去时，客户端不肯发交易，所以盘满着的时候，链上这个账户平不了。盘好了会自己接着平，不用重启。
+- 拿下 trader 那个用户的人解不开守护的锁，但是还能让它看不见：同一个 IP 的限频是共用的，把额度刷光，守护也查不到账户。它不会因此平仓，会一直响铃告警。根上要给守护单独一个出口 IP，没有做。
 - 同一个 IP 的限频和 trader 共用。锁着的币安账户每 5 秒约 50 权重，一分钟约 600，总额是 2400。账户多了要调大间隔。
 - 参照点只认交易所的时间。交易所真的报错日期、报到了未来，参照点会停在那天，要 reset。
 - 守护自己和 trader 在同一台机器上，机器没了两个都没了。那时靠交易所那边的死人开关撤单，但是没有人平仓。
@@ -136,6 +151,7 @@ curl -H 'Content-Type: application/json' -d '{"cmd":"reset","scope":"account:101
 | 单子没进撮合，不放宽价格带 | `GuardTest.BandStaysWhenNoOrderReachedTheBook`、`BinanceVenue.OnlyAnUnfilledOrderIsThin` |
 | 通知 trader 没成功，接着通知 | `GuardTest.KeepsTellingTheTraderUntilItAnswers` |
 | 人工触发、解锁 | `GuardTest.ManualTripActsAtOnce`、`ResetUnlocksAndTakesNewReference`、`ResetForgetsHalfFinishedDecisions` |
+| 不带口令、口令不对的 reset 一直发，照样触发平仓；口令文件只有自己读得到，`/state` 里看不到 | `GuardTest.FloodOfResetsWithoutTheTokenDoesNotHoldItBack` |
 | 平到一半解锁，后面的不再发 | `GuardTest.ResetStopsTheRoundInProgress`、`BinanceVenue.ResetStopsBetweenOrders`、`HaltTakesBackTheQueuedOrder`、`HyperliquidVenue.HaltStopsBetweenOrders`、`UniswapVenue.HaltStopsBeforeTheSwapIsSigned` |
 | 核对卡住，查账户和平仓照常 | `GuardTest.StuckCheckDoesNotBlindTheAccount`、`BinanceVenue.StuckSymbolTableDoesNotDelayATrip` |
 | 币安品种表拉不到、被限频、步长变了 | `BinanceVenue.FailedTableIsFetchedAgainSoon`、`BannedTableIsLeftAloneUntilTheBanEnds`、`FinerThanTheCurrentStepIsStillHandled` |
@@ -145,7 +161,7 @@ curl -H 'Content-Type: application/json' -d '{"cmd":"reset","scope":"account:101
 | 配置、凭证、存盘、流水不对：`--check` 和启动都拒绝，退出码 2；没料到的错，退出码 3 | `GuardProcess.ExitCodes`、`GuardMarks.RoundTripAndCorruptFiles`、`GuardExit.UnexpectedErrorExitsWithThree` |
 | 真的可执行文件：演练、触发、清空、退出、重启、解锁，systemd 通知 | `GuardProcess.WholeLifeAgainstAFakeChain` |
 
-另外把代码故意改坏，看测试会不会变红。写完时改了 28 处，按审查意见修完之后又改了 57 处，都有测试变红：例如只看一次就触发、查不到时接着下单、把只减仓去掉、解锁之后接着平、品种表拉不到就等一分钟。
+另外把代码故意改坏，看测试会不会变红。写完时做了一遍，按审查意见修完之后又做了一遍，改坏的都有测试变红：例如只看一次就触发、查不到时接着下单、把只减仓去掉、解锁之后接着平、不核对口令、品种表拉不到就等一分钟。
 
 Hyperliquid 的额度是手工模拟核对的：对着假交易所跑 8 分钟，额度按最低要求配，两个账户锁一个、三个账户锁两个，第一分钟之后每个账户都是 5 秒查一次，第一分钟里最长隔 7.1 秒。额度给到不够的 400、三个账户，最长隔 45.6 秒，这种配置现在会拒绝启动。这个没有留成测试。
 

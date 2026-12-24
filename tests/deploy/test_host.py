@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 from pathlib import Path
@@ -63,7 +64,8 @@ def test_the_two_programs_follow_the_convention(name, user, port):
 @pytest.mark.parametrize("path", SERVICES, ids=lambda p: p.name)
 def test_every_service_is_locked_down(path):
     u = unit(path)
-    assert u["User"] in (["quant-trader"], ["quant-guard"])
+    # 只有重启 trader 的那个非得是 root，它只跑两条写死的命令
+    assert u["User"] in ([["root"]] if path.stem == "quant-restart" else [["quant-trader"], ["quant-guard"]])  # fmt: skip
     assert u["ProtectSystem"] == ["strict"]
     assert u["NoNewPrivileges"] == u["ProtectHome"] == u["PrivateTmp"] == ["yes"]
     setup = (HERE / "setup.sh").read_text()
@@ -93,6 +95,26 @@ def test_timed_jobs(name):
         assert (u["PrivateNetwork"] if name == "cleanup" else u["IPAddressDeny"]) == ["yes" if name == "cleanup" else "any"]  # fmt: skip
 
 
+def test_weekly_restart_stays_out_of_the_way(tmp_path):
+    """撞上部署、trader 正好存不了盘、问不到它：都不重启。"""
+    u, t = unit(SYSTEMD / "quant-restart.service"), unit(SYSTEMD / "quant-restart.timer")
+    [lock] = re.findall(r"^log=(\S+)$", (HERE / "activate.sh").read_text(), re.M)
+    assert u["ExecStart"] == [f"/usr/bin/flock -n -E 0 {lock} /usr/bin/systemctl try-restart quant-trader.service"]  # fmt: skip
+    assert "flock -n 9" in (HERE / "activate.sh").read_text() and 'exec 9>>"$log"' in (HERE / "activate.sh").read_text()  # fmt: skip
+    # 所有周期的 K 线都在 00:00 UTC 收，提前半小时
+    assert (t["OnCalendar"], "Persistent" in t) == (["Sun *-*-* 23:30:30 UTC"], False)
+    (tmp_path / "curl").write_text(f'#!/bin/bash\necho "$*" > {tmp_path}/args\ncat {tmp_path}/page\n')  # fmt: skip
+    (tmp_path / "curl").chmod(0o755)
+    ok = lambda: subprocess.run(shlex.split(u["ExecCondition"][0]), env=os.environ | {"PATH": f"{tmp_path}:/usr/bin:/bin"}, capture_output=True).returncode  # noqa: E731  # fmt: skip
+    assert ok() == 1  # 没有应答
+    name = "quant_trader_state_save_failing"
+    assert f'one("{name}"' in (REPO / "apps/trader/admin.cpp").read_text()
+    for value, code in (("0", 0), ("1", 1)):
+        (tmp_path / "page").write_text(f"# TYPE {name} gauge\n{name} {value}\nquant_trader_x 0\n")
+        assert ok() == code
+    assert "http://127.0.0.1:8088/metrics" in (tmp_path / "args").read_text()
+
+
 def test_events_file_is_where_node_exporter_looks():
     [*_, url, out] = unit(SYSTEMD / "quant-events.service")["ExecStart"][0].split()
     assert url == "http://127.0.0.1:8088/state"
@@ -120,6 +142,11 @@ def test_example_config_uses_the_agreed_paths():
     assert c.keys() == json.loads((REPO / "config/trader.example.json").read_text()).keys()
     assert {c[f"{d}_dir"] for d in ("strategies", "state", "record", "results")} == {f"/var/lib/quant/{d}" for d in ("strategies", "state", "record", "results")}  # fmt: skip
     assert c["admin_port"] == 8088 and all(a["mode"] == "paper" for a in c["accounts"])
+    # 策略自己在 on_bar 里攒的天数不算在声明的预热里。现有的里面 trend-cool 要得最多，满 176 天才有第一笔成交
+    assert c["history_minutes"] >= 176 * 1440
+    ref = json.loads((REPO / "config/trader.refdata.example.json").read_text())["instruments"]
+    for v in c["venues"]:
+        assert v["instruments"] and set(v["instruments"]) <= {i["id"] for i in ref if i["venue"] == v["name"]}  # fmt: skip
     # 清理要赶在 trader 自己停录制之前动手
     assert cleanup.MIN_FREE > c["min_free_gb"] * 2**30
 
@@ -337,8 +364,8 @@ for f in "$ROOT"/opt/quant/releases/*/app/deploy/trader/activate.sh; do
 done""",
     "gh": """
 case "$2" in
-    list) echo "77 $BUILT" ;;
-    download) for p in trader risk_guard; do printf '#!/bin/bash\\necho "%s $*" >> $LOG\\n[ "$CHECK" != %s ]\\n# %s\\n' $p $p "$RANDOM" > "${!#}/$p"; done ;;
+    list) [[ "$*" = *"--event push "* ]] && echo "77 $BUILT"; [[ "$*" != *"--event workflow_dispatch "* || -z "$MANUAL" ]] || echo "$MANUAL $BUILT" ;;
+    download) [ "$3" -gt "${EXPIRED:-0}" ] || exit 1; for p in trader risk_guard; do printf '#!/bin/bash\\necho "%s $*" >> $LOG\\n[ "$CHECK" != %s ]\\n# %s\\n' $p $p "$RANDOM" > "${!#}/$p"; done ;;
 esac""",
     "uv": "printf 'numpy==2 \\\\\\n    --hash=sha256:a\\npsycopg==3.3.10 \\\\\\n    --hash=sha256:b\\npsycopg-binary==3.3.10 ; x \\\\\\n    --hash=sha256:c\\nwebsockets==1\\n'",
     # python3 -m venv 不真的建
@@ -615,6 +642,16 @@ def test_deploy_only_ships_what_ci_built(machine):
     r, log = machine.deploy()
     assert r.returncode == 1 and "没有找到" in r.stderr
     assert "gh run download" not in log and machine.link("current") == ""
+
+
+def test_expired_binaries_can_be_rebuilt_by_hand(machine):
+    """C++ 90 天没改，那次推送编的产物就没了。手动重跑一次，取新的那份。"""
+    r, log = machine.deploy(EXPIRED="77")
+    assert r.returncode == 1 and "gh workflow run cpp.yml --ref main" in r.stderr
+    assert "ssh -- trade" in log and machine.link("current") == ""
+    r, log = machine.deploy(EXPIRED="77", MANUAL="1234")
+    assert r.returncode == 0, r.stderr
+    assert "gh run download 1234 " in log and machine.link("current") == machine.head
 
 
 @pytest.mark.parametrize("args", [[], ["-oProxyCommand=x"], ["a b"], ["trade", "--force"]])
