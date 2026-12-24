@@ -43,45 +43,53 @@ TOOLS = "uv cmake ctest ninja cargo npm git uname scripts/build_strategy.sh"
 
 @pytest.fixture
 def check(tmp_path):
-    (tmp_path / "scripts").mkdir()
-    (tmp_path / "agent").mkdir()
-    (tmp_path / "check.sh").write_text((REPO / "check.sh").read_text())
+    for d in ("scripts", "agent", "opt/openssl@3"):
+        (tmp_path / d).mkdir(parents=True)
+    (tmp_path / "check.sh").write_text((REPO / "check.sh").read_text().replace("/opt/homebrew", "$BREW"))  # fmt: skip
+    # 有用的那句都不放在最后一行，和真的一样：只留最后一行的写法，要能看出来丢了东西
     bodies = dict.fromkeys(TOOLS.split(), "") | {
-        "node": "echo ${NODE:-24}",
-        "uname": "echo Linux",
+        "node": "echo $NODE",
+        "uname": "echo $UNAME",
         "ctest": 'echo "1 - x_test (Failed)"; echo "100% tests passed"',
-        "uv": '[[ "$*" != *pytest* ]] || echo "SKIPPED [3] 没有行情"',
+        "uv": """case "$*" in *pytest*-rs*) echo "SKIPPED [3] 没有行情" ;; esac
+case "$*" in *pytest*) echo "5 passed, 3 skipped" ;; esac""",
         "npm": '[ "$1" != test ] || echo "ℹ pass 1"',
         "cargo": '[ "$1" != test ] || echo "test result: ok"',
     }
     for name, body in bodies.items():
         path = tmp_path / name
-        path.write_text(f'#!/bin/bash\necho "{name} $*" >> {tmp_path}/log\n{body}\n[[ -z "$FAIL" || "{name} $*" != $FAIL* ]] || {{ echo 坏在这里; exit 1; }}\n')  # fmt: skip
+        path.write_text(f'#!/bin/bash\necho "{name} $*" >> {tmp_path}/log\n{body}\n[[ -z "$FAIL" || "{name} $*" != $FAIL* ]] || {{ echo 坏在这里; echo 失败了; exit 1; }}\n')  # fmt: skip
         path.chmod(0o755)
 
     def run(*args, **env) -> tuple[subprocess.CompletedProcess, str]:
         (tmp_path / "log").write_text("")
-        env = {"PATH": f"{tmp_path}:/usr/bin:/bin", "QUANT_DATABASE_URL": "x", "HOME": os.environ["HOME"]} | env  # fmt: skip
+        env = {"PATH": f"{tmp_path}:/usr/bin:/bin", "QUANT_DATABASE_URL": "x", "HOME": os.environ["HOME"], "NODE": "24", "UNAME": "Linux", "BREW": "/没有"} | env  # fmt: skip
         r = subprocess.run(["bash", tmp_path / "check.sh", *args], env=env, capture_output=True, text=True)  # fmt: skip
         return r, (tmp_path / "log").read_text()
 
     return run
 
 
-def test_check_says_what_is_missing_before_doing_anything(check):
-    for env, why in (({"QUANT_DATABASE_URL": ""}, "QUANT_DATABASE_URL"), ({"NODE": "22"}, "Node 24")):  # fmt: skip
+def test_check_says_what_is_missing_before_doing_anything(check, tmp_path):
+    def refused(why, **env):
         r, log = check(**env)
         assert r.returncode == 1 and why in r.stderr and len(r.stderr.splitlines()) == 1
         assert "cmake" not in log and "npm" not in log and "uv" not in log
 
+    refused("QUANT_DATABASE_URL", QUANT_DATABASE_URL="")
+    refused("Node 24", NODE="22")
+    refused("OpenSSL 3", UNAME="Darwin")
+    (tmp_path / "uv").unlink()
+    refused("没有装 uv")
 
-def test_check_builds_before_it_tests(check):
+
+def test_check_builds_before_it_tests(check, tmp_path):
     r, log = check()
     assert r.returncode == 0, r.stderr
     order = ["cargo fetch", "cmake --build --preset release", "scripts/build_strategy.sh", "uv run --group evolve pytest", "cmake --build --preset asan", "cmake --build --preset tsan"]  # fmt: skip
     assert sorted(order, key=log.index) == order
     assert "SKIPPED [3] 没有行情" in r.stdout and "全部通过" in r.stdout
-    r, log = check("quick")
+    r, log = check("quick", UNAME="Darwin", BREW=str(tmp_path))
     assert r.returncode == 0 and "asan" not in log and "pytest" in log
 
 
