@@ -1,6 +1,8 @@
 # 0001 回测吞吐基线（P0 0.10）
 
 > 2026-12-19。这是性能记录的第一页：先量出现状，不做优化。以后每次优化另起一页，和这一页比。
+>
+> 下面的命令 12-24 照现在的程序改过，都重跑了一遍：还是 1,533,600 根，总收益 19.94%，成交 8,736 笔。表里的耗时是 12-19 的，现在快得多，见 [0002](0002-backtest-call-overhead.md)。
 
 ## 结论
 
@@ -29,8 +31,10 @@
 
 ```
 build/release/apps/backtest/backtest --strategy target/wasm32-unknown-unknown/release/strategy_module.wasm \
-    --data data/col/binance_um --refdata data/refdata.json --out runs/perf
+    --data data/col --refdata data/refdata.json --from 2024-01-01 --to 2026-12-01 --out runs/perf
 ```
+
+起止日期要写明：行情后来补到了 2020 年，不写就会从头跑。`--to` 那天不算在内。
 
 | 第几次 | 耗时（秒） | 每秒处理（万根） |
 |---|---|---|
@@ -92,7 +96,7 @@ cargo test --release -p strategy -- --ignored --nocapture bench
 - **对 P1 有影响。** LLM 闭环要对成千上万个候选策略跑回测，回测吞吐直接决定每天能评估多少个候选。现在一个候选跑三年约 1 秒；一天 86,400 秒，单核约 8 万次回测，18 核全开约 150 万次。对起步阶段够用。
 - **如果要提速，方向很明确，而且收益上限能估出来。** 策略本身只要 22 纳秒，沙箱里的代码按 2 到 3 倍算也就 50 到 70 纳秒，其余五百多纳秒都是调用开销。把它去掉，回测吞吐能到现在的 5 到 10 倍。
 
-候选做法（都没做，按预计收益排）：
+候选做法（按预计收益排）。前两条后来做了，效果见 [0002](0002-backtest-call-overhead.md)；第三条没做：
 
 | 做法 | 预计效果 |
 |---|---|
@@ -102,7 +106,7 @@ cargo test --release -p strategy -- --ignored --nocapture bench
 
 ## 怎么复现
 
-1. 准备数据：`python -m research.data.binance download / convert`（见 `docs/notes/data.md`）。
+1. 准备数据：`python -m research.data.binance` 的 `refdata`、`download`、`settle`、`convert` 四步，日期从 2024-01 到 2026-11（命令见 [README](../../README.md)，讲解见 [data.md](../notes/data.md)）。
 2. 编译：`cmake --preset release && cmake --build --preset release`。
 3. 吞吐：跑上面的回测命令，看标准错误里的「回测 x 秒」。
 4. 火焰图：

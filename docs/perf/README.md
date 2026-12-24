@@ -9,6 +9,7 @@
 | [x2-idle](x2-idle.md) | 没消息时干等还是睡 | 退避：空闲几乎不占 CPU，代价是晚零点几到 1.5 毫秒 |
 | [x3-book](x3-book.md) | 盘口用什么数据结构 | 取前几十档用有序数组；真实行情里它更新比 `std::map` 慢。按下标的数组会被一张离谱的远价单撑爆 |
 | [x4-json](x4-json.md) | JSON 解析库 | simdjson 快 7 到 16 倍，主要差在内存分配 |
+| [x5-zero-alloc](x5-zero-alloc.md) | 核心线程的热路径还分不分配内存 | 改之前 60 分钟 2940 次，现在 0 次。平均只从 2.4 降到 2.2 微秒，价值在少了一个说不准的来源 |
 | [x6-order-channel](x6-order-channel.md) | REST 和 WebSocket 下单哪个快 | **没有跑**，要测试网的 Key。只有方案和工具 |
 
 ## 怎么跑
