@@ -31,7 +31,7 @@ using State = MdStatus::State;
 
 namespace {
 
-constexpr std::int64_t kMinuteMs = 60'000;
+constexpr std::int64_t kMinuteMs = 60'000, kHourMs = 60 * kMinuteMs;
 constexpr std::uint32_t kBtc = 4, kEth = 5;
 
 Instrument btc() {
@@ -415,6 +415,9 @@ TEST_F(HyperliquidGateway, HalfBarAtStartIsHeldBack) {
     ex.quiet = {m + kMinuteMs}; // 新的一分钟还没有成交，推送里看不出节点慢
     ex.rest_ms = m + 59'000;
     start(config(0));
+    // 每小时最后一分钟跑的话，交易所这时过了整点，刚结算的那次要有标记价格才给，K 线在等它
+    ASSERT_TRUE(wait([&] { return ex.subscribed("activeAssetCtx", "BTC") == 1; }));
+    ex.ctx();
     ASSERT_TRUE(wait_ok());
     expect_contiguous(m);
     ex.rest_ms.reset();
@@ -574,16 +577,20 @@ TEST_F(HyperliquidGateway, FundingPredictedAndSettled) {
 // 启动时先补已经结算过的费率，一条不漏、从旧到新，然后才给第一根 K 线：
 // 策略预热时看到的费率和一直没停过的一样。
 TEST_F(HyperliquidGateway, SettledFundingComesBeforeHistoryBars) {
-    constexpr std::int64_t kHourMs = 60 * kMinuteMs;
-    from_ms = ex.chain_ms / kHourMs * kHourMs - 30 * kHourMs + 7 * kMinuteMs;
-    bool refused = false;
-    ex.hook = [&](const json& q) -> std::optional<FakeExchange::Reply> {
-        if (q["type"] != "fundingHistory" || std::exchange(refused, true))
+    const std::int64_t last = ex.chain_ms / kHourMs * kHourMs;
+    ex.chain_ms = last + 500; // 刚过整点
+    from_ms = last - 30 * kHourMs + 7 * kMinuteMs;
+    ex.hook = [&, n = 0](const json& q) mutable -> std::optional<FakeExchange::Reply> {
+        if (q["type"] != "fundingHistory")
             return {};
-        return FakeExchange::Reply{.status = 500}; // 头一次取不到：要重来，不能当成没有
+        if (++n == 1) // 头一次取不到：要重来，不能当成没有
+            return FakeExchange::Reply{.status = 500};
+        ex.settle_lag_ms = n == 2 ? 1'000 : 0; // 第二次还查不到最近的那次：也要等到它
+        return {};
     };
     start(config(0));
     ASSERT_TRUE(wait([&] { return logged("拉资金费失败"); }));
+    ex.ctx(); // 现在的价不能写到历史上
     EXPECT_EQ(asked("candleSnapshot"), 0);
     EXPECT_EQ(venue_state(), State::Unavailable);
     ASSERT_TRUE(wait_ok());
@@ -593,7 +600,7 @@ TEST_F(HyperliquidGateway, SettledFundingComesBeforeHistoryBars) {
         if (std::holds_alternative<Kline>(m))
             break;
         const auto* f = std::get_if<Funding>(&m);
-        if (!f)
+        if (!f || !f->settled)
             continue;
         EXPECT_EQ(f->next_ns, want * 1'000'000);
         EXPECT_EQ(f->settled, 2u);
@@ -601,8 +608,28 @@ TEST_F(HyperliquidGateway, SettledFundingComesBeforeHistoryBars) {
         EXPECT_EQ(f->mark, 0); // 这个接口不给
         want += kHourMs;
     }
-    EXPECT_EQ(want, ex.chain_ms / kHourMs * kHourMs + kHourMs);
-    EXPECT_EQ(sink.get<Funding>().size(), 31u);
+    EXPECT_EQ(want, last + kHourMs);
+    EXPECT_EQ(sink.get<Funding>().size(), 32u); // 加上推来的那条
+}
+
+// 补历史时正好过了整点，标记价格还没推来过。这一次账户要记账，没有价格就会记成 0 元，而且不会再记，
+// 所以等第一条推送来了再给，K 线也等着。历史的那些照给。
+TEST_F(HyperliquidGateway, LiveSettlementWaitsForMarkPrice) {
+    const std::int64_t hour = (now_ms() / kHourMs + 1) * kHourMs; // 启动后的第一个整点
+    ex.chain_ms = hour + 5'000;
+    start(config(0));
+    ASSERT_TRUE(wait([&] { return logged("等标记价格推来"); }));
+    const auto history = sink.get<Funding>();
+    EXPECT_FALSE(history.empty());
+    EXPECT_TRUE(std::ranges::all_of(history, [](const Funding& f) { return f.settled == 2; }));
+    EXPECT_TRUE(sink.get<Kline>().empty());
+    ex.ctx();
+    ASSERT_TRUE(wait_ok());
+    const auto all = sink.get<Funding>();
+    const auto live = std::ranges::find(all, 1u, &Funding::settled);
+    ASSERT_NE(live, all.end());
+    EXPECT_EQ(live->next_ns, hour * 1'000'000);
+    EXPECT_EQ(live->mark, 463'675);
 }
 
 // 断线跨过几次结算，重连之后一次一次都补上，算刚结算的。
@@ -615,7 +642,7 @@ TEST_F(HyperliquidGateway, SettlementsDuringAnOutageAreAllRecovered) {
     const std::size_t before = sink.get<Funding>().size();
     ex.drop("bbo", "BTC");
     ASSERT_TRUE(wait([&] { return venue_state() == State::Unavailable; }));
-    ex.chain_ms = next / 1'000'000 + 2 * 60 * kMinuteMs + 2'500;
+    ex.chain_ms = next / 1'000'000 + 2 * kHourMs + 2'500;
     ASSERT_TRUE(wait([&] { return sink.get<Funding>().size() == before + 3; }));
     const auto all = sink.get<Funding>();
     for (std::size_t i = 0; i < 3; ++i) {

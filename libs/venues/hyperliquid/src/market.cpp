@@ -302,8 +302,8 @@ void Market::fetch_funding(Instrument& i) {
             if (ms < i.next_funding_ms)
                 continue;
             const bool live = ms >= live_funding_ms_;
-            if (live && i.funding.mark == 0)
-                break; // 没有标记价格就没法记账，等第一条推送
+            if (live && i.funding.mark == 0) // 没有价格，账户会记成 0 元，而且不会再记
+                return log(i.info.symbol + " 刚结算的资金费率先不给，等标记价格推来。K 线也等它");
             core::Funding f{.instrument_id = i.info.id};
             if (live)
                 f = i.at_settlement.mark > 0 ? i.at_settlement : i.funding;

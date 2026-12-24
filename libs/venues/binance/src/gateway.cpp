@@ -617,7 +617,8 @@ private:
                     emit(core::Msg(f));
                 }
                 const bool ok = r.outcome == Outcome::Ok;
-                const std::int64_t hour = asked / kHourNs * kHourNs; // 不会有比这更晚的结算
+                // 不会有比这更晚的结算。推送也带币安的时间：查询发出之后才过的整点，这次不算查过
+                const std::int64_t hour = std::max(asked, s.last.exch_ts) / kHourNs * kHourNs;
                 if (more && s.emitted < hour) { // 一次最多 200 条，接着要，直到没有新的
                     s.retry_at = s.wait = 0;
                     return fetch_settlement(id, s);

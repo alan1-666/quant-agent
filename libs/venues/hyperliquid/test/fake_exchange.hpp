@@ -106,6 +106,7 @@ public:
     std::function<bool(const std::string& type)> deny;
     std::int64_t chain_ms = now_ms();
     std::optional<std::int64_t> rest_ms;       // REST 节点走到的时间，空就是没有落后
+    std::int64_t settle_lag_ms = 0;            // 资金费结算之后过这么久才查得到
     std::map<std::string, User> users;         // 按查询地址
     std::map<std::string, std::string> agents; // API 钱包 → 主账户
     std::map<std::string, std::string> subs;   // 子账户 → 主账户
@@ -478,7 +479,7 @@ private:
         }
         if (type == "fundingHistory") {
             json out = json::array();
-            for (std::int64_t t = q["startTime"]; t <= chain_ms; t += 3'600'000)
+            for (std::int64_t t = q["startTime"]; t <= chain_ms - settle_lag_ms; t += 3'600'000)
                 out.push_back({{"coin", q["coin"]},
                                {"fundingRate", "0.0000125"},
                                {"premium", "0.0"},

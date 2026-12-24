@@ -419,7 +419,8 @@ TEST_P(BinanceGatewayOnce, SettledFundingComesBeforeHistoryBars) {
     };
     start();
     ASSERT_TRUE(run_until([&] { return ex.streams("/market") == 1; }));
-    ex.push_bar(1, cfg.market.bars_from_ns); // 推送来的线也要等
+    ex.push_bar(1, cfg.market.bars_from_ns);                              // 推送来的线也要等
+    ex.push_mark("BTCUSDT", ex.now_ms(), (last + 2 * kHour) / 1'000'000); // 现在的价不能写到历史上
     ASSERT_TRUE(wait_bar(1, cfg.market.bars_from_ns + 100 * kMin));
 
     const auto first_bar = std::find_if(msgs.begin(), msgs.end(), [](const core::Msg& m) {
@@ -467,22 +468,56 @@ TEST_P(BinanceGatewayOnce, SettlementsDuringAnOutageAreAllRecovered) {
     EXPECT_EQ(settled()[1].rate, 22'000);
 }
 
-// 启动之后、行情连上之前结算的那次：没有推送告诉我们「下次」跳了，也要补上，而且算刚结算的，
-// 账户要记账。
-TEST_P(BinanceGatewayOnce, SettlementBeforeTheFirstPushIsLive) {
-    const std::int64_t hour = (minute / kHour + 1) * kHour;
-    ex.skew_ns = hour - 1'000'000'000 - core::utc_now_ns(); // 差一秒到整点
+// 启动之后不到一秒就是整点。对时要等下一圈，所以历史是过了整点才查的，那一次还查不到。
+// K 线不等它；接着查，查到了算刚结算的：按启动那一刻分，不按查的时候，也不看本机的钟。
+TEST_P(BinanceGatewayOnce, SettlementRightAfterStartIsLive) {
+    const std::int64_t hour = minute / kHour * kHour; // 本机的钟早就过了这个整点
+    ex.skew_ns = hour - 900'000'000 - core::utc_now_ns();
     cfg.market.bars_from_ns = hour - 10 * kMin;
     ex.settle_funding("BTCUSDT", hour / 1'000'000 - 3'600'000, 11'000);
     start();
-    ASSERT_TRUE(wait_bar(1, hour - 3 * kMin)); // 历史都补完了，还没到整点
-    ASSERT_EQ(settled().size(), 1u);
-    EXPECT_EQ(settled()[0].settled, 2u);
+    ASSERT_TRUE(wait_bar(1, hour - 3 * kMin));
     ex.settle_funding("BTCUSDT", hour / 1'000'000, 22'000);
-    ex.push_mark("BTCUSDT", hour / 1'000'000 + 200, hour / 1'000'000 + 8 * 3'600'000);
     ASSERT_TRUE(run_until([&] { return settled().size() == 2; }));
+    EXPECT_EQ(settled()[0].settled, 2u);
     EXPECT_EQ(settled()[1].next_ns, hour);
     EXPECT_EQ(settled()[1].settled, 1u);
+}
+
+// 历史早就补完了，第一条推送还没来，这中间结算了一次。没有推送告诉我们「下次」跳了，也要补上，
+// 不能等到再下一次结算。币安的钟离整点还有十分钟，所以不是「刚过整点接着查」查到的。
+TEST_P(BinanceGatewayOnce, SettlementBeforeTheFirstPushIsRecovered) {
+    const std::int64_t hour = (minute / kHour + 1) * kHour;
+    ex.skew_ns = hour - 10 * kMin - core::utc_now_ns();
+    cfg.market.bars_from_ns = hour - 20 * kMin;
+    start();
+    ASSERT_TRUE(wait_bar(1, hour - 13 * kMin));
+    ASSERT_TRUE(run_until([&] { return ex.streams("/market") == 1; }));
+    ex.settle_funding("BTCUSDT", hour / 1'000'000, 22'000);
+    ex.push_mark("BTCUSDT", hour / 1'000'000 + 200, hour / 1'000'000 + 8 * 3'600'000);
+    ASSERT_TRUE(run_until([&] { return !settled().empty(); }));
+    EXPECT_EQ(settled()[0].next_ns, hour);
+    EXPECT_EQ(settled()[0].settled, 1u);
+}
+
+// 同上，但第一条推送来的时候，历史那次查询还没回来。它是结算之前问的，不能算查过了。
+TEST_P(BinanceGatewayOnce, FirstPushDuringTheHistoryQueryIsNotForgotten) {
+    const std::int64_t hour = (minute / kHour + 1) * kHour;
+    ex.skew_ns = hour - 10 * kMin - core::utc_now_ns();
+    cfg.market.instruments = {btc()};
+    cfg.market.bars_from_ns = hour - 20 * kMin;
+    ex.latency = [](const Req& r) {
+        return std::chrono::milliseconds(r.path == "/fapi/v1/fundingRate" ? 500 : 0);
+    };
+    start();
+    ASSERT_TRUE(run_until([&] {
+        return ex.streams("/market") == 1 && ex.count("GET", "/fapi/v1/fundingRate") == 1;
+    }));
+    ex.settle_funding("BTCUSDT", hour / 1'000'000, 22'000);
+    ex.push_mark("BTCUSDT", hour / 1'000'000 + 200, hour / 1'000'000 + 8 * 3'600'000);
+    ASSERT_TRUE(run_until([&] { return !settled().empty(); }));
+    EXPECT_EQ(settled()[0].next_ns, hour);
+    EXPECT_EQ(settled()[0].settled, 1u);
 }
 
 // ---- 下单，两条通道各跑一遍 ----

@@ -91,7 +91,8 @@ struct Funding {
     std::int64_t exch_ts{}, recv_ts{};
     std::uint32_t instrument_id{};
     // 0：预测值，next_ns 是下一次结算的时刻。
-    // 1：next_ns 这一刻刚结算，rate 是实际费率，mark 是结算用的标记价格。账户要记这笔钱。
+    // 1：next_ns 这一刻刚结算，rate 是实际费率，mark 是结算用的标记价格（一定大于 0）。
+    //    账户要记这笔钱。
     // 2：网关启动时补的历史，next_ns 那时结算过，rate 是实际费率。只给策略看，账户不能记：
     //    那时的持仓不知道，钱也早就进了账户余额。mark、index 可能是 0（场所没给）。
     std::uint32_t settled{};
