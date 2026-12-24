@@ -1,6 +1,8 @@
 #include "quant/wasm/strategy_module.hpp"
 
+#include <algorithm>
 #include <chrono>
+#include <cstdint>
 #include <cstring>
 #include <fstream>
 #include <iterator>
@@ -52,12 +54,13 @@ struct Toy {
     std::string spec_fn = "(func (export \"qs_spec\") (result i32) i32.const 0)";
     std::string input_fn = "(func (export \"qs_input\") (param i32) (result i32) i32.const 128)";
     std::string on_bar_body = "i32.const 512";
+    std::string panic_body = "i32.const 64";
 
     std::vector<std::uint8_t> build() const {
         return wat("(module " + imports + memory + "(data (i32.const 0) \"" + spec + "\")" +
                    "(data (i32.const 512) \"" + output + "\")" + spec_fn + input_fn +
                    "(func (export \"qs_on_bar\") (param i32) (result i32) " + on_bar_body + ")" +
-                   "(func (export \"qs_panic_buf\") (result i32) i32.const 64))");
+                   "(func (export \"qs_panic_buf\") (result i32) " + panic_body + "))");
     }
 };
 
@@ -292,10 +295,97 @@ TEST(Run, InfiniteLoopRunsOutOfFuel) {
     EXPECT_CONTAINS(run_error(toy, {.fuel_per_call = 100'000}), "fuel");
 }
 
+// ---- 限时。下面把指令数额度放到用不完，能停下来只能是因为到了时间 ----
+
+constexpr Limits kTimed{.fuel_per_call = std::uint64_t{1} << 60, .wall_ms = 100};
+const std::string kForever = "(loop (br 0))";
+
+TEST(Time, AnEndlessCallIsCutOff) {
+    Toy on_bar;
+    on_bar.on_bar_body = kForever + " i32.const 512";
+    EXPECT_CONTAINS(run_error(on_bar, kTimed), "qs_on_bar 出错：跑得太久，一次最多 100 毫秒");
+
+    Toy input;
+    input.input_fn =
+        "(func (export \"qs_input\") (param i32) (result i32) " + kForever + " i32.const 128)";
+    EXPECT_CONTAINS(run_error(input, kTimed), "qs_input 出错：跑得太久");
+}
+
+// 装载时模块有三处能跑自己的代码：start、qs_panic_buf、qs_spec。
+TEST(Time, AnEndlessLoadIsCutOff) {
+    Toy start;
+    start.imports = "(func $spin " + kForever + ") (start $spin)";
+    EXPECT_CONTAINS(load_error(start.build(), kTimed), "实例化失败：跑得太久");
+
+    Toy spec;
+    spec.spec_fn = "(func (export \"qs_spec\") (result i32) " + kForever + " i32.const 0)";
+    EXPECT_CONTAINS(load_error(spec.build(), kTimed), "qs_spec 出错：跑得太久");
+
+    Toy panic;
+    panic.panic_body = kForever + " i32.const 64";
+    EXPECT_CONTAINS(load_error(panic.build(), kTimed), "qs_panic_buf 出错：跑得太久");
+}
+
+// 三处合起来算一次。各给一份的话，每处都卡着上限跑，装载就能占三倍的时间。
+TEST(Time, TheStepsOfLoadingShareOneAllowance) {
+    auto spin = [](std::uint64_t times) {
+        return "(local $n i64) (local.set $n (i64.const " + std::to_string(times) +
+               ")) (loop $l (br_if $l (i64.ne (i64.const 0) "
+               "(local.tee $n (i64.sub (local.get $n) (i64.const 1))))))";
+    };
+    // 先量这台机器转多快，取最快的一次：偶尔慢下来只会让后面更容易超时
+    constexpr std::uint64_t kTurns = 20'000'000;
+    Toy sample;
+    sample.spec_fn = "(func (export \"qs_spec\") (result i32) " + spin(kTurns) + " i32.const 0)";
+    double seconds = 1e9;
+    for (int i = 0; i < 5; ++i) {
+        const auto start = std::chrono::steady_clock::now();
+        ASSERT_EQ(load_error(sample.build(), {.fuel_per_call = kTimed.fuel_per_call}), "");
+        seconds = std::min(
+            seconds,
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
+    }
+    // 上限 300 毫秒，每处占 200 毫秒：单独一处不超，两处加起来就超了
+    const std::string busy = spin(static_cast<std::uint64_t>(kTurns * 0.2 / seconds));
+    Toy toy;
+    toy.imports = "(func $spin " + busy + ") (start $spin)";
+    toy.panic_body = busy + " i32.const 64";
+    toy.spec_fn = "(func (export \"qs_spec\") (result i32) " + busy + " i32.const 0)";
+    EXPECT_CONTAINS(
+        load_error(toy.build(), {.fuel_per_call = kTimed.fuel_per_call, .wall_ms = 300}),
+        "跑得太久");
+}
+
+// 限不限时编出来的代码不一样，算出来的必须一样：模拟盘限，回测和重放不限。
+TEST(Time, TheLimitDoesNotChangeTheResult) {
+    StrategyModule plain(seed()), timed(seed(), {.wall_ms = 60'000});
+    double price = 100.0;
+    std::size_t given = 0;
+    for (int i = 0; i < 400; ++i) {
+        price *= 1.0 + 0.0005 + (i % 2 == 0 ? 0.02 : -0.02);
+        const auto open_time = (i + 1) * kHour - kMinute;
+        const auto b = bar(1, open_time, price);
+        const auto x = plain.on_bar(open_time + kMinute, {&b, 1});
+        const auto y = timed.on_bar(open_time + kMinute, {&b, 1});
+        ASSERT_TRUE(std::ranges::equal(x, y)) << i;
+        ASSERT_EQ(plain.last_fuel_used(), timed.last_fuel_used());
+        given += x.size();
+    }
+    EXPECT_GT(given, 0u);
+}
+
 TEST(Run, OutOfBoundsMemoryAccessTraps) {
     Toy toy;
     toy.on_bar_body = "i32.const 70000 i32.load drop i32.const 512";
     EXPECT_CONTAINS(run_error(toy), "out of bounds");
+}
+
+// panic 的文字是模块自己写的。里面夹一个 0，也不能把后面真正的原因截掉。
+TEST(Run, ThePanicTextCannotHideTheReason) {
+    Toy toy; // 地址 64 是 panic 缓冲区：长度 2，内容是 "\0x"
+    toy.on_bar_body = "(i32.store (i32.const 64) (i32.const 2)) "
+                      "(i32.store (i32.const 68) (i32.const 0x7800)) unreachable";
+    EXPECT_CONTAINS(run_error(toy), "unreachable");
 }
 
 TEST(Run, GrowingMemoryPastTheLimitFails) {

@@ -5,6 +5,7 @@
 // 这里守住的边界：
 //   加载时   导入表必须为空；四个导出函数和内存必须齐全；约定版本必须一致；策略声明必须合理。
 //   每次调用 指令数有上限（死循环会被掐掉）；内存有上限；模块返回的每个地址都核对过不越界；
+//            需要的话再限占用的时间（Limits::wall_ms）；
 //            输出的品种必须在声明里、仓位必须是 [-1, 1] 内的有限数；
 //            当前生效的所有品种目标，绝对值加起来不能超过 1。
 // 任何一条不满足都抛异常，不做修正。on_bar 抛过一次之后这个对象就不能再用。
@@ -26,7 +27,7 @@ struct LoadError : std::runtime_error {
     using std::runtime_error::runtime_error;
 };
 
-// 运行时出错：模块 trap（panic、越界、指令数用完），或者输出不合法。
+// 运行时出错：模块 trap（panic、越界、指令数用完、占用太久），或者输出不合法。
 struct StrategyError : std::runtime_error {
     using std::runtime_error::runtime_error;
 };
@@ -34,6 +35,7 @@ struct StrategyError : std::runtime_error {
 // 只编译，编完就扔。不是合法的 wasm 抛 LoadError。
 // 编译没有耗时和内存的上限，几百 KB 的模块就能编上十几秒、占几个 GB。
 // 来路不明的模块，先在一个限了额的进程里用它试一遍（apps/trader/trial_compile.hpp）。
+// 编法和 wall_ms 大于 0 时一样，所以这里编得过，那边也编得过，时间也差不多。
 void check_compiles(std::span<const std::uint8_t> wasm);
 
 struct Limits {
@@ -45,6 +47,10 @@ struct Limits {
     std::int64_t table_elements = 100'000;
     // 声明里最多几个品种。
     std::uint32_t max_instruments = 1024;
+    // 装载一次、调用一次 on_bar，各自最多占多少毫秒，超过就打断，按出错算。0：不限。
+    // 指令数管不住时间：缓存里没有、要去内存取的读，也只算一条指令，把额度用满能跑好几秒。
+    // 它看的是钟，机器一忙，同样的输入可能就不是同样的结果。所以默认不限，回测和重放都不要设。
+    std::uint32_t wall_ms = 0;
 };
 
 struct Spec {

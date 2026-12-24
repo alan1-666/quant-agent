@@ -7,8 +7,9 @@ namespace quant::backtest {
 
 using namespace core;
 
-StrategyHost::StrategyHost(std::span<const std::uint8_t> wasm, std::span<const Instrument> refdata)
-    : module_(wasm) {
+StrategyHost::StrategyHost(std::span<const std::uint8_t> wasm, std::span<const Instrument> refdata,
+                           wasm::Limits limits)
+    : module_(wasm, limits) {
     for (std::uint32_t id : spec().instruments) {
         auto it = std::find_if(refdata.begin(), refdata.end(),
                                [&](const Instrument& i) { return i.id == id; });
