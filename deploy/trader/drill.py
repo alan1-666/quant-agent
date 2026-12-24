@@ -70,15 +70,12 @@ class Trader:
         root.mkdir(parents=True, exist_ok=True)
         c = json.loads((REPO / "config/trader.example.json").read_text())
         c |= {f"{d}_dir": str(root / d) for d in ("strategies", "state", "record", "results")}
-        c |= {"refdata": str(root / "refdata.json"), "admin_port": 0, "min_free_gb": 0, "history_minutes": 60, "bar_wait_seconds": 1}  # fmt: skip
-        # 写死假行情：样例配置里可能是真的交易所
-        c["venues"] = [{"name": "binance_um", "gateway": "fake", "options": {"poll_ms": 200}, "cpu": -1}]  # fmt: skip
+        c |= {"refdata": str(REPO / c["refdata"]), "admin_port": 0, "min_free_gb": 0, "history_minutes": 60, "bar_wait_seconds": 1}  # fmt: skip
+        # 样例里是真的交易所，换成假行情。别的照样例，不另写一份：trader 加了必填的字段，样例会跟着改，这里不会漏
+        c["venues"] = [c["venues"][0] | {"gateway": "fake", "options": {"poll_ms": 200}}]
         a = c["accounts"][0] | {"algo": "immediate"} | (account or {})
         c["accounts"] = [a, a | {"account_id": 102}]
         (root / "trader.json").write_text(json.dumps(c | config))
-        ref = {"id": 1, "venue": "binance_um", "kind": "perp", "symbol": "BTCUSDT", "price_exp": 2, "qty_exp": 3, "tick": "0.10",
-               "lot": "0.001", "min_notional": "50", "maker_fee": "0.0002", "taker_fee": "0.0005", "slippage": "0.0002"}  # fmt: skip
-        (root / "refdata.json").write_text(json.dumps({"instruments": [ref]}))
         (root / "strategies/strategies.d").mkdir(parents=True, exist_ok=True)
         (root / "strategies/demotions").mkdir(exist_ok=True)
 
@@ -386,13 +383,12 @@ def tests(program: str, names: str) -> Callable:
         r = subprocess.run([BUILD / program, f"--gtest_filter={names}", f"--gtest_output=json:{report}"],
                            cwd=root, capture_output=True, text=True, timeout=300)  # fmt: skip
         check(r.returncode == 0, r.stdout[-800:])
-        ran = json.loads(report.read_text())["tests"]
         # 改了名字的测试不会报错，只会一条都不跑，所以逐个点名核对
         seen = [c["name"] for s in json.loads(report.read_text())["testsuites"] for c in s["testsuite"]]  # fmt: skip
         for want in names.split(":"):
             tail = re.escape(want.strip("*").split(".", 1)[-1].split("/")[0]).replace(r"\*", ".*")
             check(any(re.match(tail, s) for s in seen), f"没有这条测试了：{want}")
-        return f"{ran} 条测试通过"
+        return "点名的测试都通过"
 
     return run
 

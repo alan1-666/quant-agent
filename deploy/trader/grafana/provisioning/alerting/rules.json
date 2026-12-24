@@ -842,7 +842,7 @@
           "labels": {"from": "trader", "severity": "ticket"},
           "annotations": {
             "summary": "{{ $labels.scope }} 最近 10 分钟有 {{ $labels.kind }}。",
-            "action": "详情在 journalctl -u quant-trader 里搜这个名字。trapped 策略崩了；rejected 签名、哈希、清单不对，或者 history_minutes 不够它预热，没有加载；orphan_account 停机期间策略被删，正在平掉；leftover_position 剩下的零头平不掉；funding_missed 停机时错过了资金费；funding_late、bar_* 行情晚到或缺了；short_history 历史不够长就开跑了。"
+            "action": "详情在 journalctl -u quant-trader 里搜这个名字。trapped 策略崩了；rejected 没有加载：签名、哈希、清单不对，或者配置里的 instruments、history_minutes 不够它用；orphan_account 停机期间策略被删，正在平掉；leftover_position 剩下的零头平不掉；funding_missed 停机时错过了资金费；funding_late、bar_* 行情晚到或缺了；short_history 补回来的历史缺了一段，不够它预热：攒够之前策略不会被调用，账户一直只许减仓，手里的仓位没有策略管。"
           },
           "data": [
             {
