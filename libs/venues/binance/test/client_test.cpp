@@ -225,9 +225,9 @@ TEST_F(BinanceClient, WebSocketApiUsesReportedLimits) {
                     {"limit", limit},
                     {"count", count}};
     };
-    ex.ws_limits = {used("ORDERS", 1200, 1200)};
+    ex.ws_limits = json::array({used("ORDERS", 1200, 1200)});
     ASSERT_EQ(wait<OrderInfo>([&](auto cb) { c->place(0, order(1), cb); }).outcome, Outcome::Ok);
-    ex.ws_limits = {used("REQUEST_WEIGHT", 2400, 2400)};
+    ex.ws_limits = json::array({used("REQUEST_WEIGHT", 2400, 2400)});
     c->place(0, order(2), [](auto) {});
     // 只管这个账户的下单
     EXPECT_EQ(wait<OrderInfo>([&](auto cb) { c->place(1, order(3), cb); }).outcome, Outcome::Ok);

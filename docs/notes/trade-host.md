@@ -60,7 +60,7 @@ chown quant-trader:quant-trader /etc/quant/db_tunnel_key && chmod 600 /etc/quant
 
 **四、先跑模拟盘**
 
-8. 把品种表放到 `/etc/quant/refdata.json`（研究用的那份 `data/refdata.json`，由 `research/data/` 的脚本生成），两个用户都要能读。换了品种表要重新部署一次，它只在启动时读。
+8. 把品种表放到 `/etc/quant/refdata.json`（研究用的那份 `data/refdata.json`，由 `research/data/` 的脚本生成），两个用户都要能读。换了品种表要重新部署一次，它只在启动时读。重选名单以后、名单里的币下架以后也要换这份，步骤见 [multicoin.md](multicoin.md)；漏了不会报错，会一直按旧名单跑。
 9. 照 `deploy/trader/trader.example.json` 写 `/etc/quant/trader.json`。样例里只有一个模拟账户，不需要任何 Key，也不需要守护进程。模拟账户有多少钱不写在这里，按策略清单上的 `capital` 来。两个字段要想清楚：
    - `history_minutes`：启动时补多长的历史给策略预热，样例是 288000，200 天。策略声明的预热根数（`warmup_bars`）不够补，会拒绝加载。但是有的策略预热完还要在自己的代码里再攒一段，那段它没有声明，查不出来：现有的 trend-cool 声明 81 天，实际满 176 天才有第一笔成交。所以要按「声明的预热加上自己攒的」留。每次重启都从头补，币安两个品种 200 天要 100 到 124 秒，品种多了按比例变长；补完之前策略不开口，账户只许减仓。加 Hyperliquid 的话，在那个场所里另写一个 `"history_minutes": 4900`：交易所只留最近 5000 分钟，沿用 200 天 `--check` 就过不了。这么短，日线策略在那里会被直接拒绝。
    - `venues[].instruments`：这台机器在这个场所上要交易的品种编号，和品种表里的对应。网关只看这几个，品种表里别的品种不看也不核对。策略要的品种不在里面就加载不了。

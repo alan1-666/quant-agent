@@ -48,8 +48,10 @@ struct Cert {
         X509_gmtime_adj(X509_getm_notAfter(x.get()), 3600);
         X509_set_pubkey(x.get(), pkey.get());
         X509_NAME* name = X509_get_subject_name(x.get());
+        // 名字不能都一样：OpenSSL 3.0 按名字找签发者，信任列表里有重名的就可能挑错
         X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC,
-                                   reinterpret_cast<const unsigned char*>("quant test"), -1, -1, 0);
+                                   reinterpret_cast<const unsigned char*>(dns_name.c_str()), -1, -1,
+                                   0);
         X509_set_issuer_name(x.get(), name);
         std::unique_ptr<X509_EXTENSION, void (*)(X509_EXTENSION*)> san(
             X509V3_EXT_conf_nid(nullptr, nullptr, NID_subject_alt_name, dns_name.c_str()),

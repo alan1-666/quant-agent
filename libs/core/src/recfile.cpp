@@ -39,6 +39,13 @@ static_assert(sizeof(MsgHead) == 8 && sizeof(RawHead) == 16);
     fail(path, what + "：" + std::strerror(errno));
 }
 
+// 按整页释放。内核反正会补齐到整页，但 Linux 上的 tsan 只按给的字节数清自己的记录：文件小于
+// 2 KB 时一点都不清，这段地址再被别的线程拿到就误报数据竞争。
+void unmap(const char* data, std::size_t size) {
+    const auto page = static_cast<std::size_t>(::sysconf(_SC_PAGESIZE));
+    ::munmap(const_cast<char*>(data), (size + page - 1) / page * page);
+}
+
 template <class T> T load(const char* from) {
     T out;
     std::memcpy(&out, from, sizeof out);
@@ -237,13 +244,13 @@ RecReader::RecReader(const std::filesystem::path& path) : path_(path) {
     else if (header_.kind != RecKind::Raw && header_.msg_version != kMsgVersion)
         problem = "消息结构体的版本和现在的程序不同";
     if (problem != nullptr) {
-        ::munmap(data, size_);
+        unmap(data_, size_);
         fail(path, problem);
     }
 }
 
 RecReader::~RecReader() {
-    ::munmap(const_cast<char*>(data_), size_);
+    unmap(data_, size_);
 }
 
 void RecReader::corrupt(const std::string& what) const {

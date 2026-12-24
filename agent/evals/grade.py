@@ -3,6 +3,8 @@
 比目标仓位，不比成交和收益：收益相近的两个策略可能完全不是一回事。
 """
 
+import atexit
+import shutil
 import subprocess
 import tempfile
 import tomllib
@@ -133,6 +135,7 @@ def overlap(a: Targets, b: Targets) -> float:
 def shifted_data() -> Path:
     """只含币安两个品种的一份数据，时间整体后移 SHIFT_NS。"""
     root = Path(tempfile.mkdtemp(prefix="quant-shifted-"))
+    atexit.register(shutil.rmtree, root, ignore_errors=True)  # 一份约 330 MB
     for symbol in ("BTCUSDT", "ETHUSDT"):
         for kind, column in (("bars", "open_time_ns"), ("funding", "funding_time_ns")):
             d = colfile.read_dataset(DATA / "binance_um" / symbol / kind)

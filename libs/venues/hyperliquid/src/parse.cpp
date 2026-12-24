@@ -246,6 +246,8 @@ struct AccountParser::Json {
     simdjson::dom::parser parser;
     // simdjson 的错误换成我们的：调用方不用知道底下用的什么库
     template <class F> auto run(std::string_view text, F f) {
+        if (text.empty())
+            fail("空报文"); // simdjson 会拿空指针去 memcpy
         try {
             return f(element(parser.parse(text.data(), text.size())));
         } catch (const simdjson::simdjson_error& e) {
@@ -267,6 +269,8 @@ const Instrument& MarketParser::find(std::string_view coin) const {
 }
 
 MarketFrame MarketParser::parse(std::int64_t recv_ts, std::string_view frame) {
+    if (frame.empty())
+        fail("空报文"); // simdjson 会拿空指针去 memcpy
     try {
         const element root = json_->parser.parse(frame.data(), frame.size());
         const std::string_view channel = str(root, "channel");

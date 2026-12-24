@@ -110,7 +110,7 @@ void PaperGateway::on_event(const Msg& msg) {
             if (i.id == m->instrument_id && i.kind == Kind::Spot)
                 marked_.insert(i.id);
     } else if (auto* f = std::get_if<core::Funding>(&msg)) {
-        if (f->exch_ts > 0) // Hyperliquid 的预测值不带时间，盘口带
+        if (f->exch_ts > 0) // 没有交易所时间的填 0，跳过
             venue_ns_ = f->exch_ts;
         for (auto& [id, a] : accounts_) {
             capture_funding(a, f->recv_ts);

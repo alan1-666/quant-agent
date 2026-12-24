@@ -197,7 +197,7 @@ public:
                {"feeToken", "USDC"},
                {"twapId", nullptr}};
         users.at(user).fills.push_back(f);
-        push_fills(user, {f});
+        push_fills(user, json::array({f}));
         if (left == 0)
             finish(user, o, "filled");
     }

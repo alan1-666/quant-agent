@@ -191,9 +191,9 @@ protected:
 
 TEST_F(BinanceVenue, SeesEverythingEvenWithoutTheSymbolTable) {
     no_table = 1'000;
-    ex.users[0].positions = {position("BTCUSDT", "-0.020", "45100.04", "-902.0008"),
-                             position("BTCUSDT_261225", "1", "45000", "45000"),
-                             position("ETHUSDT", "0.000", "2000", "0")};
+    ex.users[0].positions = json::array({position("BTCUSDT", "-0.020", "45100.04", "-902.0008"),
+                                         position("BTCUSDT_261225", "1", "45000", "45000"),
+                                         position("ETHUSDT", "0.000", "2000", "0")});
     const View v = look();
     EXPECT_EQ(v.equity, 101'050'000'000);
     EXPECT_LT(std::abs(v.time_ns - core::utc_now_ns()), 5'000'000'000);
@@ -217,7 +217,7 @@ TEST_F(BinanceVenue, SeesEverythingEvenWithoutTheSymbolTable) {
 // 锁着重启之后第一次平仓要先有品种表。拉不到一次，不能就一分钟发不出单，也不能怪到价格头上
 TEST_F(BinanceVenue, FailedTableIsFetchedAgainSoon) {
     no_table = 2; // 平仓、核对各碰上一次
-    ex.users[0].positions = {position("ETHUSDT", "1.500", "2000.00", "3000")};
+    ex.users[0].positions = json::array({position("ETHUSDT", "1.500", "2000.00", "3000")});
     Guarded g(io, tls, std::move(venue), {"BTCUSDT"}, 500ms); // 再短会撞上客户端的限频
     ASSERT_TRUE(run_until(io, [&] { return ex.users[0].positions.empty(); })); // 10 秒以内
     EXPECT_EQ(ex.orders.at(0).price, 199'000);                                 // 还是最窄的带
@@ -227,7 +227,7 @@ TEST_F(BinanceVenue, FailedTableIsFetchedAgainSoon) {
 TEST_F(BinanceVenue, BannedTableIsLeftAloneUntilTheBanEnds) {
     no_table = 1'000;
     broken = {.status = 429, .body = "{}", .headers = {{"Retry-After", "2"}}};
-    ex.users[0].positions = {position("ETHUSDT", "1.500", "2000.00", "3000")};
+    ex.users[0].positions = json::array({position("ETHUSDT", "1.500", "2000.00", "3000")});
     const auto start = std::chrono::steady_clock::now();
     Guarded g(io, tls, std::move(venue), {"BTCUSDT"}, 500ms);  // 再短会撞上客户端的限频
     ASSERT_TRUE(run_until(io, [&] { return tables() >= 3; })); // 每两次之间至少 2 秒
@@ -237,9 +237,9 @@ TEST_F(BinanceVenue, BannedTableIsLeftAloneUntilTheBanEnds) {
 }
 
 TEST_F(BinanceVenue, FlattensLongAndShortWithinTheBand) {
-    ex.users[0].positions = {position("BTCUSDT", "-0.020", "45100.04", "-902.0008"),
-                             position("ETHUSDT", "1.500", "2000.00", "3000"),
-                             position("BTCUSDT_261225", "1", "45000", "45000")};
+    ex.users[0].positions = json::array({position("BTCUSDT", "-0.020", "45100.04", "-902.0008"),
+                                         position("ETHUSDT", "1.500", "2000.00", "3000"),
+                                         position("BTCUSDT_261225", "1", "45000", "45000")});
     (void)look();
     const std::string why = flatten(500'000).why; // 0.5%
     // 交割合约平不了，要说出来，不能挡着别的
@@ -265,8 +265,8 @@ TEST_F(BinanceVenue, FinerThanTheCurrentStepIsStillHandled) {
     ASSERT_EQ(error_of(io, venue->check()), ""); // 先把品种表拉到
     open("BTCUSDT", 4'500'005);                  // 45000.05，现在的步长是 0.1
     open("ETHUSDT");
-    ex.users[0].positions = {position("BTCUSDT", "0.0205", "45000.00", "922.5"),
-                             position("ETHUSDT", "1.000", "2000.00", "2000")};
+    ex.users[0].positions = json::array({position("BTCUSDT", "0.0205", "45000.00", "922.5"),
+                                         position("ETHUSDT", "1.000", "2000.00", "2000")});
     run(io, venue->cancel_all(false));
     EXPECT_TRUE(std::ranges::none_of(ex.orders, &bn::test::FakeOrder::open));
     EXPECT_EQ(look().positions.size(), 2u);
@@ -279,8 +279,8 @@ TEST_F(BinanceVenue, FinerThanTheCurrentStepIsStillHandled) {
 }
 
 TEST_F(BinanceVenue, NoOrderWithoutAMarkPrice) {
-    ex.users[0].positions = {position("BTCUSDT", "0.020", "0", "0"),
-                             position("ETHUSDT", "1.000", "2000.00", "2000")};
+    ex.users[0].positions = json::array(
+        {position("BTCUSDT", "0.020", "0", "0"), position("ETHUSDT", "1.000", "2000.00", "2000")});
     (void)look();
     EXPECT_NE(flatten(500'000).why.find("BTCUSDT 没有标记价"), std::string::npos);
     ASSERT_EQ(ex.orders.size(), 1u);
@@ -289,7 +289,7 @@ TEST_F(BinanceVenue, NoOrderWithoutAMarkPrice) {
 
 // 只有进了撮合、对手单不够的，才说得上要放宽价格
 TEST_F(BinanceVenue, OnlyAnUnfilledOrderIsThin) {
-    ex.users[0].positions = {position("ETHUSDT", "1.000", "2000.00", "2000")};
+    ex.users[0].positions = json::array({position("ETHUSDT", "1.000", "2000.00", "2000")});
     (void)look();
     const auto table_reply = ex.before;
     ex.before = [&](const bn::test::Req& r) -> std::optional<bn::test::Reply> {
@@ -317,7 +317,7 @@ TEST_F(BinanceVenue, OnlyAnUnfilledOrderIsThin) {
 }
 
 TEST_F(BinanceVenue, BandNeverExceedsWhatTheExchangeAccepts) {
-    ex.users[0].positions = {position("BTCUSDT", "0.020", "45000.00", "900")};
+    ex.users[0].positions = json::array({position("BTCUSDT", "0.020", "45000.00", "900")});
     (void)look();
     (void)flatten(5'000'000); // 要 5%，币安这个品种只收 3% 以内
     ASSERT_EQ(ex.orders.size(), 1u);
@@ -326,7 +326,7 @@ TEST_F(BinanceVenue, BandNeverExceedsWhatTheExchangeAccepts) {
 
 TEST_F(BinanceVenue, BigPositionIsSplitAcrossCalls) {
     table[0] = symbol("BTCUSDT", "0.10", "0.001", "0.015", "1.0300", "0.9700");
-    ex.users[0].positions = {position("BTCUSDT", "0.040", "45000.00", "1800")};
+    ex.users[0].positions = json::array({position("BTCUSDT", "0.040", "45000.00", "1800")});
     for (const char* left : {"0.02500000", "0.01000000"}) {
         (void)look();
         const Flattened f = flatten(500'000);
@@ -340,8 +340,8 @@ TEST_F(BinanceVenue, BigPositionIsSplitAcrossCalls) {
 
 // 下单没有回音：查清楚之前不许再下单
 TEST_F(BinanceVenue, UnknownOrderIsResolvedNotResent) {
-    ex.users[0].positions = {position("BTCUSDT", "0.020", "45000.00", "900"),
-                             position("ETHUSDT", "1.000", "2000.00", "2000")};
+    ex.users[0].positions = json::array({position("BTCUSDT", "0.020", "45000.00", "900"),
+                                         position("ETHUSDT", "1.000", "2000.00", "2000")});
     (void)look();
     int queries = 0;
     ex.after = [&](const bn::test::Req& r) -> std::optional<bn::test::Reply> {
@@ -367,7 +367,7 @@ TEST_F(BinanceVenue, UnknownOrderIsResolvedNotResent) {
 
 // 一直查不到：等过了请求的有效期才算有结论
 TEST_F(BinanceVenue, LostOrderIsGivenUpOnlyAfterItExpires) {
-    ex.users[0].positions = {position("BTCUSDT", "0.020", "45000.00", "900")};
+    ex.users[0].positions = json::array({position("BTCUSDT", "0.020", "45000.00", "900")});
     (void)look();
     const auto table_reply = ex.before;
     ex.before = [&](const bn::test::Req& r) -> std::optional<bn::test::Reply> {
@@ -412,9 +412,9 @@ TEST_F(BinanceVenue, CancelsAllSymbolsAndConfirms) {
 
 // 人在平仓平到一半时解锁：回答 200 之后，一张新单都不能再发
 TEST_F(BinanceVenue, ResetStopsBetweenOrders) {
-    ex.users[0].positions = {position("BTCUSDT", "0.020", "45000.00", "900"),
-                             position("ETHUSDT", "1.000", "2000.00", "2000"),
-                             position("XRPUSDT", "10.0", "0.5000", "5")};
+    ex.users[0].positions = json::array({position("BTCUSDT", "0.020", "45000.00", "900"),
+                                         position("ETHUSDT", "1.000", "2000.00", "2000"),
+                                         position("XRPUSDT", "10.0", "0.5000", "5")});
     // 应答都压着，直到人解锁
     bool slow = true;
     ex.latency = [&](const bn::test::Req& r) { return r.method == "POST" && slow ? 200ms : 0ms; };
@@ -430,7 +430,7 @@ TEST_F(BinanceVenue, ResetStopsBetweenOrders) {
 
 // 还在本地排队的那张也要拿回来，不能等额度恢复了、时钟对上了再冒出去
 TEST_F(BinanceVenue, HaltTakesBackTheQueuedOrder) {
-    ex.users[0].positions = {position("ETHUSDT", "1.000", "2000.00", "2000")};
+    ex.users[0].positions = json::array({position("ETHUSDT", "1.000", "2000.00", "2000")});
     (void)look();
     bool clock = true;
     const auto table_reply = ex.before;
@@ -465,7 +465,7 @@ TEST_F(BinanceVenue, StuckSymbolTableDoesNotDelayATrip) {
     broken = {.hold = true};
     Guarded g(io, tls, std::move(venue), {"BTCUSDT"}, 100ms);
     ASSERT_TRUE(run_until(io, [&] { return tables() == 1; }));
-    ex.users[0].positions = {position("BTCUSDT", "0.020", "45000.00", "900")};
+    ex.users[0].positions = json::array({position("BTCUSDT", "0.020", "45000.00", "900")});
     const auto start = std::chrono::steady_clock::now();
     ASSERT_EQ(g.command("trip"), 200u);
     ASSERT_TRUE(run_until(io, [&] { return ex.users[0].positions.empty(); }));
@@ -490,7 +490,7 @@ TEST_F(BinanceVenue, CheckFindsWhatWouldBlockFlattening) {
 }
 
 TEST_F(BinanceVenue, GuardClearsTheAccount) {
-    ex.users[0].positions = {position("ETHUSDT", "-1.500", "2000.00", "-3000")};
+    ex.users[0].positions = json::array({position("ETHUSDT", "-1.500", "2000.00", "-3000")});
     expect_guard_clears(io, tls, std::move(venue), [&] { return ex.users[0].positions.empty(); });
 }
 
@@ -541,8 +541,8 @@ protected:
 };
 
 TEST_F(HyperliquidVenue, LooksAndFlattens) {
-    ex.users[user].positions = {hl::test::position("BTC", "-0.01", "1.5"),
-                                hl::test::position("NEW", "7", "0.0")};
+    ex.users[user].positions = json::array(
+        {hl::test::position("BTC", "-0.01", "1.5"), hl::test::position("NEW", "7", "0.0")});
     const View v = run(io, venue->look());
     EXPECT_EQ(v.equity, 100'050'000'000);
     EXPECT_LT(std::abs(v.time_ns - core::utc_now_ns()), 5'000'000'000);
@@ -553,7 +553,7 @@ TEST_F(HyperliquidVenue, LooksAndFlattens) {
     EXPECT_EQ(v.positions[1].symbol, "NEW"); // 表里没有，也要看得见
     EXPECT_EQ(v.positions[1].qty, "");
 
-    ex.users[user].positions = {hl::test::position("BTC", "-0.01", "1.5")};
+    ex.users[user].positions = json::array({hl::test::position("BTC", "-0.01", "1.5")});
     left = "-0.004"; // 对手单不够，只买回来一部分
     Flattened f = run(io, venue->flatten(1'000'000));
     EXPECT_EQ(f.why, "");
@@ -570,7 +570,7 @@ TEST_F(HyperliquidVenue, LooksAndFlattens) {
 
 // 单子没有 cl_id，查不了。没成的那次，要等它的 5 秒有效期过去才能返回，上层才会再下
 TEST_F(HyperliquidVenue, WaitsOutTheExpiryBeforeReturning) {
-    ex.users[user].positions = {hl::test::position("BTC", "0.01", "0.0")};
+    ex.users[user].positions = json::array({hl::test::position("BTC", "0.01", "0.0")});
     reject = "<html>"; // 不知道成没成
     (void)run(io, venue->look());
     const auto start = std::chrono::steady_clock::now();
@@ -586,7 +586,7 @@ TEST_F(HyperliquidVenue, WaitsOutTheExpiryBeforeReturning) {
 
 // 一点没成交，交易所按报错给。这种要放宽价格带
 TEST_F(HyperliquidVenue, NothingToMatchIsThin) {
-    ex.users[user].positions = {hl::test::position("BTC", "0.01", "0.0")};
+    ex.users[user].positions = json::array({hl::test::position("BTC", "0.01", "0.0")});
     (void)run(io, venue->look());
     reject = R"({"status":"ok","response":{"type":"order","data":{"statuses":[{"error":)"
              R"("Order could not immediately match against any resting orders. asset=0"}]}}})";
@@ -597,8 +597,8 @@ TEST_F(HyperliquidVenue, NothingToMatchIsThin) {
 
 // 平到一半解锁：后面的品种不再下单。客户端换过之后还能用
 TEST_F(HyperliquidVenue, HaltStopsBetweenOrders) {
-    ex.users[user].positions = {hl::test::position("ETH", "1", "0.0"),
-                                hl::test::position("BTC", "0.01", "0.0")};
+    ex.users[user].positions = json::array(
+        {hl::test::position("ETH", "1", "0.0"), hl::test::position("BTC", "0.01", "0.0")});
     (void)run(io, venue->look());
     int books = 0;
     bool hold = true;
@@ -615,7 +615,7 @@ TEST_F(HyperliquidVenue, HaltStopsBetweenOrders) {
     ASSERT_TRUE(run_until(io, [&] { return done->has_value(); }));
     EXPECT_NE(done->value().why.find("已经解锁"), std::string::npos) << done->value().why;
     EXPECT_EQ(orders.size(), 1u);
-    ex.users[user].positions = {hl::test::position("ETH", "1", "0.0")};
+    ex.users[user].positions = json::array({hl::test::position("ETH", "1", "0.0")});
     EXPECT_EQ(run(io, venue->look()).positions.size(), 1u);
     EXPECT_EQ(run(io, venue->flatten(500'000)).why, "");
     EXPECT_EQ(orders.size(), 2u);
@@ -668,7 +668,7 @@ TEST_F(HyperliquidVenue, CancelAndCheck) {
 }
 
 TEST_F(HyperliquidVenue, GuardClearsTheAccount) {
-    ex.users[user].positions = {hl::test::position("BTC", "0.01", "0.0")};
+    ex.users[user].positions = json::array({hl::test::position("BTC", "0.01", "0.0")});
     expect_guard_clears(io, tls, std::move(venue),
                         [&] { return ex.users[user].positions.empty(); });
 }

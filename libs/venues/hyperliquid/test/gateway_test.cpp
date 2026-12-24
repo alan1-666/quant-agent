@@ -1327,8 +1327,8 @@ TEST_F(HyperliquidGateway, DuplicateFillsAreReportedOnce) {
     ASSERT_TRUE(wait_status(7, New));
     ex.fill(user, cloid_of(7), "0.0004");
     ASSERT_TRUE(wait_status(7, PartiallyFilled));
-    ex.push_fills(user, {ex.users[user].fills.back()});
-    ex.push_fills(user, {ex.users[user].fills.back()}, true);
+    ex.push_fills(user, json::array({ex.users[user].fills.back()}));
+    ex.push_fills(user, json::array({ex.users[user].fills.back()}), true);
     ex.push("orderUpdates", user, json::array({*ex.order(user, cloid_of(7))}));
     ex.drop("userFills", user); // 重连后又会收到一次快照，REST 也会再拉一次
     ASSERT_TRUE(wait([&] { return venue_state() == State::Unavailable; }));
@@ -1385,14 +1385,14 @@ TEST_F(HyperliquidGateway, ManualTradeHasNoClId) {
     json f{{"coin", "ETH"},    {"px", "1500.5"},    {"sz", "0.1"},     {"side", "A"},
            {"time", now_ms()}, {"oid", 9},          {"crossed", true}, {"fee", "-0.01"},
            {"tid", 1},         {"feeToken", "USDC"}};
-    ex.push_fills(user, {f});
+    ex.push_fills(user, json::array({f}));
     ASSERT_TRUE(wait([&] { return !reports(0).empty(); }));
     // 没有配置 ETH：编号的最高位是 1，core 会当成来历不明的持仓
     EXPECT_EQ(reports(0)[0].instrument_id, 0x80000001u);
     EXPECT_EQ(reports(0)[0].fee, -1'000'000);
     f["coin"] = "xyz:NVDA"; // 别的交易区，不归我们管
     f["tid"] = 2;
-    ex.push_fills(user, {f});
+    ex.push_fills(user, json::array({f}));
     ASSERT_TRUE(settle());
     EXPECT_EQ(reports(0).size(), 1u);
 }

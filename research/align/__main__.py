@@ -9,6 +9,7 @@
 bars     一天的最后一根线在第二天零点才收盘，所以录制文件要多给第二天零点那个小时的。
          币安当月还没有官方月度文件，先跑 python -m research.align.fetch 按天取。
 targets  先跑 backtest --replay <策略输入日志> --strategy x.wasm --out runs/replay。
+         成员会变的策略还要带 --refdata，给交易进程当时用的那份。
 fills    回测要从模拟盘开始之前、够预热的那天跑起，资金和杠杆配成和模拟盘一样，一直跑到这一天结束。
          当月的行情同样先用 research.align.fetch 取。Hyperliquid 录满之前的日子行情是借来的，不给比。
 """
