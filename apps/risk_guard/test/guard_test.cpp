@@ -111,10 +111,12 @@ struct Trader {
 struct World {
     asio::io_context io;
     asio::ssl::context tls{asio::ssl::context::tls_client};
+    std::string state_dir;
     std::optional<Guard> guard;
 
     // 账户号从 101 开始
-    World(Config config, const std::vector<Script*>& scripts, bool dry_run = false) {
+    World(Config config, const std::vector<Script*>& scripts, bool dry_run = false)
+        : state_dir(config.state_dir) {
         config.port = 0;
         std::vector<std::unique_ptr<Venue>> venues;
         for (std::size_t i = 0; i < scripts.size(); ++i) {
@@ -143,11 +145,7 @@ struct World {
                             "quant_guard_" + name + "{account=\"" + std::to_string(id) + "\"}");
     }
     net::HttpResponse command(const std::string& cmd, const std::string& scope) {
-        return http(io, tls, guard->port(),
-                    {.method = "POST",
-                     .target = "/cmd",
-                     .headers = {{"Content-Type", "application/json"}},
-                     .body = json{{"cmd", cmd}, {"scope", scope}}.dump()});
+        return test::command(io, tls, guard->port(), state_dir, cmd, scope);
     }
 };
 
@@ -527,6 +525,39 @@ TEST_F(GuardTest, ResetUnlocksAndTakesNewReference) {
     ASSERT_TRUE(w.looks(a, 5));
     EXPECT_EQ(a.positions.size(), 1u);
     EXPECT_EQ(w.metric("tripped"), "0");
+}
+
+// 本机上谁都连得到这个端口。trader 那个用户被攻破以后，要是能一直发 reset，
+// 守护就永远攒不够连续两次越线，等于被关掉
+TEST_F(GuardTest, FloodOfResetsWithoutTheTokenDoesNotHoldItBack) {
+    a.equity = {1'000, 1'000, 100};
+    a.positions = {btc(10)};
+    Config c = config();
+    c.interval = 50ms; // 比发 reset 的间隔长
+    World w(std::move(c), {&a});
+    const auto status = [&](const json& token) {
+        return post_cmd(w.io, w.tls, w.guard->port(),
+                        {{"cmd", "reset"}, {"scope", "all"}, {"token", token}})
+            .status;
+    };
+    ASSERT_TRUE(poll_until(w.io, [&] {
+        EXPECT_EQ(
+            post_cmd(w.io, w.tls, w.guard->port(), {{"cmd", "reset"}, {"scope", "all"}}).status,
+            403);
+        return a.positions.empty();
+    }));
+    const std::string right = reset_token(dir.str());
+    std::string wrong = right;
+    wrong.back() = wrong.back() == '0' ? '1' : '0';
+    for (const json& token : {json(), json(1), json(""), json(wrong), json(right + "0")})
+        EXPECT_EQ(status(token), 403) << token;
+    EXPECT_TRUE(saved().tripped);
+    using std::filesystem::perms;
+    EXPECT_EQ(std::filesystem::status(dir / "reset_token").permissions(),
+              perms::owner_read | perms::owner_write);
+    EXPECT_EQ(w.get("/state").find(right), std::string::npos);
+    EXPECT_EQ(status(right), 200);
+    EXPECT_FALSE(saved().tripped);
 }
 
 // 误触发时人最想做的就是马上止住：解锁之后，这一轮剩下的不能接着平

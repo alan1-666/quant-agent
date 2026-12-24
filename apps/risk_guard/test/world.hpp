@@ -138,6 +138,31 @@ inline net::HttpResponse http(boost::asio::io_context& io, boost::asio::ssl::con
     return out.value_or(net::HttpResponse{});
 }
 
+// 守护写在自己目录里的口令。
+inline std::string reset_token(const std::string& state_dir) {
+    const std::string line = app::read_all(state_dir + "/reset_token");
+    return line.substr(0, line.find('\n'));
+}
+
+inline net::HttpResponse post_cmd(boost::asio::io_context& io, boost::asio::ssl::context& tls,
+                                  std::uint16_t port, const json& body) {
+    return http(io, tls, port,
+                {.method = "POST",
+                 .target = "/cmd",
+                 .headers = {{"Content-Type", "application/json"}},
+                 .body = body.dump()});
+}
+
+// 和 qctl.sh 一样，reset 带上口令。
+inline net::HttpResponse command(boost::asio::io_context& io, boost::asio::ssl::context& tls,
+                                 std::uint16_t port, const std::string& state_dir,
+                                 const std::string& cmd, const std::string& scope) {
+    json body{{"cmd", cmd}, {"scope", scope}};
+    if (cmd == "reset")
+        body["token"] = reset_token(state_dir);
+    return post_cmd(io, tls, port, body);
+}
+
 // /metrics 里的一个数。没有这一行返回空串。
 inline std::string metric(const std::string& page, const std::string& name) {
     const std::size_t at = page.find("\n" + name + " ");

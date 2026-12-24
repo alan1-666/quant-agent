@@ -1,19 +1,25 @@
 #include "guard.hpp"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <exception>
 #include <filesystem>
+#include <stdexcept>
 #include <string_view>
 
 #include <boost/asio/co_spawn.hpp>
 #include <boost/asio/redirect_error.hpp>
 #include <boost/asio/steady_timer.hpp>
 #include <nlohmann/json.hpp>
+#include <openssl/crypto.h>
+#include <openssl/rand.h>
 
 #include "process.hpp"
 #include "quant/core/clock.hpp"
+#include "quant/evm/types.hpp"
 
 namespace quant::guard {
 
@@ -33,6 +39,13 @@ constexpr int kTries = 5;   // 一轮里最多平这么多次，然后回到外�
 
 std::string money(Money v) {
     return format_fixed(v, kMoneyExp);
+}
+
+std::string random_token() {
+    std::array<std::uint8_t, 16> bytes{};
+    if (::RAND_bytes(bytes.data(), static_cast<int>(bytes.size())) != 1)
+        throw std::runtime_error("取不到随机数，生成不了 reset 的口令");
+    return evm::to_hex(bytes);
 }
 
 // 协程里冒出来的异常都是没料到的：让它从 io.run 抛出去，进程退出重启，锁还在。
@@ -408,7 +421,7 @@ private:
 Guard::Guard(asio::io_context& io, asio::ssl::context& tls, Config config,
              std::vector<std::unique_ptr<Venue>> venues, Marks marks, bool dry_run)
     : io_(io), config_(std::move(config)), dry_run_(dry_run),
-      path_(config_.state_dir + "/state.json"), marks_(std::move(marks)),
+      path_(config_.state_dir + "/state.json"), marks_(std::move(marks)), token_(random_token()),
       start_ns_(core::utc_now_ns()),
       trader_(io, tls, {.host = "127.0.0.1", .port = config_.trader_port, .tls = false}) {
     for (std::size_t i = 0; i < config_.accounts.size(); ++i)
@@ -457,7 +470,10 @@ bool Guard::save() {
     if (dry_run_)
         return true;
     try {
-        app::write_atomically(path_, to_json(marks_));
+        app::write_atomically(path_, to_json(marks_)); // 锁比口令要紧，先写它
+        if (!token_saved_)
+            app::write_atomically(config_.state_dir + "/reset_token", token_ + "\n");
+        token_saved_ = true;
         if (std::exchange(save_failing_, false))
             app::log("guard", "存盘恢复了");
         return true;
@@ -482,12 +498,22 @@ std::pair<unsigned, std::string> Guard::command(const std::string& body) {
         return std::pair{status, json{{"error", why}}.dump() + "\n"};
     };
     const json j = json::parse(body, nullptr, false);
-    if (!j.is_object() || j.size() != 2 || !j.contains("cmd") || !j.contains("scope") ||
-        !j["cmd"].is_string() || !j["scope"].is_string())
+    if (!j.is_object() || !j.contains("cmd") || !j.contains("scope") || !j["cmd"].is_string() ||
+        !j["scope"].is_string())
         return refuse(400, "正文要写成 {\"cmd\":\"trip\",\"scope\":\"account:101\"}");
     const bool trip = j["cmd"] == "trip";
     if (!trip && j["cmd"] != "reset")
         return refuse(400, "cmd 只能是 trip 或 reset");
+    if (!trip) {
+        const json given = j.value("token", json());
+        const std::string token = given.is_string() ? given.get<std::string>() : "";
+        if (token.size() != token_.size() ||
+            ::CRYPTO_memcmp(token.data(), token_.data(), token_.size()) != 0)
+            return refuse(403, "reset 要带口令，在 " + config_.state_dir +
+                                   "/reset_token 里，只有 root 和守护自己读得到。什么都没做");
+    }
+    if (j.size() != (trip ? 2 : 3))
+        return refuse(400, "有不认识的字段。什么都没做");
     const std::string scope = j["scope"];
     std::vector<Account*> chosen;
     for (const auto& a : accounts_)

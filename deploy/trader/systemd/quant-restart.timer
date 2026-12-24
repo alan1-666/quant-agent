@@ -1,0 +1,10 @@
+[Unit]
+Description=每周重启一次 trader，换一份新的核心日志
+
+[Timer]
+# 1 小时、4 小时、8 小时、日线都在 00:00 UTC 收盘，所以最多等半小时，每个策略就重新给目标；也避开 00:00 的资金费结算。
+# 没有写 Persistent：机器那时候关着就算了，开机本来就是重新启动
+OnCalendar=Sun *-*-* 23:30:30 UTC
+
+[Install]
+WantedBy=timers.target

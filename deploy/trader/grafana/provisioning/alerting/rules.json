@@ -42,7 +42,7 @@
           "noDataState": "OK",
           "execErrState": "KeepLast",
           "labels": {"from": "trader", "severity": "ticket"},
-          "annotations": {"summary": "trader 在最近 10 分钟里重新启动过。", "action": "刚部署过就不用管。不是的话看 journalctl -u quant-trader，找上一次最后几行：队列满、时钟回拨、看门狗超时都会写原因。再用 qctl.sh status 确认持仓和熔断和之前一样。"},
+          "annotations": {"summary": "trader 在最近 10 分钟里重新启动过。", "action": "刚部署过、或者是每周日 23:30 UTC 的定时重启，就不用管。不是的话看 journalctl -u quant-trader，找上一次最后几行：队列满、时钟回拨、看门狗超时都会写原因。再用 qctl.sh status 确认持仓和熔断和之前一样。"},
           "data": [
             {
               "refId": "A",
@@ -317,7 +317,7 @@
           "noDataState": "OK",
           "execErrState": "KeepLast",
           "labels": {"from": "trader", "severity": "page"},
-          "annotations": {"summary": "账户 {{ $labels.account }} 的品种 {{ $labels.instrument }}，本地记的和交易所报的不一样，超过一分钟。确认以后账户会自动停机。", "action": "先想是不是有人在交易所网页上手动动过这个账户。到网页上核对持仓和成交。差额查清以后 resume，它会按交易所的实际持仓接管。"},
+          "annotations": {"summary": "账户 {{ $labels.account }} 的品种 {{ $labels.instrument }}，本地记的和交易所报的不一样，超过一分钟。确认以后账户会自动停机。", "action": "先想是不是有人在交易所网页上手动动过这个账户。到网页上核对持仓和成交。差额查清、交易所那边是对的，就在交易机上 systemctl restart quant-trader，它会按交易所的实际持仓接管，接管完再 resume。不重启直接 resume，会马上又锁上。"},
           "data": [
             {
               "refId": "A",
@@ -488,11 +488,11 @@
           "uid": "waiting-target",
           "title": "策略一直没有给目标",
           "condition": "B",
-          "for": "3h",
+          "for": "25h",
           "noDataState": "OK",
           "execErrState": "KeepLast",
           "labels": {"from": "trader", "severity": "ticket"},
-          "annotations": {"summary": "账户 {{ $labels.account }}（策略 {{ $labels.strategy }}）启动 3 小时了还没给过目标，只许减仓。", "action": "只在变化时才输出的策略会这样，等它下一次开口。应该每小时都有输出的，看 journalctl 里有没有 short_history。"},
+          "annotations": {"summary": "账户 {{ $labels.account }}（策略 {{ $labels.strategy }}）启动一天多了还没给过目标，只许减仓。", "action": "日线策略最晚一天就该开口，所以已经不是在等收盘了。每周才换仓的、只在变化时才输出的会这样，等它下一次开口。别的看 journalctl 里有没有 short_history，或者策略自己还在攒天数（history_minutes 不够长）。"},
           "data": [
             {
               "refId": "A",
@@ -761,7 +761,7 @@
           "noDataState": "OK",
           "execErrState": "KeepLast",
           "labels": {"from": "trader", "severity": "ticket"},
-          "annotations": {"summary": "{{ $labels.venue }} 有账户没有死人开关（Hyperliquid 要成交额够了才给开），所以不挂限价单，只发吃单。", "action": "知道就行。成交额够了以后会自己开上，这条随之解除。"},
+          "annotations": {"summary": "{{ $labels.venue }} 有账户没有死人开关（Hyperliquid 要成交额够了才给开），配置允许这样也挂限价单。这时程序要是断线，挂着的单不会被自动撤掉。", "action": "知道就行，每 10 分钟自己再试一次，成交额够了就开上，这条随之解除。不想冒这个险，就去掉 allow_without_dead_man，那样只发吃单。"},
           "data": [
             {
               "refId": "A",
@@ -842,7 +842,7 @@
           "labels": {"from": "trader", "severity": "ticket"},
           "annotations": {
             "summary": "{{ $labels.scope }} 最近 10 分钟有 {{ $labels.kind }}。",
-            "action": "详情在 journalctl -u quant-trader 里搜这个名字。trapped 策略崩了；rejected 签名、哈希或清单不对，没有加载；orphan_account 停机期间策略被删，正在平掉；leftover_position 剩下的零头平不掉；funding_missed 停机时错过了资金费；funding_late、bar_* 行情晚到或缺了；short_history 历史不够长就开跑了。"
+            "action": "详情在 journalctl -u quant-trader 里搜这个名字。原因写在那一行的 why 里。trapped 策略崩了，或者一次跑得太久；rejected 没有加载：签名、哈希、清单不对，或者配置里的 instruments、history_minutes 不够它用；orphan_account 停机期间策略被删，正在平掉；leftover_position 剩下的零头平不掉；funding_missed 停机时错过了资金费；funding_late、bar_* 行情晚到或缺了；short_history 补回来的历史缺了一段，不够它预热：攒够之前策略不会被调用，账户一直只许减仓，手里的仓位没有策略管。"
           },
           "data": [
             {
@@ -978,7 +978,7 @@
           "noDataState": "OK",
           "execErrState": "KeepLast",
           "labels": {"from": "trader", "severity": "page"},
-          "annotations": {"summary": "账户 {{ $labels.account }} 越线了。守护进程已经撤单、平仓、叫停 trader，并且锁住。", "action": "先看 quant_guard_open_positions 是不是 0：是，钱已经安全，慢慢查；不是，看下一条告警。qctl.sh status 有触发原因。查清以后先 qctl.sh reset --scope account:{{ $labels.account }}，再 qctl.sh resume --scope account:{{ $labels.account }}。"},
+          "annotations": {"summary": "账户 {{ $labels.account }} 越线了。守护进程已经撤单、平仓、叫停 trader，并且锁住。", "action": "先看 quant_guard_open_positions 是不是 0：是，钱已经安全，慢慢查；不是，看下一条告警。qctl.sh status 有触发原因。查清以后按顺序三步：qctl.sh reset --scope account:{{ $labels.account }}；在交易机上 systemctl restart quant-trader，等它接管完（守护进程平过仓，trader 记的还是原来的持仓，不重启就放不开）；qctl.sh resume --scope account:{{ $labels.account }}。"},
           "data": [
             {
               "refId": "A",
@@ -1185,7 +1185,7 @@
           "noDataState": "OK",
           "execErrState": "KeepLast",
           "labels": {"from": "trader", "severity": "ticket"},
-          "annotations": {"summary": "{{ $labels.name }} 最近 10 分钟大部分时间是失败的。", "action": "journalctl -u {{ $labels.name }} -n 20。pull、ship 失败多半是数据库隧道断了：交易照常，新策略和降级要等它恢复才会到，成交先留在本地，之后会补上。ship 说有半行：是写到一半断电留下的，把那个文件最后半行删掉。cleanup 失败是删完空间还是不够：日志里写了当前这份核心日志占多少，占得多就挑个合适的时候重启 quant-trader。"},
+          "annotations": {"summary": "{{ $labels.name }} 最近 10 分钟大部分时间是失败的。", "action": "journalctl -u {{ $labels.name }} -n 20。pull、ship 失败多半是数据库隧道断了：交易照常，新策略和降级要等它恢复才会到，成交先留在本地，之后会补上。ship 说有半行：是写到一半断电留下的，把那个文件最后半行删掉。restart（每周定时重启）失败是 trader 没起来，看它自己的日志。cleanup 失败是删完空间还是不够：日志里写了当前这份核心日志占多少，占得多就挑个合适的时候重启 quant-trader，不等每周日那次。"},
           "data": [
             {
               "refId": "A",

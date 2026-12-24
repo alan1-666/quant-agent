@@ -4,8 +4,10 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
@@ -63,7 +65,8 @@ def test_the_two_programs_follow_the_convention(name, user, port):
 @pytest.mark.parametrize("path", SERVICES, ids=lambda p: p.name)
 def test_every_service_is_locked_down(path):
     u = unit(path)
-    assert u["User"] in (["quant-trader"], ["quant-guard"])
+    # 只有重启 trader 的那个非得是 root，它只跑两条写死的命令
+    assert u["User"] in ([["root"]] if path.stem == "quant-restart" else [["quant-trader"], ["quant-guard"]])  # fmt: skip
     assert u["ProtectSystem"] == ["strict"]
     assert u["NoNewPrivileges"] == u["ProtectHome"] == u["PrivateTmp"] == ["yes"]
     setup = (HERE / "setup.sh").read_text()
@@ -93,6 +96,26 @@ def test_timed_jobs(name):
         assert (u["PrivateNetwork"] if name == "cleanup" else u["IPAddressDeny"]) == ["yes" if name == "cleanup" else "any"]  # fmt: skip
 
 
+def test_weekly_restart_stays_out_of_the_way(tmp_path):
+    """撞上部署、trader 正好存不了盘、问不到它：都不重启。"""
+    u, t = unit(SYSTEMD / "quant-restart.service"), unit(SYSTEMD / "quant-restart.timer")
+    [lock] = re.findall(r"^log=(\S+)$", (HERE / "activate.sh").read_text(), re.M)
+    assert u["ExecStart"] == [f"/usr/bin/flock -n -E 0 {lock} /usr/bin/systemctl try-restart quant-trader.service"]  # fmt: skip
+    assert "flock -n 9" in (HERE / "activate.sh").read_text() and 'exec 9>>"$log"' in (HERE / "activate.sh").read_text()  # fmt: skip
+    # 所有周期的 K 线都在 00:00 UTC 收，提前半小时
+    assert (t["OnCalendar"], "Persistent" in t) == (["Sun *-*-* 23:30:30 UTC"], False)
+    (tmp_path / "curl").write_text(f'#!/bin/bash\necho "$*" > {tmp_path}/args\ncat {tmp_path}/page\n')  # fmt: skip
+    (tmp_path / "curl").chmod(0o755)
+    ok = lambda: subprocess.run(shlex.split(u["ExecCondition"][0]), env=os.environ | {"PATH": f"{tmp_path}:/usr/bin:/bin"}, capture_output=True).returncode  # noqa: E731  # fmt: skip
+    assert ok() == 1  # 没有应答
+    name = "quant_trader_state_save_failing"
+    assert f'one("{name}"' in (REPO / "apps/trader/admin.cpp").read_text()
+    for value, code in (("0", 0), ("1", 1)):
+        (tmp_path / "page").write_text(f"# TYPE {name} gauge\n{name} {value}\nquant_trader_x 0\n")
+        assert ok() == code
+    assert "http://127.0.0.1:8088/metrics" in (tmp_path / "args").read_text()
+
+
 def test_events_file_is_where_node_exporter_looks():
     [*_, url, out] = unit(SYSTEMD / "quant-events.service")["ExecStart"][0].split()
     assert url == "http://127.0.0.1:8088/state"
@@ -120,8 +143,26 @@ def test_example_config_uses_the_agreed_paths():
     assert c.keys() == json.loads((REPO / "config/trader.example.json").read_text()).keys()
     assert {c[f"{d}_dir"] for d in ("strategies", "state", "record", "results")} == {f"/var/lib/quant/{d}" for d in ("strategies", "state", "record", "results")}  # fmt: skip
     assert c["admin_port"] == 8088 and all(a["mode"] == "paper" for a in c["accounts"])
+    # 策略自己在 on_bar 里攒的天数不算在声明的预热里。现有的里面 trend-cool 要得最多，满 176 天才有第一笔成交
+    assert c["history_minutes"] >= 176 * 1440
+    ref = json.loads((REPO / "config/trader.refdata.example.json").read_text())["instruments"]
+    for v in c["venues"]:
+        assert v["instruments"] and set(v["instruments"]) <= {i["id"] for i in ref if i["venue"] == v["name"]}  # fmt: skip
     # 清理要赶在 trader 自己停录制之前动手
     assert cleanup.MIN_FREE > c["min_free_gb"] * 2**30
+
+
+def test_the_real_trader_accepts_the_example(tmp_path):
+    """场所和账户里面的字段，trader 加了、去掉了，上面都看不出来，照样例写的配置要到交易机上才被拒绝。"""
+    if not TRADER.exists():
+        pytest.skip("先编好 build/release")
+    if "paper_cash" in (REPO / "config/trader.example.json").read_text():
+        pytest.skip("等 trader 那一路合进来：样例是照它写的，现在编的这个还不认识。合完删掉这两行")
+    text = (HERE / "trader.example.json").read_text().replace("/var/lib/quant", str(tmp_path))
+    text = text.replace("/etc/quant/refdata.json", str(REPO / "config/trader.refdata.example.json"))
+    (tmp_path / "trader.json").write_text(text)
+    r = subprocess.run([TRADER, "--config", tmp_path / "trader.json", "--check"], capture_output=True, text=True)  # fmt: skip
+    assert r.returncode == 0 and "账户 101：binance_um，模拟" in r.stdout, r.stderr
 
 
 # ---- 清理 ----
@@ -145,14 +186,13 @@ def test_cleanup_keeps_what_it_must(tmp_path):
         put(tmp_path / "record/binance_um/market-new.rec", 13),
         put(tmp_path / "state/state.json", 400), put(tmp_path / "state/paper-101.json", 400), put(tmp_path / "state/loaded.json", 400),
         put(tmp_path / "journal/301.log", 400), put(tmp_path / "strategies/strategies.d/3/strategy.wasm", 400),
-        put(tmp_path / "state/inputs/3-new.log", 1),
-        # 第二旧的一次启动：有一个文件还新，三个都留
-        put(tmp_path / "state/core-200.rec", 40), put(tmp_path / "state/core-200.out", 5),
+        # 第二旧的一次启动：有一个文件还新，全都留
+        put(tmp_path / "state/core-200.rec", 40), put(tmp_path / "state/core-200.out", 5), put(tmp_path / "state/inputs/3-0a-200.log", 40),
         # 最后一次启动，跑了一年
-        put(tmp_path / "state/core-1000.rec", 365), put(tmp_path / "state/core-1000.out", 365),
+        put(tmp_path / "state/core-1000.rec", 365), put(tmp_path / "state/core-1000.out", 365), put(tmp_path / "state/inputs/3-0a-1000.log", 365),
     ]  # fmt: skip
     gone = [
-        put(tmp_path / "record/binance_um/market-old.rec", 15), put(tmp_path / "state/inputs/3-old.log", 31),
+        put(tmp_path / "record/binance_um/market-old.rec", 15), put(tmp_path / "state/inputs/3-0a-999.log", 31),
         put(tmp_path / "state/core-999.rec", 31), put(tmp_path / "state/core-999.accounts.jsonl", 31), put(tmp_path / "state/core-999.out", 31),
     ]  # fmt: skip
     assert cleanup.cleanup(tmp_path, NOW, free=lambda _: 2 * cleanup.MIN_FREE) is None
@@ -188,20 +228,35 @@ def test_cleanup_makes_room_oldest_first_and_says_when_it_cannot(tmp_path, capsy
 
 
 def test_cleanup_gives_up_old_core_logs_too(tmp_path):
-    """核心日志和录制长得一样快。只删录制的话，录制删光了，盘还是会被它写满。"""
+    """核心日志和录制长得一样快，策略输入日志每次启动又多一份。只删录制的话，录制删光了，盘还是会被它们写满。"""
 
     def boot(start: int, age: float) -> list[Path]:
-        return [put(tmp_path / f"state/core-{start}.{x}", age, 100) for x in ("rec", "out", "accounts.jsonl")]  # fmt: skip
+        return [put(tmp_path / f"state/{x}", age, 75) for x in (f"core-{start}.rec", f"core-{start}.out", f"core-{start}.accounts.jsonl", f"inputs/3-0a-{start}.log")]  # fmt: skip
 
     first, second, running = boot(100, 9), boot(200, 0.01), boot(300, 0)
     record = put(tmp_path / "record/v/a.rec", 5, 100)
     kept = lambda: [p for p in (*first, record, *second, *running) if p.exists()]  # noqa: E731
     used = lambda: sum(p.stat().st_size for p in kept())  # noqa: E731
-    # 差一点够：只删最旧的那次启动，三个文件一起
+    # 差一点够：只删最旧的那次启动，几个文件一起
     assert cleanup.cleanup(tmp_path, NOW, free=lambda _: cleanup.MIN_FREE + 750 - used()) is None
     assert kept() == [record, *second, *running]
     why = cleanup.cleanup(tmp_path, NOW, free=lambda _: 0)
     assert kept() == running and "重启 quant-trader" in why
+
+
+def test_cleanup_knows_the_names_the_real_trader_uses(tmp_path):
+    """文件名是 trader 起的。它改了名、清理没跟上，不会报错，只是再也不删，一直攒到盘满。"""
+    if not TRADER.exists():
+        pytest.skip("先编好 build/release")
+    with Trader(tmp_path) as t:
+        t.deploy(3)
+        t.start().recovered()
+        t.stop()
+        t.start().recovered()
+        cleanup.cleanup(tmp_path, time.time(), free=lambda _: 0)
+    state = tmp_path / "state"  # 只剩最后一次启动的：核心日志三个文件，3 号策略的输入日志一个
+    left = [*state.glob("core-*"), *(state / "inputs").iterdir()]
+    assert sorted(p.name.split("-")[0] for p in left) == ["3", "core", "core", "core"]
 
 
 # ---- 事件 ----
@@ -244,6 +299,33 @@ def test_live_accounts_must_be_guarded(tmp_path, trader, guard, ok, said):
     assert (r.returncode == 0) == ok and r.stdout == said
 
 
+OTHER = "0x" + "Ab" * 20
+MISMATCHES = {
+    "nothing": lambda t, g: None,  # 两份样例自己要对得上
+    "case": lambda t, g: (t["accounts"][1]["gateway"].update(master=OTHER.lower()), g["accounts"][1]["gateway"].update(master=OTHER)),
+    "venue": lambda t, g: g["accounts"][0].update(venue="hyperliquid"),
+    "network": lambda t, g: g["accounts"][1]["options"].update(network="testnet"),
+    "master": lambda t, g: g["accounts"][1]["gateway"].update(master=OTHER),
+    "sub_account": lambda t, g: t["accounts"][1]["gateway"].update(sub_account=OTHER),
+    "sub_account的另一边": lambda t, g: g["accounts"][1]["gateway"].update(sub_account=OTHER),
+    "trader_port": lambda t, g: g.update(trader_port=8087),
+}  # fmt: skip
+
+
+@pytest.mark.parametrize("what", MISMATCHES, ids=[f"case{i}" for i in range(len(MISMATCHES))])
+def test_the_guard_must_watch_the_very_same_account(tmp_path, what):
+    """账户号一样，看的却是另一个账户：守护进程不会报错，只会一直看着一个空账户。"""
+    trader, guard = (json.loads((REPO / f"config/{f}.example.json").read_text()) for f in ("trader.live", "guard"))  # fmt: skip
+    MISMATCHES[what](trader, guard)
+    (tmp_path / "trader.json").write_text(json.dumps(trader))
+    (tmp_path / "guard.json").write_text(json.dumps(guard))
+    r = subprocess.run(["python3", HERE / "guarded.py", tmp_path], capture_output=True, text=True)
+    if what in ("nothing", "case"):
+        assert (r.returncode, r.stdout) == (0, "yes\n"), r.stderr
+    else:
+        assert r.returncode == 1 and r.stdout == "" and what.removesuffix("的另一边") in r.stderr
+
+
 # ---- 换完以后，账户真的接管了吗 ----
 
 
@@ -261,7 +343,9 @@ def test_ready_means_the_real_trader_has_taken_over(tmp_path):
         t.stop()
         t.start()
         until("都接管完", lambda: not check(), 30)
-        assert {a["account_id"]: a["phase"] for a in t.state()["accounts"]} == {101: "waiting_target", 102: "waiting_target"}  # fmt: skip
+        # 不能写成一定在「等第一个目标」：起来以后刚好跨过一个整分钟，策略就已经给了
+        phase = {a["account_id"]: a["phase"] for a in t.state()["accounts"]}
+        assert phase.keys() == {101, 102} and "reconciling" not in phase.values()
         assert "不是刚换上的" in ready.trader(t.http("metrics"), config, "别的程序")
         # 名单里有、它却没有接的
         path = tmp_path / "state/loaded.json"
@@ -293,6 +377,8 @@ def test_ready_wants_the_guard_to_have_seen_every_account():
     assert "[201]" in ready.guard(fresh + equity % 101, config)
     assert ready.guard(fresh + equity % 101 + equity % 201, config) == ""
     assert "[201]" in ready.guard(ok % (101, 1) + ok % (201, 0) + equity % 101 + equity % 201, config)  # fmt: skip
+    empty = (equity % 201).replace("9000.5", "0.00000000")  # 看的是一个空账户
+    assert "[201]" in ready.guard(fresh + equity % 101 + empty, config)
 
 
 # ---- deploy.sh 和 activate.sh：假的 ssh 在一个临时目录里真的执行那些命令 ----
@@ -308,8 +394,8 @@ for f in "$ROOT"/opt/quant/releases/*/app/deploy/trader/activate.sh; do
 done""",
     "gh": """
 case "$2" in
-    list) echo "77 $BUILT" ;;
-    download) for p in trader risk_guard; do printf '#!/bin/bash\\necho "%s $*" >> $LOG\\n[ "$CHECK" != %s ]\\n# %s\\n' $p $p "$RANDOM" > "${!#}/$p"; done ;;
+    list) [[ "$*" = *"--event push "* ]] && echo "77 $BUILT"; [[ "$*" != *"--event workflow_dispatch "* || -z "$MANUAL" ]] || echo "$MANUAL $BUILT" ;;
+    download) [ "$3" -gt "${EXPIRED:-0}" ] || exit 1; for p in trader risk_guard; do printf '#!/bin/bash\\necho "%s $*" >> $LOG\\n[ "$CHECK" != %s ]\\n# %s\\n' $p $p "$RANDOM" > "${!#}/$p"; done ;;
 esac""",
     "uv": "printf 'numpy==2 \\\\\\n    --hash=sha256:a\\npsycopg==3.3.10 \\\\\\n    --hash=sha256:b\\npsycopg-binary==3.3.10 ; x \\\\\\n    --hash=sha256:c\\nwebsockets==1\\n'",
     # python3 -m venv 不真的建
@@ -586,6 +672,16 @@ def test_deploy_only_ships_what_ci_built(machine):
     r, log = machine.deploy()
     assert r.returncode == 1 and "没有找到" in r.stderr
     assert "gh run download" not in log and machine.link("current") == ""
+
+
+def test_expired_binaries_can_be_rebuilt_by_hand(machine):
+    """C++ 90 天没改，那次推送编的产物就没了。手动重跑一次，取新的那份。"""
+    r, log = machine.deploy(EXPIRED="77")
+    assert r.returncode == 1 and "gh workflow run cpp.yml --ref main" in r.stderr
+    assert "ssh -- trade" in log and machine.link("current") == ""
+    r, log = machine.deploy(EXPIRED="77", MANUAL="1234")
+    assert r.returncode == 0, r.stderr
+    assert "gh run download 1234 " in log and machine.link("current") == machine.head
 
 
 @pytest.mark.parametrize("args", [[], ["-oProxyCommand=x"], ["a b"], ["trade", "--force"]])

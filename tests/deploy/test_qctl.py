@@ -4,6 +4,7 @@ import json
 import os
 import pty
 import re
+import shutil
 import subprocess
 import threading
 import time
@@ -64,7 +65,9 @@ def trader(tmp_path_factory):
 
 
 @pytest.fixture
-def qctl(guard, tmp_path):
+def qctl(guard, tmp_path, monkeypatch):
+    (tmp_path / "reset_token").write_text("0xc0de\n")
+    monkeypatch.setenv("QCTL_RESET_TOKEN", str(tmp_path / "reset_token"))
     env = os.environ | {"QCTL_GUARD_PORT": str(guard.server_port), "QCTL_TRADER_PORT": "1"}
 
     def run(*args: str, **more: str):
@@ -129,6 +132,16 @@ def test_resume_waits_before_it_looks(qctl, guard, monkeypatch):
     assert r.returncode == 1 and "--scope account:101" in r.stderr
 
 
+def test_resume_says_to_restart_when_the_positions_disagree(qctl, guard, monkeypatch):
+    """守护进程平过仓以后，本地记的还是原来的持仓，光 resume 永远放不开。"""
+    monkeypatch.setitem(ACCOUNT, "strategy_id", 3)
+    for reason in ("reconcile_diff", "manual"):
+        guard.circuits = lambda reason=reason: [{"scope": "account:101", "latched": "halted", "reason": reason}]  # fmt: skip
+        r = qctl("resume", "--scope", "account:101", "--yes", QCTL_TRADER_PORT=str(guard.server_port))  # fmt: skip
+        assert r.returncode == 1 and reason in r.stderr
+        assert ("systemctl restart quant-trader" in r.stderr) == (reason == "reconcile_diff")
+
+
 def test_a_refused_command_is_a_failure(qctl, trader, guard):
     r = qctl("halt", "--scope", "strategy:99", QCTL_TRADER_PORT=str(trader.port))
     assert r.returncode == 1 and "什么都没做" in r.stderr
@@ -138,13 +151,30 @@ def test_a_refused_command_is_a_failure(qctl, trader, guard):
     assert r.returncode == 1 and "没有应答" in r.stderr
 
 
-def test_guard_commands_go_to_the_guard(qctl, guard):
-    assert qctl("trip", "--scope", "account:101", "--yes").returncode == 0
-    assert qctl("reset", "--scope", "all", "--yes").returncode == 0
+def test_guard_commands_go_to_the_guard(qctl, guard, tmp_path):
+    curl = tmp_path / "curl"  # 照样执行，顺便记下参数：那是别的用户用 ps 看得到的
+    curl.write_text(
+        f'#!/bin/bash\necho "$*" >> {tmp_path}/args\nexec {shutil.which("curl")} "$@"\n'
+    )
+    curl.chmod(0o755)
+    path = f"{tmp_path}:{os.environ['PATH']}"
+    said = [qctl(cmd, "--scope", scope, "--yes", PATH=path) for cmd, scope in (("trip", "account:101"), ("reset", "all"))]  # fmt: skip
+    assert [r.returncode for r in said] == [0, 0], said
     assert guard.got == [
         ("/cmd", "application/json", '{"cmd":"trip","scope":"account:101"}'),
-        ("/cmd", "application/json", '{"cmd":"reset","scope":"all"}'),
+        ("/cmd", "application/json", '{"cmd":"reset","scope":"all","token":"0xc0de"}'),
     ]
+    assert "c0de" not in (tmp_path / "args").read_text() + "".join(r.stdout + r.stderr for r in said)  # fmt: skip
+
+
+def test_reset_without_the_token_sends_nothing(qctl, guard, tmp_path):
+    # 平时读的，就是守护进程写的那个文件
+    state = json.loads((QCTL.parents[1] / "config/guard.example.json").read_text())["state_dir"]
+    assert f"{state}/reset_token" in QCTL.read_text()
+    assert '"/reset_token"' in (QCTL.parents[1] / "apps/risk_guard/guard.cpp").read_text()
+    (tmp_path / "reset_token").unlink()
+    r = qctl("reset", "--scope", "all", "--yes")
+    assert r.returncode == 1 and "root" in r.stderr and guard.got == []
 
 
 def test_status_is_readable_and_survives_one_side_being_down(qctl, trader):

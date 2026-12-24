@@ -55,7 +55,7 @@ case " $* " in *" collect "*)
       set -e
       cp /opt/quant-build/src/deploy/quant-*.service /opt/quant-build/src/deploy/quant-*.timer /etc/systemd/system/
       systemctl daemon-reload
-      systemctl enable -q --now quant-hl-record.timer quant-chain-index.timer   # poly 的单元 12-18 起停用，只拷不启
+      systemctl enable -q --now quant-hl-record.timer quant-chain-index.timer
     ' ;;
 esac
 [ -z "$extra" ] || ssh "$host" "/opt/quant-build/src/deploy/research/install.sh$extra"

@@ -27,6 +27,7 @@
 | 重启整台机器 | `reboot` | 先对时再起守护进程和 trader，全部自己恢复 | 没做 |
 | 新版本起不来 | 模拟盘时，在一个分支上把 `quant-trader.service` 的 `ExecStart` 改错，部署 | 自动退回：程序、单元都是旧的，trader 重新接管，持仓不变；`/var/log/quant-activate.log` 里有原因 | 脚本流程在本机用假命令走过；真机没做 |
 | 换到一半断线 | 部署时一看到「换程序」就断掉自己电脑的网 | 交易机上接着做完。连上以后看 `/var/log/quant-activate.log`，最后一行是「换好了」或者「已经退回」 | 同上 |
+| 每周重启 | 有持仓时 `systemctl start quant-restart`；再在部署「换程序」的时候跑一次 | 换了一份新的 `core-*`，持仓不变，一条不响铃的「trader 重启了」；撞上部署的那次什么都不做，也不算失败 | 本机只验了检查那一步；真机没做 |
 | 换版本、回滚 | 有持仓时 `deploy.sh`，再 `--rollback` | 先重启守护、后重启 trader；持仓不变，没有多出成交 | 脚本流程在本机用假命令走过；真机没做 |
 
 ## 网络和交易所
@@ -74,7 +75,7 @@ iptables -I OUTPUT -m owner --uid-owner quant-trader ! -o lo -j DROP
 | 守护进程：当日亏损 | 全部平掉并锁住 | `guard.json` 里 `day_loss` 调到 `0.0001` | 没做 |
 | 守护进程：市值超限 | 同上 | `max_exposure` 调到比持仓小 | 没做 |
 | 守护进程：白名单外的持仓 | 同上 | 在网页上手动开一个不在 `symbols` 里的品种 | 没做 |
-| 守护进程：人工触发 | 同上 | `qctl.sh trip --scope account:<号>` | 没做 |
+| 守护进程：人工触发 | 同上。放开要三步：`qctl.sh reset`，重启 quant-trader 等它接管完，`qctl.sh resume`。跳过重启直接 `resume`，应该又锁上，`qctl.sh` 会说原因是持仓对不上 | `qctl.sh trip --scope account:<号>` | 没做 |
 
 ## 链上三类
 

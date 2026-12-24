@@ -6,8 +6,8 @@
 每一条盘口两边各记一份。所以空间不够时，两块一起从最旧的删起。
 
   record/   行情录制：留 14 天。空间不够时提前删，最近两小时的不动，可能正在写
-  state/    核心线程的日志、策略输入日志：留 30 天。空间不够时，以前各次启动的核心日志提前删。
-            最后一次启动的不动，不管多旧、多大：正在写。它不滚动，重启 trader 以后才轮得到它
+  state/    核心线程的日志、策略输入日志：留 30 天。空间不够时，以前各次启动的提前删。
+            最后一次启动的不动，不管多旧、多大：正在写。它不滚动，重启 trader 以后才轮得到它（quant-restart.timer 每周重启一次）
   results/  成交、权益、事件：留 30 天。没有全部进库的不删，最新的一个不删
 
 state.json、模拟账户、链上流水（journal/）不在这里面，一个字节都不碰。
@@ -32,11 +32,12 @@ def expired(files: list[Path], days: int, now: float) -> list[Path]:
 
 
 def boots(state: Path) -> list[list[Path]]:
-    """核心日志，一次启动一组，按先后排。一组有三个文件，缺一个就重放不了，所以总是一起删。"""
+    """一次启动一组，按先后排：核心日志的三个文件，和每个策略的输入日志。总是一起删：核心日志缺一个就重放不了；
+    输入日志每次启动都把几百天的预热重新记一遍，只删核心日志的话，盘会被它慢慢占满。"""
     out: dict[int, list[Path]] = {}
-    for f in state.glob("core-*"):
-        if m := re.fullmatch(r"core-(\d+)\.(rec|out|accounts\.jsonl)", f.name):
-            out.setdefault(int(m[1]), []).append(f)
+    for f in [*state.glob("core-*"), *state.glob("inputs/*.log")]:
+        if m := re.fullmatch(r"(?:core-(\d+)\.(?:rec|out|accounts\.jsonl)|.+-(\d+)\.log)", f.name):
+            out.setdefault(int(m[1] or m[2]), []).append(f)
     return [out[boot] for boot in sorted(out)]
 
 
@@ -63,8 +64,7 @@ def cleanup(root: Path, now: float, free=lambda p: shutil.disk_usage(p).free) ->
     state = root / "state"
     *ended, current = boots(state) or [[]]
     record = [[f] for f in (root / "record").glob("*/*.rec")]
-    old = expired([*state.glob("inputs/*.log")], LOG_DAYS, now) + old_results(root / "results", now)  # fmt: skip
-    gone = [[f] for f in old]
+    gone = [[f] for f in old_results(root / "results", now)]
     gone += [g for g in record if newest(g) < now - RECORD_DAYS * DAY]
     gone += [g for g in ended if newest(g) < now - LOG_DAYS * DAY]
     early = [g for g in record if g not in gone and newest(g) < now - 7200]
@@ -88,7 +88,7 @@ def cleanup(root: Path, now: float, free=lambda p: shutil.disk_usage(p).free) ->
     if free(root) < MIN_FREE:
         busy = sum(f.stat().st_size for f in current) / 2**30
         return (
-            f"能删的都删了，只剩 {free(root) / 2**30:.1f} GB。最后一次启动的核心日志占 {busy:.1f} GB，正在写，不能删："
+            f"能删的都删了，只剩 {free(root) / 2**30:.1f} GB。最后一次启动的日志占 {busy:.1f} GB，正在写，不能删："
             "要腾出它，挑个合适的时候重启 quant-trader，下一次清理就会删。别的看 du -xh / | sort -h | tail -30"
         )  # fmt: skip
     return None

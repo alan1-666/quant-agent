@@ -6,7 +6,7 @@
   "results_dir": "/var/lib/quant/results",
   "public_keys": [],
   "admin_port": 8088,
-  "history_minutes": 20160,
+  "history_minutes": 288000,
   "bar_wait_seconds": 10,
   "tick_ms": 100,
   "min_free_gb": 10,
@@ -14,14 +14,13 @@
   "idle_strategy": "backoff",
   "cpu": {"core": -1, "strategy": -1, "recorder": -1, "admin": -1},
   "venues": [
-    {"name": "binance_um", "gateway": "binance", "options": {"network": "mainnet"}, "cpu": -1}
+    {"name": "binance_um", "gateway": "binance", "instruments": [1, 2], "options": {"network": "mainnet"}, "cpu": -1}
   ],
   "accounts": [
     {
       "account_id": 101,
       "venue": "binance_um",
       "mode": "paper",
-      "paper_cash": "10000",
       "algo": "passive_then_cross",
       "rebalance_bp": 50,
       "price_band": "0.05",

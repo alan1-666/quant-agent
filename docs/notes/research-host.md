@@ -4,22 +4,10 @@
 
 ## 机器
 
-- 2 核、内存 7 GB、硬盘 96 GB，Ubuntu 24.04，归属马来西亚。Polymarket 的地区检测接口返回不拦。
+- 2 核、内存 7 GB、硬盘 96 GB，Ubuntu 24.04。
 - 这台机器还有别的用途，所以**只放不执行模型生成代码的东西**：采集、订单簿重建、机会计算、Postgres、看板。模型写的策略的编译和运行、OpenEvolve、agent 放到另一台机器上。
 
 ## 2026-12-18 初始化
-
-**停掉的旧服务**（只停止并取消开机自启，数据和配置都没删）：
-
-| 服务 | 怎么停的 | 恢复方法 |
-|---|---|---|
-| mcp-gateway 的 6 个容器 | `docker stop` | `docker start` 对应容器 |
-| mcp-gateway-sport-link（它的隧道） | `systemctl disable --now` | `systemctl enable --now` |
-| nginx（只挂了 mcp-gateway 一个站点） | 同上 | 同上 |
-| sing-box | 同上 | 同上 |
-| openclaw-gateway（root 的用户级服务） | `systemctl --user disable --now` | `systemctl --user enable --now` |
-
-没让停、所以没动的：8000 端口的订阅文件服务（feixing-sub）、pm2 管的两个 node 进程（4517、4518 端口）。
 
 **新装的**
 
@@ -35,19 +23,9 @@
 | `quant-poly-markets.timer` | 每小时触发一次 `quant-poly-markets.service`，拉全部未关闭盘口 |
 | `quant-poly-feed.service` | 订单簿推送、重建、对账、机会计算，常驻，挂了 10 秒后自动拉起 |
 
-两个服务都以 `quant` 身份运行，系统目录只读，看不到 `/home`。门槛目前是 20,000 美元，写在服务文件的环境变量里。
+两个服务都以 `quant` 身份运行，系统目录只读，看不到 `/home`。门槛是 20,000 美元，写在服务文件的环境变量里。两个都在当天停了，见下面。
 
-## 常用命令
-
-```bash
-ssh <别名> 'journalctl -u quant-poly-feed -n 20 -o cat'
-```
-
-```bash
-ssh <别名> 'cd /opt/quant/app && sudo -u quant env QUANT_DATABASE_URL=postgresql:///quant /opt/quant/venv/bin/python -m research.poly.collect check'
-```
-
-## 实测
+## Polymarket 采集的实测
 
 2026-12-18，门槛 20,000 美元，刚部署完的前 6 分钟：
 
@@ -64,8 +42,7 @@ ssh <别名> 'cd /opt/quant/app && sudo -u quant env QUANT_DATABASE_URL=postgres
 | 机会 | 0 | 0 |
 
 - 本机那个「连接被直接掐断」的问题，在研究机上没有出现，基本可以确定是本地代理造成的。观察时间只有 6 分钟，还要看更长时间。
-- **流量比预想的大**：一个月约 5 TB。要对照机器套餐的月流量上限；超了就提高门槛，或者只订属于互斥选项事件的代币（现在 6,383 个代币里只有一部分进了组合）。
-- 还没做：中断 10 分钟告警、看板、连续 24 小时验收。
+- **流量比预想的大**：一个月约 5 TB。
 
 同一天晚些时候改成「只订组合用到的代币」，门槛降到 1,000 美元：订阅 6,757 个代币、599 个组合；每秒增量约 3,400 条，CPU 约占一个核的 35%，内存 187 MB，入流量约每秒 2.7 MB（一天约 230 GB）。零断线、零跳号，对账零不一致。流量没有降下来，因为多选项的大事件本身就很活跃。
 
@@ -73,7 +50,13 @@ ssh <别名> 'cd /opt/quant/app && sudo -u quant env QUANT_DATABASE_URL=postgres
 
 ## 2026-12-18 停掉 Polymarket 采集
 
-项目收窄到只做币安永续。`quant-poly-feed.service` 和 `quant-poly-markets.timer` 已停止并取消开机自启，入流量从每秒 2.7 MB 降到约 31 KB。数据库里的数据（约 835 MB）和 `/opt/quant/app` 里的代码都留着。这台机器现在只有 Postgres 在跑，等 P0 的数据下载和 A1 的 registry 来用。
+项目收窄到只做币安永续。`quant-poly-feed.service` 和 `quant-poly-markets.timer` 已停止并取消开机自启，入流量从每秒 2.7 MB 降到约 31 KB。数据库里的数据（约 835 MB）留着。
+
+2026-12-24 这几个单元从仓库里删掉了。以前部署时拷进机器的那几份不会自己消失，下次部署以后手工删一次：
+
+```bash
+ssh <别名> 'systemctl disable --now quant-poly-feed.service quant-poly-markets.timer; rm -f /etc/systemd/system/quant-poly-*; systemctl daemon-reload'
+```
 
 ## 2026-12-20 开始录 Hyperliquid 行情
 
@@ -82,7 +65,7 @@ ssh <别名> 'cd /opt/quant/app && sudo -u quant env QUANT_DATABASE_URL=postgres
 | `quant-hl-record.timer` | 每 12 小时（UTC 00:20、12:20）触发一次 `quant-hl-record.service` |
 | `quant-hl-record.service` | 录全部未下架永续的 1 分钟线和资金费到 `/opt/quant/data`，录完自检；有洞、有品种失败时退出码 3 |
 
-只读公开接口，不执行模型生成的代码，以 `quant` 身份运行，只能写 `/opt/quant/data`。`deploy/deploy.sh` 现在只启用这个定时器，poly 的两个单元只拷贝、不启用。
+只读公开接口，不执行模型生成的代码，以 `quant` 身份运行，只能写 `/opt/quant/data`。
 
 ```bash
 ssh <别名> 'systemctl status quant-hl-record --no-pager | head -5; journalctl -u quant-hl-record -n 20 -o cat'

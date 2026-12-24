@@ -43,6 +43,9 @@ def guard(page: str, config: dict) -> str:
     watched = {a["account_id"] for a in config["accounts"]}
     if missing := sorted(a for a in watched if a not in seen or ok.get(a) != "1"):
         return f"账户 {missing} 没有查到"
+    # 没有钱就没有当日参照点，也没有持仓，哪条规则都触发不了。多半是看错了账户，比如漏写子账户、用错了 Key
+    if empty := sorted(a for a in watched if float(seen[a]) <= 0):
+        return f"账户 {empty} 查到了，但是权益不大于 0：看的是不是有钱的那个账户"
     return ""
 
 

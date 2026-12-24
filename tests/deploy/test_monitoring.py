@@ -45,13 +45,13 @@ def selectors(expr: str) -> list[tuple[str, dict[str, str]]]:
 
 def ringing(page: str) -> set[str]:
     """整页指标摆在这里，哪些告警会响。只有一个时刻的数，所以看「最近涨了多少」的那些不会响，
-    要持续三小时的那条也不算。"""
+    要持续一天多的那条（waiting-target）也不算。"""
     samples = {}
     for line in page.splitlines():
         if not line.startswith("#"):
             name, value = line.rsplit(" ", 1)
             samples[name] = [float(value)]
-    return {r["uid"] for r in RULES if r["for"] != "3h" and any(v > 0 for v in evaluate(EXPRS[f"告警 {r['uid']}"], samples).values())}  # fmt: skip
+    return {r["uid"] for r in RULES if r["uid"] != "waiting-target" and any(v > 0 for v in evaluate(EXPRS[f"告警 {r['uid']}"], samples).values())}  # fmt: skip
 
 
 def base(name: str) -> str:
@@ -88,13 +88,41 @@ def test_every_trader_metric_is_real(page):
     assert len(checked) > 25
 
 
+# 规则和看板用到、这家网关却没有的指标，和为什么没有也行。三家合起来查的话，只要有一家有就过了：
+# Hyperliquid 被限频曾经就这样一直没有数，也没人知道
+ABSENT = {
+    ("hyperliquid", "rate_limited_total"): "还没有，gateways 那一路在加。合进来这条测试会红，删掉这一行就好",
+    ("hyperliquid", "deadman_failures_total"): "没有计数，只写日志。续不上时新的限价单直接拒掉，已经挂着的到点由交易所撤",
+    ("hyperliquid", "account_ready"): "它报的是 accounts_refused，同一条告警里两个都看",
+    ("hyperliquid", "bad_frames_total"): "它叫 parse_errors_total，同一条告警里两个都看",
+    ("hyperliquid", "feed_resets_total"): "只有链上才会回滚",
+    ("hyperliquid", "unknown_orders_total"): "看板上只有币安这一条线；告警看的是 trader 自己的 order_timeouts_total",
+    ("hyperliquid", "order_rtt_seconds"): "它叫 order_round_trip_seconds，看板两个都画",
+    ("binance", "accounts_refused"): "它报的是 account_ready",
+    ("binance", "accounts_without_dead_man"): "币安的倒计时撤单谁都能用",
+    ("binance", "parse_errors_total"): "它叫 bad_frames_total",
+    ("binance", "feed_resets_total"): "只有链上才会回滚",
+    ("binance", "order_round_trip_seconds"): "它叫 order_rtt_seconds",
+    ("uniswap_v3", "account_ready"): "链上没有持仓模式、杠杆这些要核对的，钱包能签名就能用",
+    ("uniswap_v3", "accounts_refused"): "同上",
+    ("uniswap_v3", "deadman_failures_total"): "链上没有挂单，用不着死人开关",
+    ("uniswap_v3", "accounts_without_dead_man"): "同上",
+    ("uniswap_v3", "bad_frames_total"): "节点答得不对就换下一个节点，算在 reconnects_total 里（只配了一个节点时没得换，也不计）",
+    ("uniswap_v3", "parse_errors_total"): "同上",
+    ("uniswap_v3", "unknown_orders_total"): "交易先写流水再发，重启后接着查，没有不知道结果的单",
+    ("uniswap_v3", "order_rtt_seconds"): "它叫 order_round_trip_seconds",
+}  # fmt: skip
+
+
 def test_every_gateway_metric_is_in_the_source():
-    known = set()
-    for path in (REPO / "libs/venues").glob("*/src/gateway.cpp"):
-        known |= set(re.findall(r'"(?:quant_gateway_)?([a-z_]{8,})"', path.read_text()))
-    used = {(w, base(n)) for w, e in EXPRS.items() for n, _ in selectors(e) if n.startswith("quant_gateway_")}  # fmt: skip
+    used = {base(n).removeprefix("quant_gateway_") for e in EXPRS.values() for n, _ in selectors(e) if n.startswith("quant_gateway_")}  # fmt: skip
     assert len(used) > 10
-    assert [(w, n) for w, n in used if n.removeprefix("quant_gateway_") not in known] == []
+    missing = set()
+    for path in (REPO / "libs/venues").glob("*/src/gateway.cpp"):
+        known = set(re.findall(r'"(?:quant_gateway_)?([a-z_]{8,})"', path.read_text()))
+        missing |= {(path.parents[1].name, n) for n in used - known}
+    assert missing - ABSENT.keys() == set(), "这家网关没有这个指标，告警和看板上永远没有数"
+    assert ABSENT.keys() - missing == set(), "已经有了，从例外表里删掉"
 
 
 def test_other_metrics_are_agreed_ones():
@@ -141,7 +169,8 @@ def test_rules_are_complete():
         assert (r["noDataState"], r["execErrState"]) == (("Alerting",) * 2 if watch else ("OK", "KeepLast"))  # fmt: skip
         # 表达式只给出 0 和 1（或者大于 0 的数），阈值都写在表达式里；要持续多久才响，最多等十分钟
         assert [c["evaluator"] for c in b["model"]["conditions"]] == [{"type": "gt", "params": [0]}]
-        assert r["for"] in ("0s", "30s", "1m", "2m", "5m", "10m") or r["uid"] == "waiting-target"
+        # 日线策略重启以后要等到下一个 00:00 UTC 才开口，短于一天的话每次部署都会报
+        assert r["for"] in (("25h",) if r["uid"] == "waiting-target" else ("0s", "30s", "1m", "2m", "5m", "10m"))  # fmt: skip
 
 
 # 架构文档 §9「必须告警的情况」，和守护进程、监控自己
