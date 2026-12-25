@@ -1,6 +1,6 @@
 # web3-quant
 
-一个人用的加密货币量化系统，从研究策略到下单都在这个仓库里，策略源码也公开。
+一个人用的量化系统，在加密货币交易所上交易，从研究策略到下单都在这个仓库里，策略源码也公开。
 
 - **AI 研究员**：模型提想法、写策略、跑回测，还有一个进化循环反复改写策略。模型写的代码只在沙箱里跑，碰不到网络、文件和交易所的 Key。
 - **晋级门**：用程序筛掉「回测好看、其实是碰巧」的策略。留到最后的，要人看过源码、用自己的私钥签名，才进得了实盘账户。
@@ -39,6 +39,16 @@ flowchart LR
 | 已经在跑的 | 一台研究机，录 Hyperliquid 的分钟线。Uniswap 池子的历史事件只拉了一部分就停了：公共网关 12-24 起要密钥 |
 
 每一步的现状见[开发流程](docs/DEVELOPMENT.md)。
+
+## 接下来：股票合约（2026-12-25 定的，代码还没写）
+
+加密货币交易所今年上了几百只股票的永续合约。股票会分红、会拆股、会休市，各家的处理办法又不一样，规则写在公告和帮助页里。接下来做三件事：
+
+- **读公告的 agent**：从公告里抽出「哪只股票、什么时候、分多少、这家怎么处理」。对不对，先拿交易所的实际结算来判，结算里没有的才由人标。
+- **用正股几十年的日线研究策略**，合约只负责执行：现在卡住策略的，是历史太短。
+- **两家交易所对冲，只记纸面**：币安让空头把分红付给多头，Hyperliquid 不管，看着有差可赚。12-25 把近 100 天的 19 次全算了一遍，付完成本，去掉最赚的那一天，平均约等于零。所以先登记规则、接着记（[规则和预测](docs/research/events-01.md)），代码等有了结果再说。
+
+实测的数字和毛病在[这里](docs/research/stock-perps-2026-12.md)，设计在[架构文档 §17](docs/ARCHITECTURE.md#17-股票合约v09)。
 
 几处可以先看的：
 
@@ -115,7 +125,7 @@ CI 在 Linux 上编译，跑同一套测试，C++ 固定用 Ubuntu 24.04。两�
 |---|---|---|
 | 总的 | | [架构](docs/ARCHITECTURE.md)、[开发流程和进度](docs/DEVELOPMENT.md) |
 | 行情数据 | `research/data`、`research/chain` | [币安历史](docs/notes/data.md)、[多币种](docs/notes/multicoin.md)、[Hyperliquid 录制](docs/notes/hyperliquid-record.md)、[链上事件](docs/notes/chain-indexer.md)、[池子转 K 线](docs/notes/chain-bars.md) |
-| 策略 | `sdk`、`strategies`、`libs/wasm` | [SDK](docs/notes/sdk.md)、[沙箱](docs/notes/wasm.md)、[第一批策略](docs/research/batch-01.md)、[第二批策略](docs/research/batch-02.md) |
+| 策略 | `sdk`、`strategies`、`libs/wasm` | [SDK](docs/notes/sdk.md)、[沙箱](docs/notes/wasm.md)、[第一批策略](docs/research/batch-01.md)、[第二批策略](docs/research/batch-02.md)、[股票合约实测](docs/research/stock-perps-2026-12.md)、[分红事件登记](docs/research/events-01.md) |
 | 回测 | `apps/backtest`、`libs/sim` | [回测程序](docs/notes/backtest.md)、[成交模型和账本](docs/notes/sim.md)、[Uniswap 成交模型](docs/notes/amm.md)、[Hyperliquid 借用行情的误差](docs/notes/hyperliquid-backtest.md)、[确定性](docs/notes/determinism.md)、[重放和对齐](docs/notes/replay-align.md) |
 | 研究 | `agent`、`research` | [登记库](docs/notes/registry.md)、[MCP 服务](docs/notes/mcp-server.md)、[harness](docs/notes/harness.md)、[预算](docs/notes/harness-m1.md)、[技能和评测](docs/notes/evals.md)、[进化循环](docs/notes/evolve.md)、[晋级门](docs/notes/gates.md)、[批准和降级](docs/notes/approval.md) |
 | 交易 | `apps/trader`、`apps/risk_guard`、`libs/oms`、`libs/risk` | [交易进程](docs/notes/trader.md)、[风控和订单](docs/notes/oms.md)、[对账和熔断](docs/notes/risk-runtime.md)、[守护进程](docs/notes/risk-guard.md) |
