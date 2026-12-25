@@ -80,4 +80,21 @@ ssh <别名> 'systemctl status quant-hl-record --no-pager | head -5; journalctl 
 
 同样只读公开接口，以 `quant` 身份运行，只能写 `/opt/quant/data`。
 
-12-24 起公共网关不带密钥就不让用，事件停在已经拉到的地方，这个单元每次触发都会以退出码 2 失败。要接着拉，先弄一个带密钥的地址，写成节点文件（见 `chain-indexer.md`），再给仓库里 `deploy/quant-chain-index.service` 的第一条命令加上 `--node-file`。直接改机器上的没用，下次部署会盖掉。
+12-24 起公共网关不带密钥就不让用，事件停在已经拉到的 2,729 段。机器上那份旧单元每 10 分钟重试一次，失败了 143 次，**12-25 把定时器关了**，数据留着。
+
+要接着拉：先弄一个带密钥的地址，写成节点文件（见 `chain-indexer.md`）；再给仓库里 `deploy/quant-chain-index.service` 的第一条命令加上 `--node-file`，部署（直接改机器上的没用，下次部署会盖掉）；最后打开定时器，部署脚本不会替你开：
+
+```bash
+ssh <别名> 'systemctl enable --now quant-chain-index.timer'
+```
+
+## 2026-12-25 加录 Hyperliquid 股票区
+
+| 单元 | 作用 |
+|---|---|
+| `quant-hl-record-xyz.timer` | 每 12 小时（UTC 02:20、14:20）触发一次 `quant-hl-record-xyz.service` |
+| `quant-hl-record-xyz.service` | 录股票区全部在交易的合约，存到 `/opt/quant/data/lake/hyperliquid_xyz/`，录完自检，退出码的意思和原来那份一样 |
+
+第一轮：143 个品种，新增 698,774 根，用了 39 分钟，占 11 MB，没有失败、没有洞。
+
+这次部署也是第一次用上收紧过的部署脚本：`/opt/quant` 改归 root，单元文件从只有 root 能写的 `/opt/quant-build` 里拿。原来那份录制用新代码离线检查过，没有洞；又在这台机器上连真接口试录了 BTC 和 ETH，正常。
