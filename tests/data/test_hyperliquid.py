@@ -29,15 +29,17 @@ def candle(i: int, close="100.5", n=3) -> dict:
 
 
 def fake_post(
-    candles: dict[str, list[dict]], funding: list[dict] | None = None, calls: list | None = None
+    candles: dict[str, list[dict]],
+    funding: list[dict] | None = None,
+    calls: list | None = None,
+    volume: str = "1.0",
 ):
     def post(body: dict):
         if calls is not None:
             calls.append(body)
-        if body["type"] == "meta":
-            return {
-                "universe": [{"name": c} for c in candles] + [{"name": "OLD", "isDelisted": True}]
-            }
+        if body["type"] == "metaAndAssetCtxs":
+            universe = [{"name": "OLD", "isDelisted": True}] + [{"name": c} for c in candles]
+            return [{"universe": universe}, [{"dayNtlVlm": volume}] * len(universe)]
         if body["type"] == "candleSnapshot":
             rows = candles[body["req"]["coin"]]
             if isinstance(rows, Exception):
@@ -82,6 +84,34 @@ def test_record_splits_by_utc_day_and_reruns_add_nothing(tmp_path):
     assert day["open_time_ms"].to_list() == [T0 + i * M for i in range(6)]
     assert day["close"][3] == "777"
     assert hl.check(tmp_path, T0 + 6 * M) == []
+
+
+def test_a_third_party_dex_is_recorded_on_its_own(tmp_path, monkeypatch):
+    """股票区：请求带上 dex，存到自己的目录，不碰默认的那份。"""
+    calls = []
+    fake = fake_post({"xyz:TSLA": [candle(0), candle(1)]}, calls=calls)
+    monkeypatch.setattr(hl, "http_post", lambda client: fake)
+    monkeypatch.setattr(hl.time, "time", lambda: (T0 + 2 * M) / 1000)
+    hl.main(["record", "--dex", "xyz", "--root", str(tmp_path)])
+    assert calls[0] == {"type": "metaAndAssetCtxs", "dex": "xyz"}
+    assert {c.get("coin") or c["req"]["coin"] for c in calls[1:]} == {"xyz:TSLA"}
+    assert hl.load_times(tmp_path / "lake/hyperliquid_xyz", "xyz:TSLA") == [T0, T0 + M]
+    assert [p.name for p in (tmp_path / "lake").iterdir()] == ["hyperliquid_xyz"]
+    with pytest.raises(SystemExit):  # 回测数据那两条命令还不认它，不能悄悄用默认市场的
+        hl.main(["convert", "--dex", "xyz", "--root", str(tmp_path), "--to", "2026-12"])
+
+
+def test_a_market_nobody_traded_is_not_a_problem(tmp_path):
+    """冷门股票周末没人交易，K 线停着是正常的；有成交额却没有新 K 线才是问题。"""
+    now = T0 + 30 * 60 * M
+    candles = {"xyz:MELI": [candle(0), candle(1)], "xyz:NEW": []}
+    hl.record(tmp_path, fake_post(candles, volume="0.0"), now)
+    assert hl.check(tmp_path, now) == []
+    hl.record(tmp_path, fake_post(candles, volume="75.0"), now)
+    assert hl.check(tmp_path, now) == [
+        "xyz:MELI：最后一根比录制时间早 29 小时",
+        "xyz:NEW：没有数据",
+    ]
 
 
 def test_funding_pages_and_resumes_from_the_last_row(tmp_path):

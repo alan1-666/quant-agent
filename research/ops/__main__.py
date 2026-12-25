@@ -12,6 +12,7 @@ import json
 import subprocess
 import time
 from collections.abc import Callable
+from functools import partial
 from pathlib import Path
 
 import psycopg
@@ -21,6 +22,8 @@ from research.data.hyperliquid import STALE_RUN_MS
 from research.registry import store
 
 RESEARCH = Path(__file__).resolve().parents[1]
+# 录制单元 quant-<名>，各写到 lake 下哪个目录
+RECORDS = {"hl-record": "hyperliquid", "hl-record-xyz": "hyperliquid_xyz"}
 STALE_INDEX_S = 26 * 3600  # 定时器每 12 小时一次
 STALE_EVOLVE_S = 2 * 3600  # 循环每轮都要调模型，这么久没有一笔就是卡住了
 STALE_HEARTBEAT_S = 20 * 60  # 平时 10 秒一次。启动时先给种子打分，那一步最多 16 分钟，期间不报
@@ -44,23 +47,28 @@ def failed_units(ctl: Systemctl) -> list[str]:
     return [line.split()[0] for line in lines if line.strip()]
 
 
-def check_record(root: Path, now_s: float, failed: list[str]) -> list[str]:
+def check_record(root: Path, now_s: float, failed: list[str], name: str) -> list[str]:
     """Hyperliquid 录制。缺口和单个品种失败由录制服务自己查，查到会以失败结束，这里不重读一遍数据。"""
-    path = root / "lake/hyperliquid/state.json"
+    path = root / "lake" / RECORDS[name] / "state.json"
     if not path.exists():
         return ["还没有录制过"]
     problems = []
     age_ms = now_s * 1000 - json.loads(path.read_text())["run_ms"]
     if age_ms > STALE_RUN_MS:
         problems.append(f"上次录制是 {age_ms / 3_600_000:.0f} 小时前")
-    if "quant-hl-record.service" in failed:
-        problems.append("上一轮录制有洞或有品种失败，看 journalctl -u quant-hl-record")
+    if f"quant-{name}.service" in failed:
+        problems.append(f"上一轮录制有洞或有品种失败，看 journalctl -u quant-{name}")
     return problems
 
 
-def check_index(root: Path, now_s: float) -> list[str]:
+def check_index(root: Path, now_s: float, ctl: Systemctl) -> list[str] | None:
     """链上索引，一轮三步：拉事件、取 gas 价、转 K 线。看头一步的文件有没有在增加，再看最后一步的
-    K 线有没有重写：中间哪步失败都到不了最后，只看事件文件发现不了。"""
+    K 线有没有重写：中间哪步失败都到不了最后，只看事件文件发现不了。
+
+    返回 None 表示定时器没开（v0.9 起停着，等节点密钥），不算问题。
+    """
+    if ctl("show", "quant-chain-index.timer", "-p", "UnitFileState").strip() != "UnitFileState=enabled":  # fmt: skip
+        return None
     lake = root / "lake/uniswap_v3_arb" / univ3.NAME
     starts = univ3.chunks(lake)
     if not starts:
@@ -135,8 +143,9 @@ def check(conn, role: str, root: Path, ctl: Systemctl = systemctl) -> None:
     failed = failed_units(ctl)
     if role == "data":
         # 录制失败单独报，不在 units 里再报一遍
-        others = [u for u in failed if u != "quant-hl-record.service"]
-        checks = {"hl-record": lambda: check_record(root, now_s, failed), "chain-index": lambda: check_index(root, now_s)}  # fmt: skip
+        others = [u for u in failed if u not in {f"quant-{n}.service" for n in RECORDS}]
+        checks = {n: partial(check_record, root, now_s, failed, n) for n in RECORDS}
+        checks["chain-index"] = lambda: check_index(root, now_s, ctl)
     else:
         others = failed
         checks = {"evolve": lambda: check_evolve(conn, now_s, ctl)}

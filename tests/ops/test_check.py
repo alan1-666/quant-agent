@@ -24,9 +24,11 @@ def conn(database_url):
 
 def lake(tmp_path, record_age_h=1.0, index_age_h=1.0, bars_age_h=1.0, chunks=3, now=None):
     now = now or time.time()
-    hl = tmp_path / "lake/hyperliquid"
-    hl.mkdir(parents=True)
-    (hl / "state.json").write_text(json.dumps({"run_ms": (now - record_age_h * 3600) * 1000}))
+    for d, age_h in (("hyperliquid", record_age_h), ("hyperliquid_xyz", 1.0)):
+        (tmp_path / "lake" / d).mkdir(parents=True)
+        (tmp_path / "lake" / d / "state.json").write_text(
+            json.dumps({"run_ms": (now - age_h * 3600) * 1000})
+        )
     pool = tmp_path / "lake/uniswap_v3_arb" / univ3.NAME
     pool.mkdir(parents=True)
     for i in range(chunks):
@@ -52,7 +54,8 @@ class FakeCtl:
                 f"{u} loaded 状态 {s} 说明\n" for s in states.split(",") for u in self.units[s]
             )
         assert args[0] == "show"
-        return f"UnitFileState={self.enabled}\nActiveState={self.state}\nActiveEnterTimestamp=@{self.started}\n"
+        have = {"UnitFileState": self.enabled, "ActiveState": self.state, "ActiveEnterTimestamp": f"@{self.started}"}  # fmt: skip
+        return "".join(f"{k}={have[k]}\n" for k in args[args.index("-p") + 1].split(","))
 
 
 def table(conn) -> dict[str, tuple[bool, str]]:
@@ -61,7 +64,23 @@ def table(conn) -> dict[str, tuple[bool, str]]:
 
 def test_a_healthy_data_machine(conn, tmp_path):
     ops.check(conn, "data", lake(tmp_path), FakeCtl())
-    assert table(conn) == {n: (True, "正常") for n in ("hl-record", "chain-index", "units-data")}
+    names = ("hl-record", "hl-record-xyz", "chain-index", "units-data")
+    assert table(conn) == {n: (True, "正常") for n in names}
+
+
+def test_the_index_is_not_reported_once_its_timer_is_off(conn, tmp_path):
+    root = lake(tmp_path, index_age_h=300)
+    ops.check(conn, "data", root, FakeCtl())
+    assert not table(conn)["chain-index"][0]
+    ops.check(conn, "data", root, FakeCtl(enabled="disabled"))
+    assert "chain-index" not in table(conn)
+
+
+def test_each_recorder_reports_its_own_failure(conn, tmp_path):
+    ops.check(conn, "data", lake(tmp_path), FakeCtl(failed=["quant-hl-record-xyz.service"]))
+    t = table(conn)
+    assert t["hl-record-xyz"] == (False, "上一轮录制有洞或有品种失败，看 journalctl -u quant-hl-record-xyz")  # fmt: skip
+    assert t["hl-record"][0] and t["units-data"][0]
 
 
 def test_record_and_index_gaps_are_seen(conn, tmp_path):

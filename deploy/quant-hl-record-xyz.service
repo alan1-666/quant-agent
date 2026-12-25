@@ -1,0 +1,16 @@
+[Unit]
+Description=Hyperliquid 股票区（xyz）录制全部合约的 1 分钟线和资金费，录完自检（有洞或失败则退出码 3）
+# 同一个出口 IP 共用限频，等那边录完再开始
+After=network-online.target quant-hl-record.service
+
+[Service]
+Type=oneshot
+User=quant
+WorkingDirectory=/opt/quant/app
+ExecStart=/opt/quant/venv/bin/python -m research.data.hyperliquid record --dex xyz --root /opt/quant/data
+TimeoutStartSec=3h
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/opt/quant/data

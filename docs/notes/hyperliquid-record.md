@@ -1,6 +1,6 @@
-# Hyperliquid 行情录制（L1.1）
+# Hyperliquid 行情录制（L1.1，股票区是 S0.1）
 
-> 代码：`research/data/hyperliquid.py`，定时单元 `deploy/quant-hl-record.{service,timer}`。数据在研究机的 `/opt/quant/data/lake/hyperliquid/`，不进仓库。
+> 代码：`research/data/hyperliquid.py`，定时单元 `deploy/quant-hl-record.{service,timer}`，股票区是 `quant-hl-record-xyz`。数据在研究机的 `/opt/quant/data/lake/hyperliquid/` 和 `hyperliquid_xyz/`，不进仓库。
 
 ## 这一块解决什么问题
 
@@ -12,13 +12,13 @@ Hyperliquid 的公开接口只留最近 5,000 根 1 分钟 K 线，约 3.5 天�
 
 ```
 api.hyperliquid.xyz/info
-   │ meta：列出全部未下架的永续
+   │ metaAndAssetCtxs：列出全部未下架的永续，和各自 24 小时的成交额
    │ candleSnapshot：每个品种一次请求，最近 5,000 根
    │ fundingHistory：从上次录到的时间往后，一页 500 条
    ▼
 lake/hyperliquid/klines_1m/<品种>/<UTC 日期>.parquet    按时间去重合并
 lake/hyperliquid/funding/<品种>.parquet
-lake/hyperliquid/state.json                              这一次的时间、品种、失败的品种
+lake/hyperliquid/state.json                              这一次的时间、品种、没人成交的品种、失败的品种
    │ check：只读本地文件
    ▼
 退出码 0（正常）或 3（录制停了、有品种失败、有洞、某个品种的 K 线停了）
@@ -51,6 +51,16 @@ lake/hyperliquid/state.json                              这一次的时间、�
 
 - 中间不应该有洞，有洞就是录制断过，自检会报。
 - 冷门品种的末尾会滞后几分钟到几小时。自检给了 24 小时的宽限，超过才报。第一版给的是 6 小时，第一次全量录制就误报了（HMSTR 7 小时没有成交），所以放宽。
+- 接口说 24 小时成交额是 0 的，不查末尾：没人交易，K 线当然停着。有成交额却没有新 K 线，才是问题。
+
+## 股票区（2026-12-25 加的）
+
+`record --dex xyz` 录 trade.xyz 部署的股票区，一百四十多个品种：个股、ETF、指数、商品、外汇。接口和默认市场是同一套，请求里多带一个 `dex`，品种名带前缀，比如 `xyz:TSLA`。
+
+- **另起一个任务，不和原来那份混在一起。** 目录、`state.json`、定时器、退出码都分开，一边有洞或失败，另一边不受影响，也看得出是哪边。
+- **错开两小时**（UTC 02:20 和 14:20）：限频按出口 IP 算，两边一起跑会挤。单元里还写了排在原来那个后面，那边拖久了就等它录完。
+- **周末和假日很冷清。** 12-25 圣诞节那天下午，埃森哲已经 11 个小时没有成交。上面「24 小时没成交就不查末尾」那条就是为它加的，不然每个周末都会误报。
+- **拆股停盘不会留下洞。** 闪迪 11-20 一拆八，停了三个多小时，这段时间接口照样给 K 线：成交数是 0，价格停在 753.69，恢复后直接跳到 91.95（看的是 15 分钟线，1 分钟线早就过期了）。录制原样存，不改价格，回测时再处理（架构文档 §17.4）。
 
 ## 实测（研究机，2026-12-20 到 12-21）
 
@@ -69,7 +79,8 @@ lake/hyperliquid/state.json                              这一次的时间、�
 
 - **告警还没在真机上装过。** 录制断了、有洞、有品种失败，会记进自检表，由 Grafana 发通知（`research-ops.md`）。装好之前，只能看退出码和日志：`systemctl status quant-hl-record`、`journalctl -u quant-hl-record`。
 - **资金费的早期历史只补了 BTC 和 ETH**（L1.7，本机）。研究机上只有录制开始以后的，门 5 要预热到更早的话，在那边也跑一次 `backfill`。别的品种要回测时，先登记编号再跑。
-- **只录了默认的永续市场。** 现货和第三方部署的市场没录。
+- **只录了默认的永续和股票区。** 现货和别家部署的市场没录。
+- **盘口没录。** 分钟线里没有买卖价差，盘口过了就查不到。
 
 ## 面试可能的追问
 

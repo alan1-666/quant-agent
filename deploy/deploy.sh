@@ -1,7 +1,7 @@
 #!/bin/bash
 # 把当前提交部署到研究机。用法：deploy/deploy.sh <ssh 别名> [部件…]
 #   不写部件   = collect
-#   collect    代码，加 Hyperliquid 录制和链上索引两个定时器
+#   collect    代码，加 Hyperliquid 的两个录制定时器（默认永续、股票区）。链上索引的单元只拷过去，不开
 #   dashboard  放数据库的那台：Grafana 看板和告警、自检、数据库备份
 #   agent      跑 agent 的那台：编译隔离、会话导出、预算叫醒、策略衰减检查
 #   evolve     agent 那些，再加进化循环。会一直花模型的钱，要单独写出来才装
@@ -55,7 +55,7 @@ case " $* " in *" collect "*)
       set -e
       cp /opt/quant-build/src/deploy/quant-*.service /opt/quant-build/src/deploy/quant-*.timer /etc/systemd/system/
       systemctl daemon-reload
-      systemctl enable -q --now quant-hl-record.timer quant-chain-index.timer
+      systemctl enable -q --now quant-hl-record.timer quant-hl-record-xyz.timer
     ' ;;
 esac
 [ -z "$extra" ] || ssh "$host" "/opt/quant-build/src/deploy/research/install.sh$extra"

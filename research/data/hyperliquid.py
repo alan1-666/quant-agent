@@ -9,6 +9,9 @@
     python -m research.data.hyperliquid backfill --from 2024-01        # 补资金费的全部历史，存品种精度
     python -m research.data.hyperliquid convert  --from 2024-01 --to 2026-11   # 生成回测数据和品种信息
 
+record 和 check 加上 --dex xyz，录的就是 trade.xyz 部署的股票区（HIP-3），目录换成 lake/hyperliquid_xyz/，
+品种名带前缀（xyz:TSLA）。两边各录各的，互不影响。
+
 backfill 和 convert 只处理 config/instruments.json 里登记过的品种；backfill 也可以用 --coins 指定。
 
 目录（都在 data/ 下，不进仓库）：
@@ -152,11 +155,17 @@ def load_times(lake: Path, coin: str) -> list[int]:
 # ---- 录制 ----
 
 
-def record(lake: Path, post: Post, now_ms: int, coins: list[str] | None = None) -> dict:
+def record(
+    lake: Path, post: Post, now_ms: int, coins: list[str] | None = None, dex: str = ""
+) -> dict:
     """一个品种失败不影响其它品种；失败的记进 state.json，由 check 报出来。"""
+    quiet: list[str] = []
     if coins is None:
-        universe = post({"type": "meta"})["universe"]
-        coins = [u["name"] for u in universe if not u.get("isDelisted")]
+        meta, ctxs = post({"type": "metaAndAssetCtxs", "dex": dex})
+        live = [(u["name"], c) for u, c in zip(meta["universe"], ctxs, strict=True) if not u.get("isDelisted")]  # fmt: skip
+        coins = [name for name, _ in live]
+        # 24 小时没有一笔成交：K 线停在那里是正常的。冷门股票在周末和假日会这样
+        quiet = [name for name, c in live if float(c["dayNtlVlm"]) == 0]
     failed: dict[str, str] = {}
     added = 0
     for coin in coins:
@@ -173,7 +182,7 @@ def record(lake: Path, post: Post, now_ms: int, coins: list[str] | None = None) 
             _record_funding(lake, coin, post, now_ms)
         except Exception as e:  # noqa: BLE001 网络、限频、格式不对都一样处理：记下来，继续下一个
             failed[coin] = repr(e)[:200]
-    state = {"run_ms": now_ms, "coins": coins, "failed": failed, "added": added}
+    state = {"run_ms": now_ms, "coins": coins, "quiet": quiet, "failed": failed, "added": added}
     path = lake / "state.json"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(state, ensure_ascii=False))
@@ -217,13 +226,15 @@ def check(lake: Path, now_ms: int) -> list[str]:
         if coin in state["failed"]:
             continue
         times = load_times(lake, coin)
+        quiet = coin in state.get("quiet", [])
         if not times:
-            problems.append(f"{coin}：没有数据")
+            if not quiet:  # 刚上架、还没有人成交的不算
+                problems.append(f"{coin}：没有数据")
             continue
         for first, n in gaps(times):
             at = datetime.fromtimestamp(first / 1000, UTC).strftime("%Y-%m-%d %H:%M")
             problems.append(f"{coin}：从 {at}（UTC）起缺 {n} 根")
-        if state["run_ms"] - times[-1] > STALE_COIN_MS:
+        if not quiet and state["run_ms"] - times[-1] > STALE_COIN_MS:
             problems.append(
                 f"{coin}：最后一根比录制时间早 {(state['run_ms'] - times[-1]) // 3_600_000} 小时"
             )
@@ -326,10 +337,13 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument(
         "--coins", help="逗号分隔；不给的话，record 录全部未下架的永续，backfill 补登记过的品种"
     )
+    p.add_argument("--dex", default="", help="第三方部署的永续市场，比如 xyz；不给就是默认的那个")
     p.add_argument("--from", dest="first", default="2024-01", help="起始月份")
     p.add_argument("--to", dest="last", help="结束月份，convert 要给")
     args = p.parse_args(argv)
-    lake = args.root / "lake" / "hyperliquid"
+    if args.dex and args.command not in ("record", "check"):
+        p.error("--dex 只有 record 和 check 能用")
+    lake = args.root / "lake" / ("hyperliquid" + (f"_{args.dex}" if args.dex else ""))
     now_ms = int(time.time() * 1000)
     if args.command in ("backfill", "convert"):
         # 录制的那台机器上没有 config 目录，在那边补资金费要给 --coins
@@ -352,9 +366,8 @@ def main(argv: list[str] | None = None) -> None:
         return
     if args.command == "record":
         with httpx.Client(timeout=60) as client:
-            state = record(
-                lake, http_post(client), now_ms, args.coins.split(",") if args.coins else None
-            )
+            coins = args.coins.split(",") if args.coins else None
+            state = record(lake, http_post(client), now_ms, coins, args.dex)
         print(
             f"品种 {len(state['coins'])}，新增 K 线 {state['added']} 根，失败 {len(state['failed'])}"
         )
