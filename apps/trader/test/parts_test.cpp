@@ -246,6 +246,22 @@ TEST(TraderCheck, RefusesAStrategyThatCouldNeverSpeak) {
     expect("策略 3：账户 101，");
 }
 
+// 除息和拆股在交易进程里还没接：表没人更新，拆股那天会拿着旧股数算新价格。所以先一律不加载。
+TEST(TraderCheck, RefusesStockContracts) {
+    World w;
+    json ref = json::parse(read_all((w.root / "refdata.json").string()));
+    ref["instruments"][0]["market"] = "EQUITY";
+    put(w.root / "refdata.json", ref.dump());
+    put(w.root / "corp_actions.json",
+        json{{"through_ns", *w.now + kDay}, {"actions", json::array()}}.dump());
+    w.strategy(3, 101, constant_strategy(0.5, 1), {1});
+    w.strategy(4, 102, constant_strategy(0.5, 2), {2});
+    const std::string got = check(w.load(), *w.now);
+    EXPECT_NE(got.find("策略 3：不会加载。交易进程还不能跑股票合约：1 BTCUSDT"), std::string::npos)
+        << got;
+    EXPECT_NE(got.find("策略 4：账户 102，"), std::string::npos) << got; // 别的照常
+}
+
 // 手里还可能有仓位的账户，改完配置就接管不了、或者平不掉的，动手换版本之前就要拦住。
 TEST(TraderCheck, RefusesToLetGoOfAnAccountThatMayHoldAPosition) {
     World w;

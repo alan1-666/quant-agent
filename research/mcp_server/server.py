@@ -83,13 +83,13 @@ class Config:
 
 
 def env_fingerprint(cfg: Config) -> str:
-    """回测程序、品种信息和行情数据的指纹。任何一样变了，以前的结果就不再算数。
+    """回测程序、品种信息、分红拆股表和行情数据的指纹。任何一样变了，以前的结果就不再算数。
 
     ponytail: 行情只看文件大小和修改时间，而且任何一个品种变了，所有结果都作废。
     多跑一次只要一秒；等数据天天在变、重跑成了负担，再按候选用到的品种分开算。
     """
     h = hashlib.sha256()
-    for f in (cfg.backtest_bin, cfg.refdata):
+    for f in (cfg.backtest_bin, cfg.refdata, cfg.refdata.with_name("corp_actions.json")):
         h.update(hashlib.sha256(f.read_bytes()).digest() if f.exists() else b"-")
     for f in sorted(p for p in cfg.data_dir.rglob("*") if p.is_file()):
         st = f.stat()
@@ -234,6 +234,7 @@ def _visible(cfg: Config, out: Path, rolling: bool) -> Config:
       仓位一直拿着，绩效不可信；报错和警告还会写出它哪天到哪天有行情。
 
     留下的也不带成员段（members）：研究用的行情本来就按它切好了，回测结果一样，带上只会从报错里漏出去。
+    股票合约也看不到，所以旁边不放分红拆股表。以后开放时要放，还得先去掉锁箱期里的那些事件。
     """
     hidden = frozenset() if rolling else cfg.pool - set(COMPLETE)
     doc = json.loads(cfg.refdata.read_text())

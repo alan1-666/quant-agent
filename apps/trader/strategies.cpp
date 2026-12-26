@@ -63,6 +63,12 @@ void confirm(const Config& config, AccountSpec& spec, const backtest::StrategyHo
     std::ranges::sort(declared);
     if (listed != declared)
         throw std::invalid_argument("清单里的品种和模块自己声明的不一致");
+    // 分红、拆股的表隔几天就要更新一次，除息前后的单子交易所也不全收，这些还没接（计划里的 S4.3）。
+    // 放行的话，拆股那天就是拿着旧股数算新价格
+    for (const auto& i : host.instruments())
+        if (!i.market.empty())
+            throw std::invalid_argument("交易进程还不能跑股票合约：" + std::to_string(i.id) + " " +
+                                        i.symbol);
     spec.bar_minutes = host.spec().bar_minutes;
     spec.instruments = host.spec().instruments;
     // 在这里先配一遍：配不出来的，不能等到核心线程上才发现

@@ -49,6 +49,15 @@ struct TargetChange {
     double weight{};
 };
 
+// 一只股票合约在这段时间里的分红和拆股。
+struct CorpCount {
+    std::size_t dividends{}; // 表里有几次分红
+    std::size_t settled{};   // 交易所实际结了几次，比上面少就是漏结，多就是错结
+    Money cash{};            // 这些结算一共拿到多少，做空是负的。已经算在 funding 里（符号相反）
+    std::size_t splits{};
+    std::size_t close_outs{}; // 停盘时还没平完、按最后的价格强制平掉的次数
+};
+
 struct Result {
     Metrics metrics;
     std::int64_t first_ns{}, last_ns{}; // 实际跑到的时间范围：第一根线的开始、最后一根线的结束
@@ -64,8 +73,9 @@ struct Result {
     std::map<std::string, std::size_t> missing_minutes;
     bool rolling{};           // 成员会变：范围是各品种时间段的并集，品种中途上线、下线
     std::size_t close_outs{}; // 下线时强制平掉了几次持仓
-    bool pool{};              // 是不是在池子里交易。是的话下面三个有意义
-    Money gas{};              // 已经算在 fees 里
+    std::map<std::string, CorpCount> corp_actions; // 用到的股票合约，一只一条
+    bool pool{};                                   // 是不是在池子里交易。是的话下面三个有意义
+    Money gas{};                                   // 已经算在 fees 里
     std::uint64_t reverts{}, impact_rejects{};
     std::vector<std::pair<std::string, std::uint64_t>> reject_reasons; // 风控拒绝的原因和次数
     bool ended_active{};                                               // 结束时策略是否还在正常状态

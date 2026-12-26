@@ -44,14 +44,14 @@ std::string le32(std::initializer_list<std::uint32_t> words) {
 }
 
 // 一个最小的「合格」模块，各处可以替换成坏的：
-//   地址 0   策略声明：版本 2，1 分钟线，回看 1 根，一个品种，成员固定，编号 7
+//   地址 0   策略声明：版本 3，1 分钟线，回看 1 根，一个品种，成员固定，编号 7
 //   地址 64  panic 缓冲区（长度 0）
 //   地址 128 输入缓冲区
 //   地址 512 输出：一个目标，品种 7，仓位 0.5
 struct Toy {
     std::string imports;
     std::string memory = "(memory (export \"memory\") 1)";
-    std::string spec = le32({2, 1, 1, 1, 0, 7});
+    std::string spec = le32({3, 1, 1, 1, 0, 7});
     std::string output = le32({1, 0, 7, 0}) + "\\00\\00\\00\\00\\00\\00\\e0\\3f"; // 0.5
     std::string spec_fn = "(func (export \"qs_spec\") (result i32) i32.const 0)";
     std::string input_fn = "(func (export \"qs_input\") (param i32) (result i32) i32.const 128)";
@@ -108,7 +108,7 @@ TEST(Seed, SpecIsReadFromTheModule) {
     EXPECT_EQ(m.spec().instruments, std::vector<std::uint32_t>{1});
     EXPECT_FALSE(m.spec().rolling);
     Toy toy;
-    toy.spec = le32({2, 1, 1, 1, 1, 7});
+    toy.spec = le32({3, 1, 1, 1, 1, 7});
     EXPECT_TRUE(StrategyModule(toy.build()).spec().rolling);
 }
 
@@ -138,7 +138,7 @@ TEST(Seed, LastInputIsTheExactBytesGivenToTheModule) {
     auto b = bar(1, 59 * kMinute, 123.5);
     m.on_bar(kHour, {&b, 1}, true);
     auto in = m.last_input();
-    ASSERT_EQ(in.size(), 16u + 72u);
+    ASSERT_EQ(in.size(), 16u + 88u);
     layout::InputHeader h;
     std::memcpy(&h, in.data(), sizeof h);
     EXPECT_EQ(h.now_ns, kHour);
@@ -265,15 +265,15 @@ TEST(Load, RejectsAbiVersionMismatch) {
 
 TEST(Load, RejectsUnreasonableSpec) {
     Toy zero_period;
-    zero_period.spec = le32({2, 0, 1, 1, 0, 7});
+    zero_period.spec = le32({3, 0, 1, 1, 0, 7});
     EXPECT_CONTAINS(load_error(zero_period.build()), "必须大于 0");
 
     Toy huge;
-    huge.spec = le32({2, 1, 1, 0xffffffff, 0, 7});
+    huge.spec = le32({3, 1, 1, 0xffffffff, 0, 7});
     EXPECT_CONTAINS(load_error(huge.build()), "品种数不合理");
 
     Toy duplicate;
-    duplicate.spec = le32({2, 1, 1, 2, 0, 7, 7});
+    duplicate.spec = le32({3, 1, 1, 2, 0, 7, 7});
     EXPECT_CONTAINS(load_error(duplicate.build()), "重复的品种");
 }
 
@@ -446,7 +446,7 @@ TEST(Run, RejectsTargetsThatAddUpToMoreThanTheCapital) {
     const std::string half = "\\00\\00\\00\\00\\00\\00\\e0\\3f";       // 0.5
     const std::string minus_most = "\\00\\00\\00\\00\\00\\00\\e8\\bf"; // -0.75
     Toy both;
-    both.spec = le32({2, 1, 1, 2, 0, 7, 8});
+    both.spec = le32({3, 1, 1, 2, 0, 7, 8});
     both.output = le32({2, 0, 7, 0}) + half + le32({8, 0}) + minus_most;
     EXPECT_CONTAINS(run_error(both), "加起来是 1.25");
 

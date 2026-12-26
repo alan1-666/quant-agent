@@ -15,11 +15,29 @@ pub struct Spec {
     pub warmup_bars: u32,
 }
 
+/// 正股的一次分红或拆股，已经公布、还没生效。只有股票合约有。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CorpAction {
+    pub kind: CorpActionKind,
+    /// 什么时候生效，纳秒：分红在这一刻结算，拆股在这一刻停盘。
+    pub at_ns: i64,
+    /// 分红：每份分多少 ÷ 现在的价格，0.02 就是 2%。金额可能是预估的，后面会变。
+    /// 拆股：一股变几股，一拆八是 8，八合一是 0.125。
+    pub ratio: f64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CorpActionKind {
+    Dividend,
+    Split,
+}
+
 pub(crate) struct Slot {
     pub id: InstrumentId,
     pub series: BarSeries,
     pub funding_rate: f64,
     pub position_weight: f64,
+    pub next_action: Option<CorpAction>,
     pub active: bool,
 }
 
@@ -51,11 +69,14 @@ impl Context<'_> {
     /// 已收盘的 K 线，`get(0)` 是最新的。`active` 的品种保证至少有 `warmup_bars` 根。
     /// 不同品种的 `get(i)` 是同一个窗口；某个品种缺了一个窗口，其他品种的那一根也不会出现
     /// （成员会变的策略：缺的那个品种从头攒，其他品种不受影响）。
+    ///
+    /// 股票合约的价格按分红和拆股换算过，不会有假的跳空，但绝对的高低和成交价不一样，
+    /// 策略重新加载以后也会变：只看比例，不要看某个价位。
     pub fn bars(&self, id: InstrumentId) -> &BarSeries {
         &self.slot(id).series
     }
 
-    /// 最新的资金费率。
+    /// 最近一次结算的资金费率。分红的结算不算在里面。
     pub fn funding_rate(&self, id: InstrumentId) -> f64 {
         self.slot(id).funding_rate
     }
@@ -63,6 +84,12 @@ impl Context<'_> {
     /// 当前实际持仓占本策略资金的比例。
     pub fn position_weight(&self, id: InstrumentId) -> f64 {
         self.slot(id).position_weight
+    }
+
+    /// 下一件已经公布、还没生效的分红或拆股。还没公布的看不到。
+    /// 拆股前后（停盘前 2 小时到恢复后 1 小时）宿主会让这个品种空仓，策略不用自己躲。
+    pub fn next_action(&self, id: InstrumentId) -> Option<CorpAction> {
+        self.slot(id).next_action
     }
 
     /// 当前时刻（这根 K 线收盘的时刻），纳秒。

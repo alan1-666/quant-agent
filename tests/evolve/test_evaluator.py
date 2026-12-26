@@ -151,6 +151,22 @@ def test_only_what_the_score_reads_changes_the_fingerprint(tmp_path):
     refdata[0]["fee"] = "2"
     assert now() != first
 
+    # 股票合约还要看分红、拆股：自己的、锁箱之前的才算
+    refdata[0]["market"] = "EQUITY"
+
+    def with_actions(*actions) -> str:
+        rows = [
+            {"venue": "v", "symbol": s, "effective_ns": at, "amount": x} for s, at, x in actions
+        ]
+        (tmp_path / "corp_actions.json").write_text(
+            json.dumps({"through_ns": len(rows), "actions": rows})
+        )
+        return now()
+
+    stock = with_actions(("A", end - 1, "0.5"))
+    assert with_actions(("A", end - 1, "0.5"), ("B", end - 1, "9"), ("A", end + 1, "9")) == stock
+    assert with_actions(("A", end - 1, "0.6")) != stock
+
     with pytest.raises(ValueError, match="没有编号 9"):
         evaluator.env_sha256(cfg, [9])
     shutil.rmtree(tmp_path / "col/v/A")

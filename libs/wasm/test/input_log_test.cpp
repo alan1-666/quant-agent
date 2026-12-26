@@ -190,7 +190,7 @@ TEST(InputLog, OnlyOneWriterAtATime) {
 TEST(InputLog, TheInputIsOnDiskBeforeTheModuleRuns) {
     TempFile f;
     auto wasm = wasmtime::wat2wasm(R"((module (memory (export "memory") 1)
-        (data (i32.const 0) "\02\00\00\00\01\00\00\00\01\00\00\00\01\00\00\00\00\00\00\00\07\00\00\00")
+        (data (i32.const 0) "\03\00\00\00\01\00\00\00\01\00\00\00\01\00\00\00\00\00\00\00\07\00\00\00")
         (func (export "qs_spec") (result i32) i32.const 0)
         (func (export "qs_input") (param i32) (result i32) i32.const 128)
         (func (export "qs_on_bar") (param i32) (result i32) (loop $l br $l) unreachable)

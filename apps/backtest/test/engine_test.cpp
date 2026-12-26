@@ -223,7 +223,7 @@ constexpr int kAway = 13 * 24 * 60, kAwayLen = 3 * 24 * 60; // 有 3 天不在�
 // 两个品种，每 30 分钟在 {0.5, -0.5} 和 {-0.25, 0.5} 之间切换一次目标。
 std::vector<std::uint8_t> flip_flop(bool rolling) {
     std::string text = R"((module (memory (export "memory") 1)
-      (data (i32.const 0) "\02\00\00\00\01\00\00\00\01\00\00\00\02\00\00\00\0R\00\00\00\01\00\00\00\02\00\00\00")
+      (data (i32.const 0) "\03\00\00\00\01\00\00\00\01\00\00\00\02\00\00\00\0R\00\00\00\01\00\00\00\02\00\00\00")
       (data (i32.const 512) "\02\00\00\00\00\00\00\00\01\00\00\00\00\00\00\00\00\00\00\00\00\00\e0\3f\02\00\00\00\00\00\00\00\00\00\00\00\00\00\e0\bf")
       (data (i32.const 600) "\02\00\00\00\00\00\00\00\01\00\00\00\00\00\00\00\00\00\00\00\00\00\d0\bf\02\00\00\00\00\00\00\00\00\00\00\00\00\00\e0\3f")
       (func (export "qs_spec") (result i32) i32.const 0)
@@ -812,4 +812,387 @@ TEST(Engine, PoolRefusesLeverageAndInconsistentBars) {
     EXPECT_THROW(run(p), std::invalid_argument);
     PoolWorld broken(false, true);
     EXPECT_THROW(run(broken.params()), std::runtime_error);
+}
+
+// ---- 股票合约：分红和拆股 ----
+
+namespace {
+
+// 从第几分钟开始：第一次分红；拆股停盘、恢复；第二次分红，交易所漏结，头三分钟还没有成交
+constexpr int kEx = 1440, kHalt = 2940, kResume = 3045, kMissed = 4320, kFirstTrade = kMissed + 3;
+
+// 先造一条连续的价格（一直拿着、分红又买回来），再按分红和拆股倒推出成交价写进行情。
+// 喂给策略的应该正好是原来那一条。
+struct StockWorld {
+    static constexpr int kMinutes = 4 * 1440;
+    struct Table { // corp_actions.json 里写错一点会怎样
+        int known = 2000, resume = kResume, shares = 4, through = kMinutes;
+        std::string dividend = "2.00000000";
+    };
+    fs::path root = fs::temp_directory_path() / ("quant_stock_" + std::to_string(::getpid()));
+    std::vector<double> o, h, l, c, v;
+    std::vector<std::int64_t> traded; // 收盘的成交价
+
+    StockWorld() {
+        fs::remove_all(root);
+        std::vector<std::int64_t> t, ro, rh, rl;
+        std::vector<double> rv;
+        std::mt19937_64 rng(20261226);
+        double price = 100, scale = 1, shares = 1; // 成交价 = 连续的价格 × scale
+        for (int i = 0; i < kMinutes; ++i) {
+            const bool quiet = (i >= kHalt && i < kResume) || (i >= kMissed && i < kFirstTrade);
+            const double open = price, before = scale, wick = quiet ? 0 : 0.05;
+            const double last = i ? to_double(traded.back(), 4) : 0;
+            price += quiet ? 0 : (static_cast<double>(rng() % 2001) - 1000) / 10'000;
+            if (i == kEx)
+                scale *= (last - 2) / last;
+            if (i == kFirstTrade)
+                scale *= (last - 0.25) / last;
+            if (i == kResume) {
+                scale /= 4;
+                shares = 4;
+            }
+            o.push_back(open);
+            c.push_back(price);
+            h.push_back(std::max(open, price) + wick);
+            l.push_back(std::min(open, price) - wick);
+            v.push_back(quiet ? 0 : 1 + i % 7);
+            auto raw = [](double x) { return static_cast<std::int64_t>(std::llround(x * 10'000)); };
+            const double early = i == kEx ? before : scale; // 那一分钟里先跌的是收盘和最低
+            t.push_back(at(i));
+            ro.push_back(raw(o.back() * early));
+            rh.push_back(raw(h.back() * early));
+            rl.push_back(raw(l.back() * scale));
+            traded.push_back(raw(c.back() * scale));
+            rv.push_back(v.back() * shares);
+        }
+        DatasetWriter bars(root / "col/binance_um/EWYUSDT/bars");
+        bars.add("open_time_ns", std::span<const std::int64_t>(t));
+        bars.add("open", std::span<const std::int64_t>(ro));
+        bars.add("high", std::span<const std::int64_t>(rh));
+        bars.add("low", std::span<const std::int64_t>(rl));
+        bars.add("close", std::span<const std::int64_t>(traded));
+        bars.add("volume", std::span<const double>(rv));
+        bars.finish();
+        // 除息那一刻连着结两次：一次平常的资金费，一次分红，每份 1.90（表里写的是 2.00）
+        const std::vector<std::int64_t> ft{at(0), at(kEx), at(kEx), at(4800)},
+            fr{10'000, 7'000, -1'900'000, 9'000}, fp{1'000'000, 1'000'000, 1'000'000, 250'000},
+            special{0, 0, 1, 0};
+        DatasetWriter funding(root / "col/binance_um/EWYUSDT/funding");
+        funding.add("funding_time_ns", std::span<const std::int64_t>(ft));
+        funding.add("rate", std::span<const std::int64_t>(fr));
+        funding.add("price", std::span<const std::int64_t>(fp));
+        funding.add("special", std::span<const std::int64_t>(special));
+        funding.finish();
+        put(root / "refdata.json", R"({"instruments":[{"id":1,"venue":"binance_um","kind":"perp",
+            "symbol":"EWYUSDT","market":"EQUITY","price_exp":4,"qty_exp":2,"tick":"0.0001","lot":"0.01",
+            "min_notional":"5","maker_fee":"0.0002","taker_fee":"0.0005","slippage":"0.0002"}]})");
+        table({});
+    }
+    ~StockWorld() { fs::remove_all(root); }
+
+    void table(const Table& x) const {
+        auto action = [](const char* kind, int limit, int effective, int resume,
+                         const std::string& versions) {
+            return R"({"venue":"binance_um","symbol":"EWYUSDT","ex_date":"2026-01-02","kind":")" +
+                   std::string(kind) + R"(","reduce_only_ns":)" +
+                   (limit ? std::to_string(at(limit)) : "null") + R"(,"effective_ns":)" +
+                   std::to_string(at(effective)) + R"(,"resume_ns":)" + std::to_string(at(resume)) +
+                   R"(,"versions":[)" + versions + "]}";
+        };
+        auto known = [](int minute, const std::string& what) {
+            return R"({"known_ns":)" + std::to_string(at(minute)) + "," + what + "}";
+        };
+        put(root / "corp_actions.json",
+            R"({"through_ns":)" + std::to_string(at(x.through)) + R"(,"actions":[)" +
+                action("cash_dividend", kEx - 30, kEx, kEx + 1,
+                       known(600, R"("amount":"1.5")") + "," +
+                           known(1000, R"("amount":")" + x.dividend + "\"")) +
+                "," +
+                action("split", 0, kHalt, x.resume,
+                       known(x.known, R"("shares_new":)" + std::to_string(x.shares) +
+                                          R"(,"shares_old":1)")) +
+                "," +
+                action("cash_dividend", 0, kMissed, kMissed + 1,
+                       known(kMissed, R"("amount":"0.25")")) +
+                "]}");
+    }
+
+    // 策略只在第 first、second 分钟收盘时开口，其余时候不说话，也就是沿用上次的目标。
+    Params says(int first, double weight, int second = -1, double then = 0) const {
+        char wat[2048];
+        std::snprintf(wat, sizeof wat, R"((module (memory (export "memory") 1)
+          (data (i32.const 0) "\03\00\00\00\01\00\00\00\01\00\00\00\01\00\00\00\00\00\00\00\01\00\00\00")
+          (data (i32.const 512) "\01\00\00\00\00\00\00\00\01\00\00\00")
+          (func (export "qs_spec") (result i32) i32.const 0)
+          (func (export "qs_input") (param i32) (result i32) i32.const 128)
+          (func (export "qs_panic_buf") (result i32) i32.const 64)
+          (func (export "qs_on_bar") (param i32) (result i32) (local $again i32)
+            (local.set $again (i64.eq (i64.load (i32.const 128)) (i64.const %lld)))
+            (f64.store (i32.const 528)
+              (select (f64.const %.17g) (f64.const %.17g) (local.get $again)))
+            (select (i32.const 512) (i32.const 900)
+              (i32.or (local.get $again) (i64.eq (i64.load (i32.const 128)) (i64.const %lld)))))))",
+                      static_cast<long long>(at(second)), then, weight,
+                      static_cast<long long>(at(first)));
+        const auto wasm = wasmtime::wat2wasm(wat).unwrap();
+        put(root / "says.wasm", {wasm.begin(), wasm.end()});
+        Params p;
+        p.strategy = root / "says.wasm";
+        p.data = root / "col";
+        p.refdata = root / "refdata.json";
+        return p;
+    }
+};
+
+std::int64_t signed_qty(const Fill& f) {
+    return f.side == Side::Buy ? f.qty : -f.qty;
+}
+std::vector<std::pair<std::int64_t, double>> changes(const Result& r) {
+    std::vector<std::pair<std::int64_t, double>> out;
+    for (const auto& t : r.targets)
+        out.emplace_back((t.ts_ns - kStart) / kMin, t.weight);
+    return out;
+}
+using Changes = std::vector<std::pair<std::int64_t, double>>;
+
+} // namespace
+
+TEST(Stock, TheStrategySeesOneContinuousSeries) {
+    StockWorld w;
+    auto p = w.says(1, 0.5);
+    p.input_log = w.root / "input.log";
+    run(p);
+    const auto seen = fed(p.input_log);
+    ASSERT_EQ(seen.size(), w.c.size());
+    for (std::size_t i = 0; i < seen.size(); ++i) {
+        const auto& b = seen[i].bars.at(0);
+        for (const auto& [got, want] :
+             {std::pair{b.open, w.o[i]}, {b.high, w.h[i]}, {b.low, w.l[i]}, {b.close, w.c[i]}})
+            ASSERT_NEAR(got / want, 1, 1e-5) << i;
+        EXPECT_EQ(b.volume, w.v[i]) << i;
+
+        // 下一件：公布了、还没生效的才看得到。第二次分红到除息那一刻才知道，一直看不到
+        const int now = static_cast<int>(i) + 1;
+        const bool dividend = now >= 600 && now < kEx, split = now >= 2000 && now < kHalt;
+        EXPECT_EQ(b.flags, dividend ? wasm::layout::kActionDividend
+                           : split  ? wasm::layout::kActionSplit
+                                    : 0u)
+            << i;
+        EXPECT_EQ(b.action_ns, dividend ? at(kEx) : split ? at(kHalt) : 0) << i;
+        const double amount = now < 1000 ? 1.5 : 2;
+        EXPECT_EQ(b.action_ratio, dividend ? amount / to_double(w.traded[i], 4)
+                                  : split  ? 4
+                                           : 0)
+            << i;
+        // 分红是拿资金费结的，但它不是资金费率
+        EXPECT_EQ(b.funding_rate, now < kEx ? 0.0001 : now < 4800 ? 0.00007 : 0.00009) << i;
+    }
+}
+
+TEST(Stock, TheNextActionIsTheNearestOne) {
+    StockWorld w;
+    w.table({.known = 1200}); // 拆股早早公布：1200 到除息之间，两件都知道
+    auto p = w.says(1, 0.5);
+    p.input_log = w.root / "input.log";
+    run(p);
+    const auto seen = fed(p.input_log);
+    EXPECT_EQ(seen.at(1300).bars.at(0).action_ns, at(kEx));
+    EXPECT_EQ(seen.at(kEx + 1).bars.at(0).action_ns, at(kHalt));
+}
+
+// 从哪一分钟跑起，看到的涨跌都一样，差的只是一个固定的倍数。
+TEST(Stock, ReturnsDoNotDependOnWhereTheRunStarts) {
+    StockWorld w;
+    for (int from : {kEx - 1, kEx, kEx + 1, kHalt + 10, kResume, kResume + 5, kMissed}) {
+        auto p = w.says(1, 0.5);
+        p.from_ns = at(from);
+        p.input_log = w.root / ("from-" + std::to_string(from) + ".log");
+        run(p);
+        const auto seen = fed(p.input_log);
+        ASSERT_EQ(seen.size(), w.c.size() - static_cast<std::size_t>(from));
+        const double level = seen[0].bars[0].open / w.o[static_cast<std::size_t>(from)];
+        for (std::size_t k = 0; k < seen.size(); ++k) {
+            const auto& b = seen[k].bars[0];
+            const std::size_t i = k + static_cast<std::size_t>(from);
+            for (const auto& [got, want] :
+                 {std::pair{b.open, w.o[i]}, {b.high, w.h[i]}, {b.low, w.l[i]}, {b.close, w.c[i]}})
+                ASSERT_NEAR(got / want / level, 1, 1e-5) << "从 " << from << " 跑到 " << i;
+        }
+    }
+}
+
+TEST(Stock, IsFlatAroundASplitAndGetsTheDividendAsRealCash) {
+    StockWorld w;
+    const auto p = w.says(1, 0.5);
+    const auto r = run(p);
+    // 停盘前 2 小时清仓，恢复 1 小时后换回策略原来说的
+    EXPECT_EQ(changes(r), (Changes{{1, 0.5}, {kHalt - 120, 0}, {kResume + 60, 0.5}}));
+
+    std::int64_t position = 0, at_ex = 0;
+    Money cash = r.initial;
+    for (const auto& f : r.fills) {
+        position += signed_qty(f);
+        cash -= notional(f.price, 4, signed_qty(f), 2) + f.fee;
+        if (f.ts_ns < at(kEx))
+            at_ex = position;
+        EXPECT_TRUE(f.ts_ns < at(kHalt - 60) || f.ts_ns >= at(kResume + 60)) << f.ts_ns;
+        if (f.ts_ns < at(kHalt) && f.ts_ns >= at(kHalt - 120))
+            EXPECT_EQ(f.side, Side::Sell);
+    }
+    EXPECT_GT(at_ex, 45'00);
+    EXPECT_GT(position, 180'00); // 拆股以后同样的钱是四倍的股数
+    // 整本账重算一遍：停盘时没有仓位，拆股前后的股数不会混在一起
+    EXPECT_EQ(cash - r.funding + notional(w.traded.back(), 4, position, 2), r.final_equity);
+
+    ASSERT_EQ(r.corp_actions.size(), 1u);
+    const CorpCount& n = r.corp_actions.at("EWYUSDT");
+    EXPECT_EQ(std::tuple(n.dividends, n.settled, n.splits, n.close_outs), std::tuple(2, 1, 1, 0));
+    EXPECT_EQ(n.cash, notional(1'9000, 4, at_ex, 2)); // 按交易所结的 1.90，不是表里的 2.00
+    // 一份跌了 2.00、拿回 1.90，同一分钟记账：权益没有假的尖刺。第二次交易所漏结，是真的亏
+    for (int i = 1; i < StockWorld::kMinutes; ++i) {
+        const Money step =
+            r.equity[static_cast<std::size_t>(i)] - r.equity[static_cast<std::size_t>(i - 1)];
+        if (i == kFirstTrade)
+            EXPECT_NEAR(step, -notional(2500, 4, position, 2), r.initial / 400);
+        else
+            ASSERT_LT(std::abs(step), r.initial / 400) << i;
+    }
+
+    write(r, p, w.root / "out");
+    const auto text = slurp(w.root / "out/result.json");
+    EXPECT_NE(text.find("\"corp_actions\""), std::string::npos);
+    EXPECT_NE(text.find("\"settled\": 1"), std::string::npos);
+}
+
+TEST(Stock, WhatTheStrategySaysDuringTheSplitCountsAfterwards) {
+    StockWorld w;
+    EXPECT_EQ(changes(run(w.says(1, 0.5, kHalt + 30, -0.25))),
+              (Changes{{1, 0.5}, {kHalt - 120, 0}, {kResume + 60, -0.25}}));
+    // 出来的那一分钟正好又开口，听新的
+    EXPECT_EQ(changes(run(w.says(1, 0.5, kResume + 60, -0.25))),
+              (Changes{{1, 0.5}, {kHalt - 120, 0}, {kResume + 60, -0.25}}));
+    // 从来没说过话的，出来时也不替它编一个
+    EXPECT_EQ(changes(run(w.says(kResume + 90, 0.5))),
+              (Changes{{kHalt - 120, 0}, {kResume + 90, 0.5}}));
+}
+
+// 停盘的那一刻才公布，来不及平：按停盘前的价格强制平掉，不拿旧股数去算新价格。
+TEST(Stock, WhatIsLeftAtTheHaltIsClosedOut) {
+    StockWorld w;
+    w.table({.known = kHalt});
+    const auto r = run(w.says(1, 0.5));
+    EXPECT_EQ(changes(r), (Changes{{1, 0.5}, {kHalt, 0}, {kResume + 60, 0.5}}));
+    EXPECT_EQ(r.corp_actions.at("EWYUSDT").close_outs, 1u);
+    std::int64_t position = 0;
+    for (const auto& f : r.fills) {
+        position += signed_qty(f);
+        if (f.ts_ns != at(kHalt))
+            continue;
+        EXPECT_EQ(position, 0);
+        EXPECT_FALSE(f.is_maker);
+        EXPECT_LT(f.price, w.traded[kHalt - 1]);
+        EXPECT_NEAR(to_double(f.price, 4) / to_double(w.traded[kHalt - 1], 4), 1, 0.0003);
+    }
+    // 拿着旧股数去算新价格的话，恢复那一分钟会少掉四分之三
+    for (std::size_t i = kHalt; i < kFirstTrade; ++i)
+        ASSERT_LT(std::abs(r.equity[i] - r.equity[i - 1]), r.initial / 400) << i;
+}
+
+TEST(Stock, AddsNothingWhileTheVenueOnlyTakesReduceOnlyOrders) {
+    StockWorld w;
+    const auto r = run(w.says(kEx - 20, 0.5)); // 除息前 30 分钟起只收减仓的单
+    ASSERT_FALSE(r.fills.empty());
+    EXPECT_GE(r.fills[0].ts_ns, at(kEx + 1));
+    EXPECT_LT(r.fills[0].ts_ns, at(kEx + 20)); // 放开以后自己接着做，不用策略再说一遍
+    EXPECT_EQ(r.risk_rejects + r.venue_rejects, 0u);
+    EXPECT_EQ(r.corp_actions.at("EWYUSDT").cash, 0);
+}
+
+// 除息那一刻才平仓的：分红已经结给它（做空的已经付了），就不能再按除息前的价格成交。
+TEST(Stock, TheDividendIsNotAFreeLunch) {
+    StockWorld w;
+    for (const auto algo : {oms::Algo::PassiveThenCross, oms::Algo::Immediate})
+        for (const double weight : {0.5, -0.5}) {
+            auto p = w.says(1, weight, kEx, 0);
+            p.algo = algo;
+            const auto r = run(p);
+            const auto exit = std::ranges::find_if(
+                r.fills, [&](const Fill& f) { return signed_qty(f) * weight < 0; });
+            ASSERT_NE(exit, r.fills.end());
+            EXPECT_GE(exit->ts_ns, at(kEx + 1));
+            EXPECT_NEAR(to_double(exit->price, 4) / to_double(w.traded[kEx], 4), 1, 0.005);
+            EXPECT_EQ(r.corp_actions.at("EWYUSDT").settled, 1u);
+            for (std::size_t i = kEx - 5; i < kEx + 5; ++i)
+                ASSERT_LT(std::abs(r.equity[i] - r.equity[i - 1]), r.initial / 400) << i;
+        }
+}
+
+TEST(Stock, RefusesToGuessWhatTheTableDoesNotSay) {
+    StockWorld w;
+    auto p = w.says(1, 0.5);
+    auto why = [&](const Params& x) -> std::string {
+        try {
+            run(x);
+        } catch (const wasm::StrategyError& e) {
+            ADD_FAILURE() << "表的问题不是策略的错：" << e.what();
+        } catch (const std::runtime_error& e) {
+            return e.what();
+        }
+        return "";
+    };
+    w.table({.through = StockWorld::kMinutes - 1});
+    EXPECT_NE(why(p).find("EWYUSDT：分红和拆股只查到 2026-01-04，行情到 2026-01-05"),
+              std::string::npos)
+        << why(p);
+    auto shorter = p;
+    shorter.to_ns = at(StockWorld::kMinutes - 1);
+    EXPECT_EQ(why(shorter), "");
+
+    w.table({.resume = kResume + 60}); // 恢复写晚了一小时：那一小时里价格已经是新的
+    EXPECT_NE(why(p).find("恢复时刻"), std::string::npos) << why(p);
+    w.table({.shares = 2});
+    EXPECT_NE(why(p).find("恢复时刻"), std::string::npos) << why(p);
+    w.table({.dividend = "200"});
+    EXPECT_NE(why(p).find("比价格还高"), std::string::npos) << why(p);
+    put(w.root / "corp_actions.json", R"({"actions":[]})"); // 旧格式
+    EXPECT_NE(why(p).find("corp_actions.json"), std::string::npos) << why(p);
+    fs::remove(w.root / "corp_actions.json");
+    EXPECT_NE(why(p).find("没有 corp_actions.json"), std::string::npos) << why(p);
+}
+
+// 中间断了两天，价格真的可能差很多；隔得不久就只能是表错了。
+TEST(Stock, AfterALongGapThePriceMayReallyHaveMoved) {
+    StockWorld w;
+    const auto text = slurp(w.says(1, 0.5).strategy);
+    const std::vector<std::uint8_t> wasm(text.begin(), text.end());
+    const auto refdata = load_refdata(w.root / "refdata.json");
+    for (int gap : {60, 2 * 1440}) {
+        StrategyHost host(wasm, refdata);
+        auto bar = [&](int minute, std::int64_t price) {
+            host.begin(at(minute));
+            host.add(0, {price, price, price, price, 1.0, 0, 0});
+        };
+        bar(kHalt - 1, 100'0000);
+        if (gap < 1440)
+            EXPECT_THROW(bar(kResume + gap, 40'0000), std::runtime_error);
+        else
+            EXPECT_NO_THROW(bar(kResume + gap, 40'0000));
+    }
+
+    // 断开的那段里先分红 2.00、再一拆四、再分红 0.25：100 → 98 → 24.5 → 24.25，一分没涨
+    {
+        wasm::InputLogWriter log(w.root / "gap.log", 0, wasm);
+        StrategyHost host(wasm, refdata);
+        host.set_input_log(&log);
+        for (const auto& [minute, price] :
+             {std::pair{kEx - 1, 100'0000}, {kFirstTrade + 60, 24'2500}}) {
+            host.begin(at(minute));
+            host.add(0, {price, price, price, price, 1.0, 0, 0});
+            host.run(at(minute + 1), false, [](std::uint32_t) { return true; }, false);
+        }
+    }
+    const auto seen = fed(w.root / "gap.log");
+    ASSERT_EQ(seen.size(), 2u);
+    EXPECT_NEAR(seen[1].bars[0].close, seen[0].bars[0].close, 1e-9);
 }

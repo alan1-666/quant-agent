@@ -9,9 +9,16 @@
 // 成员会变的策略，品种在不在名单里也由这里说了算（refdata 里的 members）。研究用的行情只有
 // 在名单里的那几段，实盘的行情一直都有。只有一边认名单，两边选币的范围就不同，跑的不是同一个
 // 组合。所以段外的线不喂给策略，段外的目标不生效；一段在这一分钟收盘时结束，就给一个 0。
+//
+// 股票合约的分红和拆股也在这里处理（refdata 里的 actions）：
+//   1. 价格和成交量换算成连续的。成交价遇到一拆八会一分钟跌 87%，遇到分红会跳空，都不是涨跌。
+//      给策略的价格 = 成交价 × 系数：拆股乘新旧股数之比，分红乘 P ÷ (P − D)，相当于拿到的分红
+//      又买回了合约。系数从 1 开始往后乘，不看未来，所以绝对的高低和从哪天跑起有关。
+//   2. 拆股停盘前 2 小时到恢复后 1 小时一律空仓。仓位不跟着换算，也就不会算错。
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -60,16 +67,31 @@ public:
         call(now_ns, warmup);
         if (!last)
             apply_members(now_ns);
+        apply_splits(now_ns);
         std::erase_if(targets_, [&](const wasm::Target& t) { return !online(t.instrument_id); });
         return targets_;
     }
 
 private:
+    // 一只股票合约走到哪了
+    struct Track {
+        double price = 1.0;         // 给策略的价格 = 成交价 × 它
+        double volume = 1.0;        // 给策略的成交量 = 成交量 ÷ 它
+        std::size_t next = 0;       // 下一件要换算的公司行动
+        std::int64_t close = 0;     // 上一根的收盘价（成交价），0 是还没有
+        std::int64_t at = 0;        // 上一根的开始时刻
+        bool flat = false;          // 在拆股前后的空仓窗口里
+        std::optional<double> said; // 策略最后一次说的目标
+    };
+
     void call(std::int64_t now_ns, bool warmup);
     void apply_members(std::int64_t now_ns);
+    void apply_splits(std::int64_t now_ns);
+    void adjust(std::size_t index, std::int64_t close, wasm::layout::BarInput& in);
 
     wasm::StrategyModule module_;
     std::vector<core::Instrument> instruments_;
+    std::vector<Track> tracks_; // 和 instruments_ 一一对应
     std::int64_t open_time_ns_ = 0;
     std::vector<wasm::layout::BarInput> inputs_;
     std::vector<wasm::Target> targets_;

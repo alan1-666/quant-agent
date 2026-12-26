@@ -5,7 +5,7 @@ use std::sync::Mutex;
 
 use crate::abi::{self, BAR_INPUT, FLAG_ROLLING, FLAG_WARMUP, INPUT_HEADER, SPEC_HEADER};
 use crate::bars::{Aggregator, Bar, BarSeries, MINUTE_NS};
-use crate::strategy::{Context, Slot, Spec, Strategy, Targets};
+use crate::strategy::{Context, CorpAction, CorpActionKind, Slot, Spec, Strategy, Targets};
 
 const PANIC_TEXT_MAX: usize = 1024;
 
@@ -83,6 +83,7 @@ impl<S: Strategy> Host<S> {
                 series: BarSeries::new(spec.warmup_bars as usize),
                 funding_rate: 0.0,
                 position_weight: 0.0,
+                next_action: None,
                 active: !rolling,
             })
             .collect();
@@ -156,6 +157,16 @@ impl<S: Strategy> Host<S> {
             };
             self.slots[index].funding_rate = abi::f64_at(input, at + 56);
             self.slots[index].position_weight = abi::f64_at(input, at + 64);
+            let kind = match abi::u32_at(input, at + 4) & abi::ACTION_MASK {
+                abi::ACTION_DIVIDEND => Some(CorpActionKind::Dividend),
+                abi::ACTION_SPLIT => Some(CorpActionKind::Split),
+                _ => None,
+            };
+            self.slots[index].next_action = kind.map(|kind| CorpAction {
+                kind,
+                at_ns: abi::i64_at(input, at + 72),
+                ratio: abi::f64_at(input, at + 80),
+            });
             self.closed[index] = self.aggregators[index].push(minute);
         }
 
@@ -280,7 +291,7 @@ mod tests {
     fn bar(id: u32, minute: i64, close: f64, funding: f64, position: f64) -> BarInput {
         BarInput {
             instrument_id: id,
-            reserved: 0,
+            flags: 0,
             open_time_ns: minute * MINUTE_NS,
             open: close,
             high: close,
@@ -289,6 +300,8 @@ mod tests {
             volume: 1.0,
             funding_rate: funding,
             position_weight: position,
+            action_ns: 0,
+            action_ratio: 0.0,
         }
     }
 
@@ -353,6 +366,33 @@ mod tests {
             );
         }
         assert_eq!(out, vec![(1, 1.0), (2, 1.0)]);
+    }
+
+    #[test]
+    fn the_next_corporate_action_reaches_the_strategy_and_goes_away() {
+        let mut host = Host::<Toy>::new();
+        let mut seen = |minute: i64, flags: u32| {
+            let mut one = bar(1, minute, 1.0, 0.0, 0.0);
+            (one.flags, one.action_ns, one.action_ratio) = (flags, 77, 0.125);
+            step(&mut host, minute, 0, &[one]);
+            host.slots[0].next_action
+        };
+        let action = |kind| {
+            Some(CorpAction {
+                kind,
+                at_ns: 77,
+                ratio: 0.125,
+            })
+        };
+        assert_eq!(
+            seen(0, abi::ACTION_DIVIDEND),
+            action(CorpActionKind::Dividend)
+        );
+        assert_eq!(
+            seen(1, abi::ACTION_SPLIT | 4), // 不认识的位不影响
+            action(CorpActionKind::Split)
+        );
+        assert_eq!(seen(2, 4), None); // 过去了就没有了
     }
 
     #[test]

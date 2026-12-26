@@ -100,6 +100,11 @@ void Oms::on_md_status(std::uint32_t id, MdState state) {
         l->md = state;
 }
 
+void Oms::set_gate(std::uint32_t id, Gate gate) {
+    if (Leg* l = leg(id))
+        l->gate = gate;
+}
+
 // 订单号，64 位：
 //   策略号是 0：启动秒数 << 32 | 序号。
 //   策略号非 0：(启动秒数 + 序号的高 16 位) << 32 | 策略号 << 16 | 序号的低 16 位。
@@ -176,8 +181,10 @@ void Oms::pump(Leg& l, std::int64_t now_ns, std::vector<Command>& out) {
     bool stale = md_state(l) == MdState::Stale;
     bool reduce_only = circuit == CircuitState::ReduceOnly || stale ||
                        now_ns - l.market_ts_ns > config_.limits.stale_after_ns;
-    if (config_.clamp_to_reduce && reduce_only)
+    if ((config_.clamp_to_reduce && reduce_only) || l.gate == Gate::ReduceOnly)
         goal = std::clamp(goal, std::min<std::int64_t>(held, 0), std::max<std::int64_t>(held, 0));
+    if (l.gate == Gate::Closed && circuit != CircuitState::Flatten)
+        goal = held;
     std::int64_t delta = goal - held;
 
     if (l.live) {

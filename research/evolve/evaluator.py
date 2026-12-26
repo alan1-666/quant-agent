@@ -67,6 +67,12 @@ def env_sha256(cfg: Config, ids: list[int]) -> str:
         if i not in listed:
             raise ValueError(f"品种信息里没有编号 {i}")
         h.update(json.dumps(listed[i], sort_keys=True).encode())
+        if listed[i].get(
+            "market"
+        ):  # 股票合约的分红、拆股也进打分。锁箱以后的不算，不然多公布一次分红就变
+            actions = json.loads(cfg.refdata.with_name("corp_actions.json").read_text())["actions"]
+            mine = [a for a in actions if (a["venue"], a["symbol"]) == (listed[i]["venue"], listed[i]["symbol"]) and a["effective_ns"] <= end]  # fmt: skip
+            h.update(json.dumps(mine, sort_keys=True).encode())
         root = cfg.data_dir / listed[i]["venue"] / listed[i]["symbol"]
         found = sorted(root.glob("*/meta.json"))
         if not found:

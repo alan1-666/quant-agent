@@ -1,12 +1,12 @@
 {
-  "comment": "人查过出处的分红和拆股，盖过雅虎的。versions 按先后写，known 是这个数最早什么时候能查到，查不到就不写，程序当作除息那一刻才知道。没写 versions 的，金额用雅虎的，只是给某个合约加一句说明。contracts 写某个合约和 venue_rules.json 不一样的地方：effective 是停盘或结算的时刻，resume 是恢复。yahoo 是人看过、认定不对的那个雅虎金额。strays 是币安结了、却查不到正股分红的。时刻都是 UTC。",
+  "comment": "人查过出处的分红和拆股，盖过雅虎的。versions 按先后写，known 是这个数最早什么时候能查到，查不到就不写，程序当作除息那一刻才知道。没写 versions 的，金额用雅虎的，只是给某个合约加一句说明。contracts 写某个合约和 venue_rules.json 不一样的地方：effective 是停盘或结算的时刻，resume 是恢复，拆股发生以后要拿 1 分钟线核对：那一分钟的开盘价应该已经是新的。yahoo 是人看过、认定不对的那个雅虎金额。strays 是币安结了、却查不到正股分红的。时刻都是 UTC。",
   "events": [
     {
       "ticker": "SNDK US", "kind": "split", "ex_date": "2026-11-20",
       "versions": [{"shares": [8, 1], "known": "2026-11-11T02:30:26+00:00", "source": "https://www.binance.com/en/support/announcement/detail/45119cc3b6ef4eb8b116057df3895279"}],
       "contracts": {
         "SNDKUSDT": {"effective": "2026-11-20T01:00:00+00:00", "resume": "2026-11-20T02:45:00+00:00", "source": "https://www.binance.com/en/support/announcement/detail/81348a552af64764b5b1e1fcfd136c45"},
-        "xyz:SNDK": {"source": "https://docs.trade.xyz/perpetuals/corporate-actions/2026-11-19-sandisk-stock-split"}
+        "xyz:SNDK": {"resume": "2026-11-20T01:00:00+00:00", "source": "https://docs.trade.xyz/perpetuals/corporate-actions/2026-11-19-sandisk-stock-split", "note": "公告只说最晚 14:30 前恢复，恢复时刻是从 1 分钟线看的"}
       }
     },
     {
@@ -14,7 +14,7 @@
       "versions": [{"shares": [1, 8], "known": "2026-12-02T07:45:22+00:00", "source": "https://www.binance.com/en/support/announcement/detail/5f2cc058fe394433a86dc8fd57dcafd9"}],
       "contracts": {
         "SNXXUSDT": {"effective": "2026-12-08T01:00:00+00:00", "resume": "2026-12-08T02:45:00+00:00", "source": "https://www.binance.com/en/support/announcement/detail/ff5b128950214e5bb78bc000f5c6cd44"},
-        "xyz:SNXX": {"source": "https://docs.trade.xyz/perpetuals/corporate-actions/2026-12-07-snxx-reverse-split"}
+        "xyz:SNXX": {"resume": "2026-12-08T01:30:00+00:00", "source": "https://docs.trade.xyz/perpetuals/corporate-actions/2026-12-07-snxx-reverse-split", "note": "公告只说最晚 14:30 前恢复，恢复时刻是从 1 分钟线看的"}
       }
     },
     {
@@ -40,7 +40,7 @@
     {
       "ticker": "285A JT", "kind": "split", "ex_date": "2026-09-29",
       "versions": [{"shares": [3, 1], "known": "2026-08-13T08:14:03+00:00", "source": "https://www.boerse-express.com/news/articles/kioxia-aktie-3-zu-1-split-zum-1-oktober-938267"}],
-      "contracts": {"xyz:KIOXIA": {"reduce_only": "2026-09-28T06:30:00+00:00", "effective": "2026-09-28T06:35:00+00:00", "resume": "2026-09-28T07:30:00+00:00", "source": "https://docs.trade.xyz/perpetuals/corporate-actions/2026-09-28-kioxia-stock-split"}}
+      "contracts": {"xyz:KIOXIA": {"reduce_only": "2026-09-28T06:30:00+00:00", "effective": "2026-09-28T06:35:00+00:00", "resume": "2026-09-28T08:00:00+00:00", "source": "https://docs.trade.xyz/perpetuals/corporate-actions/2026-09-28-kioxia-stock-split", "note": "公告估计 07:30 恢复，1 分钟线上是 08:00"}}
     },
 
     {

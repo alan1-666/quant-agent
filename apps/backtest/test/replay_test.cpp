@@ -33,7 +33,7 @@ constexpr std::int64_t kStart = 1'767'225'600'000'000'000; // 2026-01-01 00:00 U
 // 内部状态是调用次数，所以重启后从头数，重放时不重建模块就会错位。
 constexpr const char* kReader = R"((module (memory (export "memory") 1)
     (global $calls (mut i32) (i32.const 0))
-    (data (i32.const 0) "\02\00\00\00\01\00\00\00\01\00\00\00\01\00\00\00\00\00\00\00\01\00\00\00")
+    (data (i32.const 0) "\03\00\00\00\01\00\00\00\01\00\00\00\01\00\00\00\00\00\00\00\01\00\00\00")
     (data (i32.const 512) "\01\00\00\00\00\00\00\00\01\00\00\00\00\00\00\00")
     (func (export "qs_spec") (result i32) i32.const 0)
     (func (export "qs_input") (param i32) (result i32) i32.const 128)
@@ -198,7 +198,7 @@ TEST(Replay, RestartRebuildsTheModuleAtTheSamePlace) {
     {
         // 第一次启动死在写日志的半路上
         std::ofstream half(w.log, std::ios::binary | std::ios::app);
-        half.write("\x58\x00\x00\x00\xa7\xff\xff\xff\x01\x02", 10);
+        half.write("\x68\x00\x00\x00\x97\xff\xff\xff\x01\x02", 10); // 一条是 16 + 88 = 104 字节
     }
     live.boot(20, 50); // 预热 20 根，再跑 50 根
     live.boot(0, 7);
@@ -225,7 +225,7 @@ TEST(Replay, HalfWrittenTailIsReportedNotReplayed) {
     fs::resize_file(w.log, fs::file_size(w.log) - 1);
     auto r = replay(live.strategy, w.log);
     EXPECT_EQ(r.calls.size(), 9u);
-    EXPECT_EQ(r.tail_bytes, 8u + 88u + 8u - 1u);
+    EXPECT_EQ(r.tail_bytes, 8u + 104u + 8u - 1u);
 }
 
 TEST(Replay, AChangedByteOrAnotherModuleIsRefused) {

@@ -208,6 +208,12 @@ def test_job_left_queued_by_a_dead_server_is_picked_up_by_the_next_one(s):
     assert s.cfg.run_backtest.calls == 1
 
 
+def test_a_new_dividend_table_makes_old_results_stale(s):
+    before = env_fingerprint(s.cfg)
+    s.cfg.refdata.with_name("corp_actions.json").write_text("{}")
+    assert env_fingerprint(s.cfg) != before
+
+
 def test_strategy_failure_is_recorded_and_not_rerun(s):
     s.cfg.run_backtest = FakeRunner(code=1, stderr="策略出错：fuel 用完")
     s2 = Session(s.cfg)

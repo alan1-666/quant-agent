@@ -30,6 +30,28 @@ struct Member {
     std::int64_t start_ns{}, end_ns{};
 };
 
+// 正股的一次分红或拆股，落到某个合约上。
+struct CorpAction {
+    enum class Kind : std::uint8_t { Dividend, Split } kind{};
+    std::string ex_date; // 除息日或拆股日，报错时说是哪一件
+    // 同一件事会改几次，比如先有预估的金额，后有确定的。从 known_ns 起才能知道这一版。
+    struct Version {
+        std::int64_t known_ns{};
+        Money amount{};                          // 分红：每一份合约多少，合约的计价单位
+        std::int64_t shares_new{}, shares_old{}; // 拆股：一拆八是 8 和 1，八合一是 1 和 8
+    };
+    std::int64_t
+        reduce_only_ns{};        // 交易所从这一刻起只收减仓的单，到 resume_ns 为止。0 是没有这一段
+    std::int64_t effective_ns{}; // 分红在这一刻结算，拆股在这一刻停盘
+    std::int64_t resume_ns{};    // 恢复交易。拆股从这一刻起是新的价格
+    std::vector<Version> versions; // 按写进表里的先后，以后面的为准
+
+    // 到 at 为止知道的最后一版，还不知道有这件事返回空。
+    const Version* known(std::int64_t at) const;
+    // 从哪一刻起，成交价是新的。
+    std::int64_t price_ns() const { return kind == Kind::Split ? resume_ns : effective_ns; }
+};
+
 struct Instrument {
     std::uint32_t id{};
     std::string venue; // 场所，也是数据目录的名字：binance_um、hyperliquid、uniswap_v3_arb
@@ -50,7 +72,14 @@ struct Instrument {
     // 按成交额进出名单的品种，哪几段时间在名单里，从早到晚。空的就是一直在。只对声明了成员会变的策略
     // 起作用，这个判断在 apps/backtest/strategy_host
     std::vector<Member> members;
+    // 下面三个只有股票合约有，来自 refdata.json 旁边的 corp_actions.json（research.events.actions
+    // 导出）
+    std::string market;              // 正股在哪个市场，比如 EQUITY。空的就不是股票合约
+    std::vector<CorpAction> actions; // 按 price_ns 从早到晚
+    std::int64_t actions_until_ns{}; // 查到哪一刻为止，再往后有没有分红不知道。0 是没有那份文件
 
+    // 交易所在 at 这一刻是不是因为分红只收减仓的单。
+    bool reduce_only_at(std::int64_t at) const;
     // at 起（含）最早在名单里的时刻。at 就在名单里返回 at，以后都不在返回 INT64_MAX。
     std::int64_t next_listed(std::int64_t at) const;
 };

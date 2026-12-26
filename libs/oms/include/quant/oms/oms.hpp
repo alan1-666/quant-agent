@@ -62,6 +62,14 @@ struct Config {
     risk::Limits limits;
 };
 
+// 一个品种现在能下什么单（除息前后）。和熔断分开：不报警，不看 clamp_to_reduce。
+// 放开以后自己接着做完。
+enum class Gate : std::uint8_t {
+    Open,
+    ReduceOnly, // 交易所只收减仓的：目标收到「现在的持仓」和 0 之间
+    Closed,     // 挂着的撤掉，什么都不发。只有熔断平仓不受它管
+};
+
 struct Command {
     enum class Kind : std::uint8_t { New, Cancel, Query } kind{};
     core::OrderRequest order; // Cancel / Query 只用到 cl_id 和 instrument_id
@@ -90,6 +98,7 @@ public:
     // 行情源报的状态。instrument_id = 0 是整个场所，和单个品种的分开记，取更糟的那个：
     // 单个品种陈旧，要等这个品种自己报恢复。
     void on_md_status(std::uint32_t instrument_id, core::MdStatus::State state);
+    void set_gate(std::uint32_t instrument_id, Gate gate);
     // 账户权益，用来查杠杆。
     void on_equity(Money equity) { equity_ = equity; }
 
@@ -166,6 +175,7 @@ private:
         int venue_rejects = 0;        // 连续被交易所拒了几次，越多歇得越久
         bool paused = false;          // 被拒太多次，等目标数量变了再试
         core::MdStatus::State md{};
+        Gate gate{};
         std::optional<Live> live;
     };
 

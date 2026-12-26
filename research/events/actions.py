@@ -305,6 +305,13 @@ def _ns(at: datetime | None) -> int | None:
     return at and int(at.timestamp()) * 1_000_000_000
 
 
+def through(yahoo: dict) -> int:
+    """正股的分红、拆股查到哪一刻为止，纳秒。雅虎没说是什么时候取的，拿汇率表的最后一天算，只会偏早。
+    回测的行情超过这一刻就拒绝跑：后面有没有分红还不知道。"""
+    last = max(day for rates in yahoo["fx"].values() for day, _ in rates)
+    return _ns(datetime.combine(date.fromisoformat(last), time(), UTC))
+
+
 def export(conn) -> list[dict]:
     """给回测和交易机读的：一个合约一件事一条，按生效时刻排。金额换成合约的计价单位，数值都是十进制字符串。"""
     rows = conn.execute(
@@ -355,7 +362,8 @@ def main(argv: list[str] | None = None) -> None:
             actions = export(conn)
     path = args.root / "corp_actions.json"
     tmp = path.with_suffix(".part")
-    tmp.write_text(json.dumps({"actions": actions}, indent=1) + "\n")
+    table = {"through_ns": through(inputs.yahoo), "actions": actions}
+    tmp.write_text(json.dumps(table, indent=1) + "\n")
     tmp.rename(path)
 
     findings += more

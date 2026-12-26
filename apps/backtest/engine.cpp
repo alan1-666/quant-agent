@@ -1,7 +1,9 @@
 #include "engine.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <fstream>
 #include <iterator>
 #include <optional>
@@ -29,7 +31,8 @@ struct Feed {
     Instrument info;
     std::optional<Dataset> bars, funding; // 资金费只有永续有
     std::span<const std::int64_t> t, o, h, l, c, ft, fr,
-        fp;                               // f 开头的是资金费：结算时间、费率、价格
+        fp,                               // f 开头的是资金费：结算时间、费率、价格
+        special;                          // 1 是分红的结算。结过分红的品种才有这一列
     std::span<const double> v, liquidity; // 流动性和 gas 价只有池子有
     std::span<const std::int64_t> gas;
     std::size_t next = 0, end = 0; // 下一根还没用的行；用到哪一行为止
@@ -38,6 +41,8 @@ struct Feed {
     bool online = false;           // 上线了，还没下线
     std::size_t next_funding = 0;
     std::int64_t last_rate = 0;
+    std::int64_t traded = 0;                               // 最近一根有成交的线，它的开始时刻
+    std::vector<std::pair<std::size_t, std::int64_t>> due; // 还没入账的分红：第几行、当时的持仓
 
     // absent：没有这个目录。该不该有，等知道了从哪天跑起再查。
     Feed(Instrument i, const std::filesystem::path& dir, bool absent) : info(std::move(i)) {
@@ -55,6 +60,8 @@ struct Feed {
             ft = funding->i64("funding_time_ns");
             fr = funding->i64("rate");
             fp = funding->i64("price");
+            if (funding->has("special"))
+                special = funding->i64("special");
         } else {
             liquidity = bars->f64("liquidity");
             gas = bars->i64("gas_price_wei");
@@ -64,6 +71,25 @@ struct Feed {
 
 double usd(Money m) {
     return static_cast<double>(m) / static_cast<double>(kMoneyOne);
+}
+
+// 除息前半小时交易所只收减仓的单。从除息那一刻起，到有了除息后的第一笔成交为止，什么都不发：这时
+// 最近的成交价还是除息前的，按它平多等于白拿一次分红，按它平空等于白赔一次，都是假的。
+oms::Gate gate_of(const Feed& f, std::int64_t now) {
+    for (const auto& a : f.info.actions)
+        if (a.kind == CorpAction::Kind::Dividend && a.effective_ns <= now &&
+            f.traded < a.effective_ns)
+            return oms::Gate::Closed;
+    return f.info.reduce_only_at(now) ? oms::Gate::ReduceOnly : oms::Gate::Open;
+}
+
+std::string utc_day(std::int64_t ns) {
+    using namespace std::chrono;
+    const year_month_day d{floor<days>(sys_time<nanoseconds>{nanoseconds{ns}})};
+    char s[16];
+    std::snprintf(s, sizeof s, "%04d-%02u-%02u", static_cast<int>(d.year()),
+                  static_cast<unsigned>(d.month()), static_cast<unsigned>(d.day()));
+    return s;
 }
 
 } // namespace
@@ -117,6 +143,17 @@ Result run(const Params& p) {
                                      "：没有这个目录，可是这段时间它在名单里");
     if (start >= stop)
         throw wasm::StrategyError("这几个品种没有共同的时间段");
+    for (const auto& f : feeds) {
+        // 漏一次分红，账上就多亏一次；漏一次拆股，就是一分钟亏掉八成。宁可不跑
+        if (f.info.market.empty() || stop <= f.info.actions_until_ns)
+            continue;
+        const std::string until = f.info.actions_until_ns
+                                      ? "只查到 " + utc_day(f.info.actions_until_ns)
+                                      : "还没有（refdata.json 旁边没有 corp_actions.json）";
+        throw std::runtime_error(f.info.symbol + "：分红和拆股" + until + "，行情到 " +
+                                 utc_day(stop) + "。先跑 research.events.sources 和 " +
+                                 "research.events.actions，或者把 --to 往前调");
+    }
     for (auto& f : feeds) {
         f.next = row(f.t, start);
         f.end = row(f.t, stop);
@@ -149,6 +186,14 @@ Result run(const Params& p) {
 
     Result r;
     r.initial = p.capital;
+    for (const auto& i : instruments) {
+        if (i.market.empty())
+            continue;
+        CorpCount& n = r.corp_actions[i.symbol];
+        for (const auto& a : i.actions)
+            if (start <= a.effective_ns && a.effective_ns < stop)
+                ++(a.kind == CorpAction::Kind::Split ? n.splits : n.dividends);
+    }
     std::vector<oms::Command> cmds;
     std::vector<ExecReport> reports;
     std::map<std::uint32_t, double> standing; // 每个品种当前生效的目标
@@ -169,6 +214,17 @@ Result run(const Params& p) {
             last->second = weight;
             r.targets.push_back({now, id, weight});
         }
+    };
+
+    // 强制平掉一个品种剩下的持仓，挂单一起作废。价格是它最近的收盘价加滑点。返回平了几次。
+    auto close_out = [&](std::uint32_t id, std::int64_t at) {
+        sim.close_out(id, at, reports);
+        oms.on_closed_out(id);
+        const auto fills = std::exchange(reports, {});
+        for (const auto& e : fills)
+            record_fill(e);
+        record_target(at, id, 0.0);
+        return fills.size();
     };
 
     // 把订单管理的命令交给成交模型，把回报送回去，直到两边都没有新东西。
@@ -202,6 +258,7 @@ Result run(const Params& p) {
     }
     r.times_ns.reserve(minutes);
     r.equity.reserve(minutes);
+    std::int64_t previous = start - 1; // 上一根的开始时刻
     for (;;) {
         // 下一个有数据的分钟。某个品种这一分钟没有数据，就当它停牌：
         // 不撮合、不喂给策略，订单留着，权益按最近的收盘价算。
@@ -212,6 +269,14 @@ Result run(const Params& p) {
         if (open_time == INT64_MAX)
             break;
         std::int64_t now = open_time + kMinuteNs; // 这一分钟收盘的时刻
+
+        // 股票合约：拆股停盘时策略早就空仓了，还剩的零头按停盘前的价格平掉，不换算成新的股数
+        for (const auto& i : instruments)
+            for (const auto& a : i.actions)
+                if (a.kind == CorpAction::Kind::Split && previous < a.effective_ns &&
+                    a.effective_ns <= open_time)
+                    r.corp_actions[i.symbol].close_outs += close_out(i.id, open_time);
+        previous = open_time;
 
         // 1. 这根 K 线撮合上一分钟留下的订单
         for (auto& f : feeds) {
@@ -229,16 +294,41 @@ Result run(const Params& p) {
             }
             f.close = f.c[i];
             f.online = true;
+            if (f.v[i] > 0)
+                f.traded = open_time;
             sim.on_bar(f.info.id, bar, reports);
         }
+        for (const auto& f : feeds)
+            if (!f.info.actions.empty())
+                oms.set_gate(f.info.id, gate_of(f, now));
         settle(now);
 
         // 2. 资金费：结算时刻落在这一分钟的结束（含）之前的，都在这里结
-        for (auto& f : feeds)
+        for (auto& f : feeds) {
             for (; f.next_funding < f.ft.size() && f.ft[f.next_funding] <= now; ++f.next_funding) {
-                f.last_rate = f.fr[f.next_funding];
-                sim.on_funding(f.info.id, f.last_rate, f.fp[f.next_funding]);
+                const std::size_t k = f.next_funding;
+                if (!f.special.empty() && f.special[k] != 0) {
+                    f.due.emplace_back(k, sim.position(f.info.id));
+                    continue;
+                }
+                f.last_rate = f.fr[k];
+                sim.on_funding(f.info.id, f.last_rate, f.fp[k]);
             }
+            // 分红也走资金费结算，钱是真的，但它不是费率，不给策略看。金额按结算那一刻的持仓算，
+            // 等结算以后第一笔成交的那一根才入账：在那之前最近的成交价还是除息前的，先入账的话
+            // 权益会凭空高出一截再掉回来，回撤和日收益都跟着错
+            if (f.due.empty() || f.traded != open_time)
+                continue;
+            CorpCount& n = r.corp_actions[f.info.symbol];
+            std::erase_if(f.due, [&](const auto& due) {
+                const auto [k, position] = due;
+                if (f.ft[k] == now)
+                    return false;
+                n.cash -= sim.on_funding(f.info.id, f.fr[k], f.fp[k], position);
+                ++n.settled;
+                return true;
+            });
+        }
 
         // 成员会变时，这是它下线前的最后一根：持仓强制平掉。一直到回测结束都有数据的不算下线。
         if (rolling)
@@ -247,13 +337,7 @@ Result run(const Params& p) {
                 if (!f.present || now >= stop || next - open_time <= kOfflineNs)
                     continue;
                 f.online = false;
-                sim.close_out(f.info.id, now, reports);
-                oms.on_closed_out(f.info.id);
-                for (const auto& e : std::exchange(reports, {})) {
-                    record_fill(e);
-                    ++r.close_outs;
-                }
-                record_target(now, f.info.id, 0.0);
+                r.close_outs += close_out(f.info.id, now);
             }
 
         // 3. 行情和权益交给订单管理
@@ -421,6 +505,12 @@ void write(const Result& r, const Params& p, const std::filesystem::path& out) {
         doc["missing_minutes"][symbol] = minutes;
     if (r.rolling)
         doc["rolling"] = {{"close_outs", r.close_outs}};
+    for (const auto& [symbol, n] : r.corp_actions)
+        doc["corp_actions"][symbol] = {{"dividends", n.dividends},
+                                       {"settled", n.settled},
+                                       {"cash", money(n.cash)},
+                                       {"splits", n.splits},
+                                       {"close_outs", n.close_outs}};
     if (r.pool)
         doc["pool"] = {
             {"gas", money(r.gas)}, {"reverts", r.reverts}, {"impact_rejects", r.impact_rejects}};

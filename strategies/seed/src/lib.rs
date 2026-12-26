@@ -78,7 +78,7 @@ mod tests {
             let open_time_ns = (i as i64 + 1) * HOUR_NS - 60_000_000_000;
             let bar = BarInput {
                 instrument_id: BTCUSDT,
-                reserved: 0,
+                flags: 0,
                 open_time_ns,
                 open: close,
                 high: close,
@@ -87,6 +87,8 @@ mod tests {
                 volume: 1.0,
                 funding_rate: 0.0,
                 position_weight: 0.0,
+                action_ns: 0,
+                action_ratio: 0.0,
             };
             let bytes = encode_input(open_time_ns + 60_000_000_000, 0, &[bar]);
             host.input_buffer(bytes.len())[..bytes.len()].copy_from_slice(&bytes);
@@ -144,7 +146,7 @@ mod tests {
             let open_time_ns = i as i64 * 60_000_000_000;
             let bar = BarInput {
                 instrument_id: BTCUSDT,
-                reserved: 0,
+                flags: 0,
                 open_time_ns,
                 open: price,
                 high: price,
@@ -153,6 +155,8 @@ mod tests {
                 volume: 1.0,
                 funding_rate: 0.0,
                 position_weight: 0.0,
+                action_ns: 0,
+                action_ratio: 0.0,
             };
             inputs.push(encode_input(open_time_ns + 60_000_000_000, 0, &[bar]));
         }

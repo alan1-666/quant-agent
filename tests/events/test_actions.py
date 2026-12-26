@@ -301,7 +301,9 @@ def test_main_exits_3_until_someone_explains(database_url, tmp_path, monkeypatch
     monkeypatch.setattr(actions, "load", lambda root: make(missed, events=[note]))
     actions.main(["--root", str(tmp_path)])
     assert "2026-06-15 EWYUSDT：该结没结。没查到为什么" in capsys.readouterr().out
-    assert [a["symbol"] for a in json.loads((tmp_path / "corp_actions.json").read_text())["actions"]] == ["EWYUSDT", "xyz:EWY"]  # fmt: skip
+    table = json.loads((tmp_path / "corp_actions.json").read_text())
+    assert [a["symbol"] for a in table["actions"]] == ["EWYUSDT", "xyz:EWY"]
+    assert table["through_ns"] == at("09-29T00:00").timestamp() * 1e9  # 汇率表的最后一天
 
 
 def test_missing_raw_data_stops_before_touching_the_tables(tmp_path):

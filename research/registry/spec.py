@@ -7,7 +7,7 @@ agent 本来就要它。模块没有任何导入，碰不到文件和网络，�
 import os
 import subprocess
 
-ABI = 2  # 和 libs/wasm/include/quant/wasm/abi.hpp 的 SpecHeader 是同一版：头四个数是版本、周期、预热根数、品种数
+ABI = 3  # 和 libs/wasm/include/quant/wasm/abi.hpp 的 SpecHeader 是同一版：头四个数是版本、周期、预热根数、品种数
 READ = """
 const { exports } = new WebAssembly.Instance(new WebAssembly.Module(require("fs").readFileSync(0)));
 const at = exports.qs_spec() >>> 0;

@@ -10,7 +10,7 @@ pub mod math;
 mod strategy;
 
 pub use bars::{Bar, BarSeries};
-pub use strategy::{Context, InstrumentId, Spec, Strategy, Targets};
+pub use strategy::{Context, CorpAction, CorpActionKind, InstrumentId, Spec, Strategy, Targets};
 
 /// 把一个策略类型导出成 wasm 模块的四个函数（见 [`abi`]）。
 ///

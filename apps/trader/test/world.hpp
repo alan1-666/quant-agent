@@ -87,7 +87,7 @@ inline std::vector<std::uint8_t> constant_strategy(double weight, std::uint32_t 
                                                    std::int64_t trap_from = 0) {
     char wat[4096];
     std::snprintf(wat, sizeof wat, R"((module (memory (export "memory") 1)
-        (data (i32.const 0) "\02\00\00\00\01\00\00\00\01\00\00\00\01\00\00\00\00\00\00\00\%02x\00\00\00")
+        (data (i32.const 0) "\03\00\00\00\01\00\00\00\01\00\00\00\01\00\00\00\00\00\00\00\%02x\00\00\00")
         (data (i32.const 512) "\01\00\00\00\00\00\00\00\%02x\00\00\00\00\00\00\00")
         (func (export "qs_spec") (result i32) i32.const 0)
         (func (export "qs_input") (param i32) (result i32) i32.const 128)
@@ -107,7 +107,7 @@ inline std::vector<std::uint8_t> constant_strategy(double weight, std::uint32_t 
 inline std::vector<std::uint8_t> garbled_strategy(bool at_load) {
     const std::string text = "i32.const 0", trap = "unreachable";
     return wasmtime::wat2wasm(R"((module (memory (export "memory") 1)
-        (data (i32.const 0) "\02\00\00\00\01\00\00\00\01\00\00\00\01\00\00\00\00\00\00\00\01\00\00\00")
+        (data (i32.const 0) "\03\00\00\00\01\00\00\00\01\00\00\00\01\00\00\00\00\00\00\00\01\00\00\00")
         (data (i32.const 64) "\02\00\00\00\ff\fe")
         (func (export "qs_input") (param i32) (result i32) i32.const 128)
         (func (export "qs_panic_buf") (result i32) i32.const 64)
@@ -123,7 +123,7 @@ inline std::vector<std::uint8_t> slow_to_compile_strategy(unsigned seed) {
     std::mt19937 rng(seed);
     auto local = [&] { return " " + std::to_string(1 + static_cast<unsigned>(rng()) % kLocals); };
     std::string wat = R"((module (memory (export "memory") 1)
-        (data (i32.const 0) "\02\00\00\00\01\00\00\00\01\00\00\00\01\00\00\00\00\00\00\00\01\00\00\00")
+        (data (i32.const 0) "\03\00\00\00\01\00\00\00\01\00\00\00\01\00\00\00\00\00\00\00\01\00\00\00")
         (func (export "qs_spec") (result i32) i32.const 0)
         (func (export "qs_input") (param i32) (result i32) i32.const 128)
         (func (export "qs_panic_buf") (result i32) i32.const 64)
@@ -141,7 +141,7 @@ inline std::vector<std::uint8_t> slow_to_compile_strategy(unsigned seed) {
 inline std::vector<std::uint8_t> flip_strategy(double weight) {
     char wat[4096];
     std::snprintf(wat, sizeof wat, R"((module (memory (export "memory") 1)
-        (data (i32.const 0) "\02\00\00\00\01\00\00\00\01\00\00\00\01\00\00\00\00\00\00\00\01\00\00\00")
+        (data (i32.const 0) "\03\00\00\00\01\00\00\00\01\00\00\00\01\00\00\00\00\00\00\00\01\00\00\00")
         (data (i32.const 512) "\01\00\00\00\00\00\00\00\01\00\00\00\00\00\00\00")
         (func (export "qs_spec") (result i32) i32.const 0)
         (func (export "qs_input") (param i32) (result i32) i32.const 128)
@@ -160,7 +160,7 @@ inline std::vector<std::uint8_t> flip_strategy(double weight) {
 inline std::vector<std::uint8_t> slow_to_run_strategy(double weight) {
     char wat[4096];
     std::snprintf(wat, sizeof wat, R"((module (memory (export "memory") 1)
-        (data (i32.const 0) "\02\00\00\00\01\00\00\00\01\00\00\00\01\00\00\00\00\00\00\00\01\00\00\00")
+        (data (i32.const 0) "\03\00\00\00\01\00\00\00\01\00\00\00\01\00\00\00\00\00\00\00\01\00\00\00")
         (data (i32.const 512) "\01\00\00\00\00\00\00\00\01\00\00\00\00\00\00\00")
         (func (export "qs_spec") (result i32) i32.const 0)
         (func (export "qs_input") (param i32) (result i32) i32.const 128)
@@ -188,7 +188,7 @@ inline std::vector<std::uint8_t> slow_memory_strategy(int at_load, int per_call)
         chain = "(i32.load " + chain + ")";
     auto crawl = [](int n) { return "(call $crawl (i32.const " + std::to_string(n) + "))"; };
     return wasmtime::wat2wasm(R"((module (memory (export "memory") 1024)
-        (data (i32.const 0) "\02\00\00\00\01\00\00\00\01\00\00\00\01\00\00\00\00\00\00\00\01\00\00\00")
+        (data (i32.const 0) "\03\00\00\00\01\00\00\00\01\00\00\00\01\00\00\00\00\00\00\00\01\00\00\00")
         (data (i32.const 512) "\01\00\00\00\00\00\00\00\01\00\00\00\00\00\00\00")
         (func $crawl (param $n i32) (local $p i32)
             (if (i32.eqz (local.get $n)) (then (return)))
@@ -224,7 +224,7 @@ inline std::vector<std::uint8_t> slow_memory_strategy(int at_load, int per_call)
 inline std::vector<std::uint8_t> exit_once_strategy(double weight, std::int64_t exit_at) {
     char wat[4096];
     std::snprintf(wat, sizeof wat, R"((module (memory (export "memory") 1)
-        (data (i32.const 0) "\02\00\00\00\01\00\00\00\01\00\00\00\01\00\00\00\00\00\00\00\01\00\00\00")
+        (data (i32.const 0) "\03\00\00\00\01\00\00\00\01\00\00\00\01\00\00\00\00\00\00\00\01\00\00\00")
         (data (i32.const 520) "\01\00\00\00")
         (func (export "qs_spec") (result i32) i32.const 0)
         (func (export "qs_input") (param i32) (result i32) i32.const 128)
@@ -243,7 +243,7 @@ inline std::vector<std::uint8_t> exit_once_strategy(double weight, std::int64_t 
 inline std::vector<std::uint8_t> funding_strategy(double scale) {
     char wat[4096];
     std::snprintf(wat, sizeof wat, R"((module (memory (export "memory") 1)
-        (data (i32.const 0) "\02\00\00\00\01\00\00\00\01\00\00\00\01\00\00\00\00\00\00\00\01\00\00\00")
+        (data (i32.const 0) "\03\00\00\00\01\00\00\00\01\00\00\00\01\00\00\00\00\00\00\00\01\00\00\00")
         (data (i32.const 512) "\01\00\00\00\00\00\00\00\01\00\00\00\00\00\00\00")
         (func (export "qs_spec") (result i32) i32.const 0)
         (func (export "qs_input") (param i32) (result i32) i32.const 128)
@@ -301,10 +301,10 @@ inline std::vector<std::uint8_t> share_strategy(std::uint32_t declared, double g
             (br_if $clear (i32.lt_u (local.tee $i (i32.add (local.get $i) (i32.const 1)))
                                     (i32.const %u))))
         (local.set $i (i32.const 0))
-        (loop $share ;; 第 i 根线：品种号在 4096 + 16 + 72 × i，它的目标在 1040 + 16 ×（品种号 − 1）
+        (loop $share ;; 第 i 根线：品种号在 4096 + 16 + 88 × i，它的目标在 1040 + 16 ×（品种号 − 1）
             (f64.store
                 (i32.add (i32.const 1024) (i32.shl
-                    (i32.load (i32.add (i32.const 4112) (i32.mul (local.get $i) (i32.const 72))))
+                    (i32.load (i32.add (i32.const 4112) (i32.mul (local.get $i) (i32.const 88))))
                     (i32.const 4)))
                 (f64.div (f64.const %.17g) (f64.convert_i32_u (i32.load (i32.const 4104)))))
             (br_if $share (i32.lt_u (local.tee $i (i32.add (local.get $i) (i32.const 1)))

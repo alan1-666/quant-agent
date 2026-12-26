@@ -1,5 +1,5 @@
 {
-  "comment": "正股分红、拆股时，两家交易所的常规做法。人维护，每条带出处和生效日期；哪一次和这里不一样，写进 corp_actions.json。时刻都是当地时间：eve 是除息日前一个日历日，ex 是除息日当天，last 是除息日之前最后一个交易日；open 和 close 是那天常规时段的开盘和收盘。",
+  "comment": "正股分红、拆股时，两家交易所的常规做法。人维护，每条带出处和生效日期；哪一次和这里不一样，写进 corp_actions.json。时刻都是当地时间：eve 是除息日前一个日历日，ex 是除息日当天，last 是除息日之前最后一个交易日；open 和 close 是那天常规时段的开盘和收盘。拆股的 resume 是最晚什么时候恢复，实际常常早得多，发生以后要在 corp_actions.json 里改成实际的。",
   "markets": {
     "EQUITY": {"zone": "America/New_York", "ex_from": "eve 20:00"},
     "KR_EQUITY": {"zone": "Asia/Seoul", "ex_from": "ex 08:00"},

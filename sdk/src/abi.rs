@@ -19,10 +19,16 @@
 use core::mem::{offset_of, size_of};
 
 /// 宿主加载模块时核对，不一致就拒绝加载。
-pub const ABI_VERSION: u32 = 2;
+pub const ABI_VERSION: u32 = 3;
 
 /// [`InputHeader::flags`]：正在预热。策略照常更新内部状态，但这次的输出会被丢弃。
 pub const FLAG_WARMUP: u32 = 1;
+
+/// [`BarInput::flags`] 的低 2 位：下一件公司行动是哪一种，0 是没有。
+/// 其余的位现在都是 0，留给以后加状态，SDK 不看。
+pub const ACTION_MASK: u32 = 3;
+pub const ACTION_DIVIDEND: u32 = 1;
+pub const ACTION_SPLIT: u32 = 2;
 
 /// [`SpecHeader::flags`]：成员会变，见 [`crate::Strategy::rolling_members`]。
 pub const FLAG_ROLLING: u32 = 1;
@@ -49,9 +55,10 @@ pub struct InputHeader {
 #[repr(C)]
 pub struct BarInput {
     pub instrument_id: u32,
-    pub reserved: u32,
+    pub flags: u32,
     /// 这根 1 分钟线的开始时刻，纳秒，必须是整分钟。
     pub open_time_ns: i64,
+    /// 股票合约的价格和成交量是宿主按分红、拆股换算过的，前后连得上。其他品种就是成交价。
     pub open: f64,
     pub high: f64,
     pub low: f64,
@@ -60,6 +67,10 @@ pub struct BarInput {
     pub funding_rate: f64,
     /// 当前实际持仓占本策略资金的比例。
     pub position_weight: f64,
+    /// 下一件已经公布、还没生效的公司行动什么时候生效，纳秒。没有就是 0。
+    pub action_ns: i64,
+    /// 它的比例，见 [`crate::CorpAction::ratio`]。没有就是 0。
+    pub action_ratio: f64,
 }
 
 #[repr(C)]
@@ -84,11 +95,12 @@ const _: () = {
     assert!(size_of::<InputHeader>() == 16);
     assert!(offset_of!(InputHeader, n_bars) == 8 && offset_of!(InputHeader, flags) == 12);
 
-    assert!(size_of::<BarInput>() == 72);
-    assert!(offset_of!(BarInput, open_time_ns) == 8);
+    assert!(size_of::<BarInput>() == 88);
+    assert!(offset_of!(BarInput, flags) == 4 && offset_of!(BarInput, open_time_ns) == 8);
     assert!(offset_of!(BarInput, open) == 16 && offset_of!(BarInput, close) == 40);
     assert!(offset_of!(BarInput, volume) == 48 && offset_of!(BarInput, funding_rate) == 56);
     assert!(offset_of!(BarInput, position_weight) == 64);
+    assert!(offset_of!(BarInput, action_ns) == 72 && offset_of!(BarInput, action_ratio) == 80);
 
     assert!(size_of::<OutputHeader>() == 8);
     assert!(size_of::<Target>() == 16 && offset_of!(Target, weight) == 8);
@@ -124,7 +136,7 @@ pub fn encode_input(now_ns: i64, flags: u32, bars: &[BarInput]) -> Vec<u8> {
     out.extend_from_slice(&flags.to_le_bytes());
     for b in bars {
         out.extend_from_slice(&b.instrument_id.to_le_bytes());
-        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&b.flags.to_le_bytes());
         out.extend_from_slice(&b.open_time_ns.to_le_bytes());
         for v in [
             b.open,
@@ -137,6 +149,8 @@ pub fn encode_input(now_ns: i64, flags: u32, bars: &[BarInput]) -> Vec<u8> {
         ] {
             out.extend_from_slice(&v.to_le_bytes());
         }
+        out.extend_from_slice(&b.action_ns.to_le_bytes());
+        out.extend_from_slice(&b.action_ratio.to_le_bytes());
     }
     out
 }

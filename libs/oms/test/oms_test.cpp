@@ -949,6 +949,72 @@ TEST(Clamp, AnIocThatWouldFlipIsReplacedAtOnce) {
     EXPECT_EQ(close.qty, 100);
 }
 
+// 除息前半小时交易所不收加仓的单。不等它拒：连着被拒会触发熔断。
+TEST(Clamp, AnInstrumentTheVenueOnlyLetsUsReduceWaitsWithoutBeingRejected) {
+    Fixture f; // 回测的配置，clamp_to_reduce 是 false
+    f.oms.on_target(1, 0.5, 0, f.out);
+    auto first = f.only();
+    f.report(first.order, OrderStatus::New, 0);
+    f.report(first.order, OrderStatus::PartiallyFilled, 1, 40); // 要买 100，先成交 40
+    f.oms.set_gate(1, Gate::ReduceOnly);
+    f.oms.on_timer(2, f.out);
+    EXPECT_EQ(f.only().kind, Command::Kind::Cancel); // 还挂着的那张会加仓，撤掉
+    f.report(first.order, OrderStatus::Canceled, 3);
+    for (std::int64_t now = kMin; now < 30 * kMin; now += kMin) {
+        f.oms.on_market(1, 499'999, 500'001, 500'000, now);
+        f.oms.on_timer(now, f.out);
+    }
+    EXPECT_TRUE(f.take().empty());
+    EXPECT_EQ(f.oms.counters().risk_rejects, 0u);
+    EXPECT_EQ(f.oms.state(), CircuitState::Active);
+
+    f.oms.on_target(1, -0.5, 30 * kMin, f.out); // 要反手：先平到 0
+    auto close = f.only();
+    EXPECT_EQ(close.order.side, Side::Sell);
+    EXPECT_EQ(close.order.qty, 40);
+    EXPECT_TRUE(close.order.reduce_only);
+    f.report(close.order, OrderStatus::New, 30 * kMin);
+    f.report(close.order, OrderStatus::Filled, 30 * kMin + 1, 40);
+    EXPECT_TRUE(f.take().empty());
+
+    f.oms.set_gate(1, Gate::Open); // 放开以后，目标还在，自己接着做完
+    f.oms.on_timer(31 * kMin, f.out);
+    auto open = f.only();
+    EXPECT_EQ(open.order.side, Side::Sell);
+    EXPECT_EQ(open.order.qty, 100);
+}
+
+// 除息那一刻：挂着的撤掉，减仓也不发。只有熔断平仓不等。
+TEST(Clamp, AClosedInstrumentSendsNothingUnlessTheCircuitFlattens) {
+    Fixture f;
+    f.oms.on_target(1, 0.5, 0, f.out);
+    auto first = f.only();
+    f.report(first.order, OrderStatus::New, 0);
+    f.report(first.order, OrderStatus::PartiallyFilled, 1, 40);
+    f.oms.set_gate(1, Gate::Closed);
+    f.oms.on_timer(2, f.out);
+    EXPECT_EQ(f.only().kind, Command::Kind::Cancel);
+    f.report(first.order, OrderStatus::Canceled, 3);
+    f.oms.on_target(1, 0, 4, f.out); // 要平仓也先等着
+    f.oms.on_timer(kMin, f.out);
+    EXPECT_TRUE(f.take().empty());
+
+    f.oms.set_gate(1, Gate::Open);
+    f.oms.on_timer(kMin + 1, f.out);
+    auto close = f.only();
+    EXPECT_EQ(close.order.side, Side::Sell);
+    EXPECT_EQ(close.order.qty, 40);
+    f.report(close.order, OrderStatus::New, kMin + 1);
+
+    f.oms.set_gate(1, Gate::Closed);
+    f.oms.escalate(CircuitState::Flatten, kMin + 2, f.out);
+    EXPECT_EQ(f.only().kind, Command::Kind::Cancel); // 挂单换成吃单
+    f.report(close.order, OrderStatus::Canceled, kMin + 3);
+    auto flatten = f.only();
+    EXPECT_EQ(flatten.order.kind, OrderKind::Ioc);
+    EXPECT_EQ(flatten.order.qty, 40);
+}
+
 TEST(Clamp, StaleMarketDataBehavesLikeReduceOnlyAndClearsByItself) {
     Fixture f(clamped());
     f.oms.on_target(1, 0.5, 0, f.out);

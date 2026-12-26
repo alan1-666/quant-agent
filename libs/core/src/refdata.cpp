@@ -2,7 +2,9 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <filesystem>
 #include <fstream>
+#include <ranges>
 #include <stdexcept>
 #include <utility>
 
@@ -29,7 +31,85 @@ std::vector<Member> parse_members(const nlohmann::json& j, const std::string& sy
     return out;
 }
 
+CorpAction parse_action(const nlohmann::json& j) {
+    CorpAction a{.ex_date = j.at("ex_date").get<std::string>()};
+    const auto who = j.at("symbol").get<std::string>() + " " + a.ex_date;
+    auto fail = [&](const std::string& why) {
+        throw std::invalid_argument("corp_actions.json 里 " + who + "：" + why);
+    };
+    auto integer = [&](const nlohmann::json& from, const char* key) {
+        const auto& v = from.at(key);
+        if (!v.is_number_integer() && !v.is_null())
+            fail(std::string(key) + " 要写成整数");
+        return v.is_null() ? 0 : v.get<std::int64_t>();
+    };
+    const auto kind = j.at("kind").get<std::string>();
+    if (kind != "cash_dividend" && kind != "split")
+        fail("不认识 " + kind);
+    a.kind = kind == "split" ? CorpAction::Kind::Split : CorpAction::Kind::Dividend;
+    a.reduce_only_ns = integer(j, "reduce_only_ns");
+    a.effective_ns = integer(j, "effective_ns");
+    a.resume_ns = integer(j, "resume_ns");
+    for (const auto& v : j.at("versions")) {
+        auto& out =
+            a.versions.emplace_back(CorpAction::Version{.known_ns = integer(v, "known_ns")});
+        if (a.kind == CorpAction::Kind::Split) {
+            out.shares_new = integer(v, "shares_new");
+            out.shares_old = integer(v, "shares_old");
+            if (out.shares_new <= 0 || out.shares_old <= 0)
+                fail("股数必须大于 0");
+        } else if (auto amount = parse_fixed(v.at("amount").get<std::string>(), kMoneyExp);
+                   amount && *amount > 0)
+            out.amount = *amount;
+        else
+            fail("分红的金额不对");
+    }
+    if (a.effective_ns <= 0)
+        fail("没写 effective_ns");
+    // 停盘时还没人知道的拆股，躲不开也换算不了，不能悄悄跳过
+    if (a.kind == CorpAction::Kind::Split &&
+        (a.resume_ns <= a.effective_ns || !a.known(a.effective_ns)))
+        fail("拆股要在停盘之前就公布，恢复要晚于停盘");
+    if (a.versions.empty())
+        fail("一个版本都没有");
+    return a;
+}
+
+// 股票合约的分红和拆股。没有这份文件不算错：actions_until_ns 留着 0，谁要用谁拒绝。
+void load_actions(const std::filesystem::path& path, std::vector<Instrument>& instruments) {
+    std::ifstream in(path);
+    if (!in)
+        return;
+    try {
+        const auto doc = nlohmann::json::parse(in);
+        for (auto& i : instruments) {
+            if (i.market.empty())
+                continue;
+            i.actions_until_ns = doc.at("through_ns").get<std::int64_t>();
+            for (const auto& j : doc.at("actions"))
+                if (j.at("venue") == i.venue && j.at("symbol") == i.symbol)
+                    i.actions.push_back(parse_action(j));
+            std::ranges::stable_sort(i.actions, {}, &CorpAction::price_ns);
+        }
+    } catch (const nlohmann::json::exception& e) {
+        throw std::runtime_error(path.string() + " 读不了，用 research.events.actions 重新导出：" +
+                                 e.what());
+    }
+}
+
 } // namespace
+
+const CorpAction::Version* CorpAction::known(std::int64_t at) const {
+    auto late = std::views::reverse(versions);
+    auto v = std::ranges::find_if(late, [&](const Version& x) { return x.known_ns <= at; });
+    return v == late.end() ? nullptr : &*v;
+}
+
+bool Instrument::reduce_only_at(std::int64_t at) const {
+    return std::ranges::any_of(actions, [&](const CorpAction& a) {
+        return a.reduce_only_ns > 0 && a.reduce_only_ns <= at && at < a.resume_ns;
+    });
+}
 
 std::int64_t Instrument::next_listed(std::int64_t at) const {
     if (members.empty())
@@ -108,6 +188,7 @@ std::vector<Instrument> load_refdata(const std::string& path) {
         i.price_from = j.value("price_from", "");
         if (j.contains("members"))
             i.members = parse_members(j["members"], i.symbol);
+        i.market = j.value("market", "");
         if (i.kind == Kind::Spot) {
             const auto& pool = j.at("pool");
             i.pool.base_decimals = pool.at("base_decimals").get<int>();
@@ -124,6 +205,7 @@ std::vector<Instrument> load_refdata(const std::string& path) {
                 throw std::invalid_argument(i.symbol + "：id 和 " + other.symbol + " 重复");
         out.push_back(std::move(i));
     }
+    load_actions(std::filesystem::path(path).replace_filename("corp_actions.json"), out);
     return out;
 }
 
