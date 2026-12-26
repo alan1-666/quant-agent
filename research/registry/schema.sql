@@ -116,3 +116,50 @@ create table if not exists approval (
     key_id text not null,
     created timestamptz not null default now()
 );
+
+-- 公司行动：正股什么时候分红、拆股。只追加：金额变了就加一个版本，回测要知道当时能看到的是哪个数。
+-- 某一刻能看到的，是 known_at 已到的里面版本号最大的。
+-- 填表和核对在 research/events/actions.py。
+create table if not exists corp_action (
+    figi text not null,
+    kind text not null check (kind in ('cash_dividend', 'split')),
+    ex_date date not null,           -- 除息日、除权日，正股当地的日期。同一天有两笔分红的合成一笔
+    version smallint not null check (version > 0),
+    amount numeric check (amount > 0), -- 每股，税前
+    currency text,
+    shares_new integer check (shares_new > 0), -- 1 拆 8 是 8 和 1，8 合 1 是 1 和 8
+    shares_old integer check (shares_old > 0),
+    estimated boolean not null,
+    known_at timestamptz not null,   -- 这一版最早什么时候能查到，回测里策略在这之前看不到它
+    status text not null check (status in ('unverified', 'verified')),
+    source text not null,
+    created timestamptz not null default now(),
+    primary key (figi, kind, ex_date, version),
+    check (case kind
+        when 'split' then num_nonnulls(shares_new, shares_old) = 2 and shares_new <> shares_old and num_nonnulls(amount, currency) = 0
+        else num_nonnulls(amount, currency) = 2 and num_nonnulls(shares_new, shares_old) = 0 end)
+);
+
+-- 每家怎么处理：一件事、一个合约一行，当时合约已经上线才有。按 config/venue_rules.json 生成，
+-- config/corp_actions.json 里写了的盖过去，actual_* 从交易所的结算记录来。每次填表整张重算。
+create table if not exists venue_action (
+    figi text not null,
+    kind text not null,
+    ex_date date not null,
+    v1 smallint generated always as (1) stored, -- 只为了能指向 corp_action：每件事都有第 1 版
+    venue text not null,
+    symbol text not null,
+    treatment text not null check (treatment in ('special_funding', 'contract_adjust', 'settle_close', 'none')),
+    reduce_only_at timestamptz,        -- 从这时起只许减仓
+    effective_at timestamptz not null, -- 分红：从这时起价格不含这笔分红，要结算的也在这时结。拆股：停盘
+    resume_at timestamptz,             -- 恢复交易
+    source text not null,
+    fx numeric check (fx > 0),         -- 合约的一个计价单位合多少分红的货币。拆股没有
+    actual_at timestamptz,
+    actual_amount numeric,             -- 多头每张合约实际收到多少，按合约的计价单位
+    note text,
+    primary key (figi, kind, ex_date, venue, symbol),
+    foreign key (figi, kind, ex_date, v1) references corp_action,
+    check ((actual_at is null) = (actual_amount is null)),
+    check ((fx is null) = (kind = 'split'))
+);

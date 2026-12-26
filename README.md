@@ -124,7 +124,7 @@ CI 在 Linux 上编译，跑同一套测试，C++ 固定用 Ubuntu 24.04。两�
 | | 代码 | 讲解 |
 |---|---|---|
 | 总的 | | [架构](docs/ARCHITECTURE.md)、[开发流程和进度](docs/DEVELOPMENT.md) |
-| 行情数据 | `research/data`、`research/chain`、`research/stocks` | [币安历史](docs/notes/data.md)、[多币种](docs/notes/multicoin.md)、[Hyperliquid 录制](docs/notes/hyperliquid-record.md)、[盘口快照](docs/notes/book-record.md)、[股票标的和时段](docs/notes/stocks.md)、[链上事件](docs/notes/chain-indexer.md)、[池子转 K 线](docs/notes/chain-bars.md) |
+| 行情数据 | `research/data`、`research/chain`、`research/stocks`、`research/events` | [币安历史](docs/notes/data.md)、[多币种](docs/notes/multicoin.md)、[Hyperliquid 录制](docs/notes/hyperliquid-record.md)、[盘口快照](docs/notes/book-record.md)、[股票标的和时段](docs/notes/stocks.md)、[分红和拆股](docs/notes/corp-actions.md)、[链上事件](docs/notes/chain-indexer.md)、[池子转 K 线](docs/notes/chain-bars.md) |
 | 策略 | `sdk`、`strategies`、`libs/wasm` | [SDK](docs/notes/sdk.md)、[沙箱](docs/notes/wasm.md)、[第一批策略](docs/research/batch-01.md)、[第二批策略](docs/research/batch-02.md)、[股票合约实测](docs/research/stock-perps-2026-12.md)、[分红事件登记](docs/research/events-01.md) |
 | 回测 | `apps/backtest`、`libs/sim` | [回测程序](docs/notes/backtest.md)、[成交模型和账本](docs/notes/sim.md)、[Uniswap 成交模型](docs/notes/amm.md)、[Hyperliquid 借用行情的误差](docs/notes/hyperliquid-backtest.md)、[确定性](docs/notes/determinism.md)、[重放和对齐](docs/notes/replay-align.md) |
 | 研究 | `agent`、`research` | [登记库](docs/notes/registry.md)、[MCP 服务](docs/notes/mcp-server.md)、[harness](docs/notes/harness.md)、[预算](docs/notes/harness-m1.md)、[技能和评测](docs/notes/evals.md)、[进化循环](docs/notes/evolve.md)、[晋级门](docs/notes/gates.md)、[批准和降级](docs/notes/approval.md) |

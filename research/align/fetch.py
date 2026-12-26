@@ -27,9 +27,9 @@ from research.data.binance import (
     HOUR_MS,
     REST,
     DataError,
-    _pages,
     build_bars,
     build_funding,
+    pages,
     settle_table,
 )
 from research.data.colfile import write_dataset
@@ -45,7 +45,7 @@ def fetch_day(client: httpx.Client, root: Path, symbol: str, day: date, until_ns
     path = rest_path(root, symbol, day)
     if path.exists():
         return pl.read_parquet(path).filter(pl.col("open_time_ms") < end)
-    rows = _pages(client, f"{REST}/klines", {"symbol": symbol, "interval": "1m"}, lambda r: r[0], start, end - 1)  # fmt: skip
+    rows = pages(client, f"{REST}/klines", {"symbol": symbol, "interval": "1m"}, lambda r: r[0], start, end - 1)  # fmt: skip
     if [r[0] for r in rows] != list(range(start, end, 60_000)):
         raise AlignError(
             f"{symbol} {day}：接口给了 {len(rows)} 根，不是从零点起连续的 {(end - start) // 60_000} 根"
@@ -71,7 +71,7 @@ def _binance(client: httpx.Client, root: Path, info: dict, start_ns: int, end_ns
 
     # 结束那一刻的结算也要；结算时间有几毫秒的抖动，多给 1 秒
     start, end = start_ns // 1_000_000, end_ns // 1_000_000 + 1000
-    rows = _pages(client, f"{REST}/fundingRate", {"symbol": symbol}, lambda r: r["fundingTime"], start, end)  # fmt: skip
+    rows = pages(client, f"{REST}/fundingRate", {"symbol": symbol}, lambda r: r["fundingTime"], start, end)  # fmt: skip
     if not rows or not all(float(r["markPrice"] or 0) > 0 for r in rows):
         raise AlignError(f"{symbol}：这几天没有资金费记录，或者有的没给标记价格")
     marks = settle_table(rows)

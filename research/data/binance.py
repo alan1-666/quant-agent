@@ -147,7 +147,7 @@ def month_end_ms(month: str) -> int:
     return _month_ms(f"{y + m // 12:04d}-{m % 12 + 1:02d}")
 
 
-def _pages(client: httpx.Client, url: str, params: dict, time_of: Callable, start: int, end: int) -> list:  # fmt: skip
+def pages(client: httpx.Client, url: str, params: dict, time_of: Callable, start: int, end: int) -> list:  # fmt: skip
     """从 start 到 end（含）按时间往后翻页。"""
     out = []
     while start <= end:
@@ -174,10 +174,10 @@ def fetch_settle_spans(client: httpx.Client, root: Path, symbol: str, spans: lis
     marks, index = [], []
     for first, last in spans:
         start, end = _month_ms(first), month_end_ms(last)  # 含结束那一刻的结算
-        marks += _pages(
+        marks += pages(
             client, f"{REST}/fundingRate", {"symbol": symbol}, lambda r: r["fundingTime"], start, end + 1000
         )  # fmt: skip
-        index += _pages(
+        index += pages(
             client, f"{REST}/indexPriceKlines", {"pair": symbol, "interval": "1h"}, lambda r: r[0], start, end
         )  # fmt: skip
     folder = root / "lake" / "binance_um"
@@ -204,7 +204,7 @@ def settle_table(rows: list[dict]) -> pl.DataFrame:
         "rate": [r["fundingRate"] for r in rows],
         "mark": [r["markPrice"] for r in rows],
         "special": [r.get("rateType") == "Special" for r in rows],
-    })  # fmt: skip
+    }, schema={"calc_time_ms": pl.Int64, "rate": pl.String, "mark": pl.String, "special": pl.Boolean})  # fmt: skip
 
 
 def round_price(text: pl.Series, price_exp: int) -> np.ndarray:

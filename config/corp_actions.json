@@ -1,0 +1,188 @@
+{
+  "comment": "人查过出处的分红和拆股，盖过雅虎的。versions 按先后写，known 是这个数最早什么时候能查到，查不到就不写，程序当作除息那一刻才知道。没写 versions 的，金额用雅虎的，只是给某个合约加一句说明。contracts 写某个合约和 venue_rules.json 不一样的地方：effective 是停盘或结算的时刻，resume 是恢复。yahoo 是人看过、认定不对的那个雅虎金额。strays 是币安结了、却查不到正股分红的。时刻都是 UTC。",
+  "events": [
+    {
+      "ticker": "SNDK US", "kind": "split", "ex_date": "2026-11-20",
+      "versions": [{"shares": [8, 1], "known": "2026-11-11T02:30:26+00:00", "source": "https://www.binance.com/en/support/announcement/detail/45119cc3b6ef4eb8b116057df3895279"}],
+      "contracts": {
+        "SNDKUSDT": {"effective": "2026-11-20T01:00:00+00:00", "resume": "2026-11-20T02:45:00+00:00", "source": "https://www.binance.com/en/support/announcement/detail/81348a552af64764b5b1e1fcfd136c45"},
+        "xyz:SNDK": {"source": "https://docs.trade.xyz/perpetuals/corporate-actions/2026-11-19-sandisk-stock-split"}
+      }
+    },
+    {
+      "ticker": "SNXX US", "kind": "split", "ex_date": "2026-12-08",
+      "versions": [{"shares": [1, 8], "known": "2026-12-02T07:45:22+00:00", "source": "https://www.binance.com/en/support/announcement/detail/5f2cc058fe394433a86dc8fd57dcafd9"}],
+      "contracts": {
+        "SNXXUSDT": {"effective": "2026-12-08T01:00:00+00:00", "resume": "2026-12-08T02:45:00+00:00", "source": "https://www.binance.com/en/support/announcement/detail/ff5b128950214e5bb78bc000f5c6cd44"},
+        "xyz:SNXX": {"source": "https://docs.trade.xyz/perpetuals/corporate-actions/2026-12-07-snxx-reverse-split"}
+      }
+    },
+    {
+      "ticker": "CYPH US", "kind": "split", "ex_date": "2026-12-11",
+      "versions": [{"shares": [1, 10], "known": "2026-12-09T14:15:08+00:00", "source": "https://www.binance.com/en/support/announcement/detail/d7a62e6433ef42158d4ada6648c3ba3d"}],
+      "contracts": {"CYPHUSDT": {"effective": "2026-12-11T01:00:00+00:00", "resume": "2026-12-11T02:45:00+00:00"}}
+    },
+    {
+      "ticker": "BITO US", "kind": "split", "ex_date": "2026-11-19",
+      "versions": [{"shares": [1, 2], "known": "2026-11-10T02:30:18+00:00", "source": "https://www.binance.com/en/support/announcement/detail/dfd8cf5e698146ce83b560026529a752"}],
+      "contracts": {"BITOUSDT": {"effective": "2026-11-19T01:00:00+00:00", "resume": "2026-11-19T02:18:00+00:00", "source": "https://www.binance.com/en/support/announcement/detail/712f5b2f99eb4a59ba91b085f7eb124b"}}
+    },
+    {
+      "ticker": "KORU US", "kind": "split", "ex_date": "2026-07-15",
+      "versions": [{"shares": [20, 1], "known": "2026-07-13T06:46:06+00:00", "source": "https://www.binance.com/en/support/announcement/detail/c226162366c54b78a7f98021b38e10c5"}],
+      "contracts": {"KORUUSDT": {"effective": "2026-07-15T00:15:00+00:00", "resume": "2026-07-15T09:35:00+00:00", "source": "https://www.binance.com/en/support/announcement/detail/2ce887ba8fe14fdaa088e5bed7553a4e"}}
+    },
+    {
+      "ticker": "CRWD US", "kind": "split", "ex_date": "2026-07-02",
+      "versions": [{"shares": [4, 1], "known": "2026-06-29T15:52:58+00:00", "source": "https://www.binance.com/en/support/announcement/detail/68134e3f478c4b379fc5558374afc8e6"}],
+      "contracts": {"CRWDUSDT": {"effective": "2026-07-02T00:00:00+00:00", "resume": "2026-07-02T13:35:00+00:00", "source": "https://www.binance.com/en/support/announcement/detail/68134e3f478c4b379fc5558374afc8e6"}}
+    },
+    {
+      "ticker": "285A JT", "kind": "split", "ex_date": "2026-09-29",
+      "versions": [{"shares": [3, 1], "known": "2026-08-13T08:14:03+00:00", "source": "https://www.boerse-express.com/news/articles/kioxia-aktie-3-zu-1-split-zum-1-oktober-938267"}],
+      "contracts": {"xyz:KIOXIA": {"reduce_only": "2026-09-28T06:30:00+00:00", "effective": "2026-09-28T06:35:00+00:00", "resume": "2026-09-28T07:30:00+00:00", "source": "https://docs.trade.xyz/perpetuals/corporate-actions/2026-09-28-kioxia-stock-split"}}
+    },
+
+    {
+      "ticker": "EWY US", "kind": "cash_dividend", "ex_date": "2026-12-15", "currency": "USD",
+      "versions": [
+        {"amount": "12.4620", "estimated": true, "known": "2026-12-14T13:03:04+00:00", "source": "https://www.binance.com/en/support/announcement/detail/838676f930e840e5b8cb5ad4632dd30d"},
+        {"amount": "16.0816", "known": "2026-12-15T00:00:42+00:00", "source": "https://www.binance.com/en/support/announcement/detail/a5c5119fe99245e08d5903f1a9e3073c"}
+      ]
+    },
+    {
+      "ticker": "EWT US", "kind": "cash_dividend", "ex_date": "2026-12-15", "currency": "USD",
+      "versions": [
+        {"amount": "6.7098", "estimated": true, "known": "2026-12-14T13:03:04+00:00", "source": "https://www.binance.com/en/support/announcement/detail/838676f930e840e5b8cb5ad4632dd30d"},
+        {"amount": "7.4519", "known": "2026-12-15T00:00:42+00:00", "source": "https://www.binance.com/en/support/announcement/detail/a5c5119fe99245e08d5903f1a9e3073c"}
+      ]
+    },
+    {
+      "ticker": "ARTY US", "kind": "cash_dividend", "ex_date": "2026-12-15", "currency": "USD",
+      "versions": [
+        {"amount": "7.8158", "estimated": true, "known": "2026-12-14T13:03:04+00:00", "source": "https://www.binance.com/en/support/announcement/detail/838676f930e840e5b8cb5ad4632dd30d"},
+        {"amount": "7.4770", "known": "2026-12-15T00:00:42+00:00", "source": "https://www.binance.com/en/support/announcement/detail/a5c5119fe99245e08d5903f1a9e3073c"}
+      ]
+    },
+    {
+      "ticker": "005930 KS", "kind": "cash_dividend", "ex_date": "2026-09-29", "currency": "KRW",
+      "versions": [
+        {"amount": "4500", "estimated": true, "known": "2026-09-28T12:45:07+00:00", "source": "https://www.binance.com/en/support/announcement/detail/fd194d0fda6e44f2af6bc6333f61600f"},
+        {"amount": "4601", "known": "2026-11-05T07:00:06+00:00", "source": "https://www.binance.com/en/support/announcement/detail/c88b113255244de1953dd416c4806bc3"}
+      ],
+      "contracts": {"SAMSUNGUSDT": {"note": "先按预估的 4,500 韩元结；11-06 06:00 UTC 给当时持仓的人补了差的 101 韩元，资金费记录里查不到那一笔"}}
+    },
+    {
+      "ticker": "005930 KS", "kind": "cash_dividend", "ex_date": "2026-12-29", "currency": "KRW",
+      "versions": [{"amount": "5100", "estimated": true, "known": "2026-12-24T12:45:08+00:00", "source": "https://www.binance.com/en/support/announcement/detail/f7484a1a6d9e4e119643720f7fef79d0"}]
+    },
+    {
+      "ticker": "SKHY US", "kind": "cash_dividend", "ex_date": "2026-11-30", "currency": "KRW",
+      "versions": [{"amount": "2000", "known": "2026-11-26T08:15:32+00:00", "source": "https://www.binance.com/en/support/announcement/detail/44edf62f435a45ebb5dbc890f827e156"}]
+    },
+    {
+      "ticker": "NOK US", "kind": "cash_dividend", "ex_date": "2026-07-28", "currency": "EUR",
+      "versions": [{"amount": "0.04", "known": "2026-07-24T00:00:00+00:00", "source": "https://www.nokia.com/about-us/investors/stock-information/dividend-history/"}],
+      "contracts": {"NOKUSDT": {"note": "没查到币安为什么没结"}}
+    },
+    {
+      "ticker": "NOK US", "kind": "cash_dividend", "ex_date": "2026-10-27", "currency": "EUR",
+      "versions": [{"amount": "0.03", "known": "2026-10-23T00:00:00+00:00", "source": "https://www.nokia.com/about-us/investors/stock-information/dividend-history/"}]
+    },
+    {
+      "ticker": "STRC US", "kind": "cash_dividend", "ex_date": "2026-12-24", "currency": "USD", "yahoo": "0.15",
+      "versions": [{"amount": "0.12", "known": "2026-12-22T10:25:35+00:00", "source": "https://www.bitget.com/en/support/articles/12560603904035"}]
+    },
+    {
+      "ticker": "STRC US", "kind": "cash_dividend", "ex_date": "2026-12-28", "currency": "USD",
+      "versions": [{"amount": "0.03", "known": "2026-12-22T10:25:50+00:00", "source": "https://www.bitget.com/en/support/articles/12560603904036"}]
+    },
+    {
+      "ticker": "ORCL US", "kind": "cash_dividend", "ex_date": "2027-01-08", "currency": "USD",
+      "versions": [{"amount": "0.50", "known": "2026-12-25T11:05:14+00:00", "source": "https://www.okx.com/api/v5/public/corporate-actions"}]
+    },
+    {
+      "ticker": "ACN US", "kind": "cash_dividend", "ex_date": "2027-01-13", "currency": "USD",
+      "versions": [{"amount": "1.71", "known": "2026-12-25T11:05:14+00:00", "source": "https://www.okx.com/api/v5/public/corporate-actions"}]
+    },
+
+    {
+      "ticker": "EWJ US", "kind": "cash_dividend", "ex_date": "2026-06-15",
+      "contracts": {"EWJUSDT": {"note": "没查到币安为什么没结"}}
+    },
+    {
+      "ticker": "EWZ US", "kind": "cash_dividend", "ex_date": "2026-06-15",
+      "contracts": {"EWZUSDT": {"note": "没查到币安为什么没结"}}
+    },
+    {
+      "ticker": "IWM US", "kind": "cash_dividend", "ex_date": "2026-06-15",
+      "contracts": {"IWMUSDT": {"note": "没查到币安为什么没结"}}
+    },
+    {
+      "ticker": "IWM US", "kind": "cash_dividend", "ex_date": "2026-09-15",
+      "contracts": {"IWMUSDT": {"note": "没查到币安为什么没结"}}
+    },
+    {
+      "ticker": "STX US", "kind": "cash_dividend", "ex_date": "2026-06-24", "currency": "USD",
+      "versions": [{"amount": "0.74", "known": "2026-04-29T04:00:00+00:00", "source": "https://www.sec.gov/Archives/edgar/data/0001137789/000113778926000084/stxq32026pressreleasefinan.htm"}],
+      "contracts": {"STXXUSDT": {"note": "没查到币安为什么没结"}}
+    },
+    {
+      "ticker": "COST US", "kind": "cash_dividend", "ex_date": "2026-07-24", "currency": "USD",
+      "versions": [{"amount": "1.47", "known": "2026-07-09T04:00:00+00:00", "source": "https://www.sec.gov/Archives/edgar/data/0000909832/000090983226000060/costex9918-k7726.htm"}],
+      "contracts": {"COSTUSDT": {"note": "没查到币安为什么没结"}}
+    },
+    {
+      "ticker": "ASML US", "kind": "cash_dividend", "ex_date": "2026-07-28",
+      "contracts": {"ASMLUSDT": {"note": "没查到币安为什么没结"}}
+    },
+    {
+      "ticker": "3308 HK", "kind": "cash_dividend", "ex_date": "2026-09-03", "currency": "CNY",
+      "versions": [{"amount": "1.20", "known": "2026-08-21T16:00:00+00:00", "source": "https://www1.hkexnews.hk/listedco/listconews/sehk/2026/0821/2026082101283.pdf"}],
+      "contracts": {"ZHONGJIUSDT": {"note": "没查到币安为什么没结"}}
+    },
+
+    {
+      "ticker": "SPY US", "kind": "cash_dividend", "ex_date": "2026-06-18",
+      "contracts": {"SPYUSDT": {"note": "ETF 按预估数结，事后不补差额"}}
+    },
+    {
+      "ticker": "EWJ US", "kind": "cash_dividend", "ex_date": "2026-12-15",
+      "contracts": {"EWJUSDT": {"note": "ETF 按预估数结，事后不补差额"}}
+    },
+    {
+      "ticker": "EWZ US", "kind": "cash_dividend", "ex_date": "2026-12-15",
+      "contracts": {"EWZUSDT": {"note": "ETF 按预估数结，事后不补差额"}}
+    },
+    {
+      "ticker": "EWZS US", "kind": "cash_dividend", "ex_date": "2026-12-15",
+      "contracts": {"EWZSUSDT": {"note": "ETF 按预估数结，事后不补差额"}}
+    },
+    {
+      "ticker": "IWM US", "kind": "cash_dividend", "ex_date": "2026-12-15",
+      "contracts": {"IWMUSDT": {"note": "ETF 按预估数结，事后不补差额"}}
+    },
+    {
+      "ticker": "SOXX US", "kind": "cash_dividend", "ex_date": "2026-12-15",
+      "contracts": {"SOXXUSDT": {"note": "ETF 按预估数结，事后不补差额"}}
+    },
+    {
+      "ticker": "000660 KS", "kind": "cash_dividend", "ex_date": "2026-08-28",
+      "contracts": {"SKHYNIXUSDT": {"note": "币安按 1 美元兑 1,416 韩元折算，当天市场在 1,380 左右"}}
+    },
+    {
+      "ticker": "005380 KS", "kind": "cash_dividend", "ex_date": "2026-08-28",
+      "contracts": {"HYUNDAIUSDT": {"note": "币安按 1 美元兑 1,416 韩元折算，当天市场在 1,380 左右"}}
+    },
+    {
+      "ticker": "CCJ US", "kind": "cash_dividend", "ex_date": "2026-11-30",
+      "contracts": {"CCJUSDT": {"note": "公司宣布的是 0.24 加元，币安当成 0.24 美元结了"}}
+    }
+  ],
+  "strays": [
+    {"symbol": "STRCUSDT", "day": "2026-11-11", "note": "11-11 股市开、但不交割，这天的分红已经并在 11-10 的 0.06 里结过，看着是多结了一天"},
+    {"symbol": "XBIUSDT", "day": "2026-09-21", "note": "这只基金每季分红，雅虎漏了 9 月这次，没找到官方金额"},
+    {"symbol": "EQTUSDT", "day": "2026-12-14", "note": "公司最近一次分红是 11-04 的 0.17，这次没查到来由"},
+    {"symbol": "RKLBUSDT", "day": "2026-12-15", "note": "公司从没分过红，没查到来由"}
+  ]
+}

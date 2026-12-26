@@ -1,0 +1,59 @@
+{
+  "comment": "正股分红、拆股时，两家交易所的常规做法。人维护，每条带出处和生效日期；哪一次和这里不一样，写进 corp_actions.json。时刻都是当地时间：eve 是除息日前一个日历日，ex 是除息日当天，last 是除息日之前最后一个交易日；open 和 close 是那天常规时段的开盘和收盘。",
+  "markets": {
+    "EQUITY": {"zone": "America/New_York", "ex_from": "eve 20:00"},
+    "KR_EQUITY": {"zone": "Asia/Seoul", "ex_from": "ex 08:00"},
+    "HK_EQUITY": {"zone": "Asia/Hong_Kong", "ex_from": "ex 09:00"},
+    "CN_EQUITY": {"zone": "Asia/Shanghai", "ex_from": "ex 09:15"},
+    "TW_EQUITY": {"zone": "Asia/Taipei", "ex_from": "ex 08:30"},
+    "JP_EQUITY": {"zone": "Asia/Tokyo", "ex_from": "ex 09:00"},
+    "IN_EQUITY": {"zone": "Asia/Kolkata", "ex_from": "ex 09:00"}
+  },
+  "rules": [
+    {
+      "venue": "binance_um",
+      "kind": "cash_dividend",
+      "treatment": "special_funding",
+      "reduce_only_min": 30,
+      "resume_min": 1,
+      "since": "2026-04-14",
+      "source": "https://www.binance.com/en/support/announcement/detail/7ced719b5e9a4859a1864c2fe657309f"
+    },
+    {
+      "venue": "binance_um",
+      "kind": "cash_dividend",
+      "treatment": "none",
+      "symbols": [
+        "AMDLUSDT", "ANDDUSDT", "ANUUUSDT", "BITOUSDT", "CSOPSAMSUNG2LUSDT", "CSOPSKHYNIX2LUSDT", "DAMDUSDT", "IBITUSDT", "INTWUSDT",
+        "KORUUSDT", "MSTUUSDT", "MUUUSDT", "MVLLUSDT", "NVDLUSDT", "NVDUSDT", "RAMUSDT", "SKDDUSDT", "SKUUUSDT", "SNXXUSDT", "SOXLUSDT",
+        "SOXSUSDT", "SQQQUSDT", "TBTUSDT", "TMFUSDT", "TQQQUSDT", "TSLLUSDT", "TZAUSDT", "UVXYUSDT", "ZCSHUSDT"
+      ],
+      "since": "2026-04-14",
+      "source": "https://www.binance.com/en/support/announcement/detail/7ced719b5e9a4859a1864c2fe657309f"
+    },
+    {
+      "venue": "binance_um",
+      "kind": "split",
+      "treatment": "contract_adjust",
+      "resume": "ex open",
+      "since": "2026-04-14",
+      "source": "https://www.binance.com/en/support/announcement/detail/789d3d23b87a45f2971ae046d73f5f88"
+    },
+    {
+      "venue": "hyperliquid_xyz",
+      "kind": "cash_dividend",
+      "treatment": "none",
+      "since": "2026-01-01",
+      "source": "https://docs.trade.xyz/perpetuals/corporate-actions"
+    },
+    {
+      "venue": "hyperliquid_xyz",
+      "kind": "split",
+      "treatment": "settle_close",
+      "effective": "last close",
+      "resume": "ex open",
+      "since": "2026-01-01",
+      "source": "https://docs.trade.xyz/perpetuals/corporate-actions"
+    }
+  ]
+}
