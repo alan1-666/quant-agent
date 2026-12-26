@@ -79,7 +79,7 @@ protected:
 
     // 交易所的钟：离下一个整分钟还有 4 秒。
     void near_the_minute() {
-        const std::int64_t now = core::utc_now_ns() / 1'000'000;
+        const std::int64_t now = LiveWorld::now_clear_of_the_minute() / 1'000'000;
         skew_ms = (now / 60'000 + 1) * 60'000 - 4'000 - now;
     }
     void SetUp() override { build(); }

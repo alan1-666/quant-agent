@@ -47,7 +47,7 @@ protected:
 
     // 交易所的钟：离下一个整 unit 还有 left。
     void before_the(std::int64_t unit, std::int64_t left) {
-        const std::int64_t now = core::utc_now_ns();
+        const std::int64_t now = LiveWorld::now_clear_of_the_minute();
         ex->skew_ns = (now / unit + 1) * unit - left - now;
     }
     std::int64_t venue_now() const { return core::utc_now_ns() + ex->skew_ns; }

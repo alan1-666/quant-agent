@@ -71,11 +71,14 @@ protected:
     Sink sink{*this};
     Config cfg;
     std::unique_ptr<venues::Gateway> gw;
-    std::int64_t minute = core::utc_now_ns() / kMin * kMin; // 测试开始的这一分钟
+    // 币安的钟拨到最近一个半点，比本机慢 0 到 60 分钟；minute 是它这时候的分钟。
+    // 整点后头一分钟，网关要等到那次结算才给 K 线。跟着本机的钟走，正好在那时候跑就会等到超时
+    std::int64_t minute = (core::utc_now_ns() - 30 * kMin) / kHour * kHour + 30 * kMin;
 
     void SetUp() override {
         cfg.market.instruments = {btc(), eth()};
         cfg.rest = cfg.stream = cfg.ws_api = ex.endpoint();
+        ex.skew_ns = minute + kMin / 3 - core::utc_now_ns();
         testing::internal::CaptureStderr();
     }
     // 不管测的是什么，日志里都不能有凭证和 listenKey。
@@ -337,7 +340,7 @@ TEST_P(BinanceGatewayOnce, LiveBarAfterMissingMinutes) {
 
 // 本机时钟比币安快：没走完的那根不能当成收盘的去要。
 TEST_P(BinanceGatewayOnce, ClosedBarsFollowExchangeClock) {
-    ex.skew_ns = -90'000'000'000;
+    ex.skew_ns -= 90'000'000'000;
     cfg.market.bars_from_ns = minute - 6 * kMin;
     start();
     ASSERT_TRUE(wait_bar(1, minute - 4 * kMin));

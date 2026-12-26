@@ -75,6 +75,17 @@ struct LiveWorld : World {
                 .dump());
     }
 
+    // 现在几点。离整分钟不到 5 秒就先等它过去。
+    // 假交易所的钟拨在整分钟前几秒，进程看的是本机的钟。启动的当口本机正好跨过整分钟的话，进程以为
+    // 这一分钟已经收盘，把交易所还没推的那一根算作历史，第一根实时线就要再等一分钟，超过 until
+    // 的时限
+    static std::int64_t now_clear_of_the_minute() {
+        const std::int64_t left = kMinuteNs - core::utc_now_ns() % kMinuteNs;
+        if (left < 5 * kSecondNs)
+            std::this_thread::sleep_for(std::chrono::nanoseconds(left));
+        return core::utc_now_ns();
+    }
+
     template <class Pred>
     void until(Pred pred, const char* what, std::chrono::seconds limit = std::chrono::seconds(60)) {
         const auto deadline = std::chrono::steady_clock::now() + limit;
