@@ -104,7 +104,7 @@ def machine(tmp_path, monkeypatch):
     repo, bin_, log, root = tmp_path / "repo", tmp_path / "bin", tmp_path / "log", tmp_path / "root"
     shutil.copytree(REPO / "deploy", repo / "deploy", ignore=shutil.ignore_patterns("__pycache__"))
     shutil.copy(REPO / "rust-toolchain.toml", repo)
-    for d in ("research", "docs", "tests", "agent"):
+    for d in ("research", "config", "docs", "tests", "agent"):
         (repo / d).mkdir()
         (repo / d / "x").touch()
     git = ["git", "-C", repo, "-c", "user.name=t", "-c", "user.email=t@t", "-c", "core.hooksPath=/dev/null"]  # fmt: skip
@@ -147,6 +147,7 @@ def test_deploy_without_parts_does_what_it_always_did(machine):
     assert not re.search("enable.*chain-index", log)  # 单元拷过去，但等有了节点密钥再由人打开
     assert installed(machine.root) == {p.name for p in (REPO / "deploy").glob("quant-*")}
     app = machine.root / "opt/quant/app"
+    assert (app / "config/x").exists()  # 股票合约的对照表在里面
     assert (app / "research/x").exists() and not (app / "agent").exists() and not (app / "docs").exists()  # fmt: skip
 
 

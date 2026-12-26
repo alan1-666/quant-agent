@@ -1,7 +1,8 @@
 #!/bin/bash
 # 把当前提交部署到研究机。用法：deploy/deploy.sh <ssh 别名> [部件…]
 #   不写部件   = collect
-#   collect    代码，加三个录制定时器：Hyperliquid 默认永续、股票区，和两家股票合约的盘口。链上索引的单元只拷过去，不开
+#   collect    代码和配置，加三个录制定时器：Hyperliquid 默认永续、股票区，和两家股票合约的盘口（顺带存交易时段）。
+#              链上索引的单元只拷过去，不开
 #   dashboard  放数据库的那台：Grafana 看板和告警、自检、数据库备份
 #   agent      跑 agent 的那台：编译隔离、会话导出、预算叫醒、策略衰减检查
 #   evolve     agent 那些，再加进化循环。会一直花模型的钱，要单独写出来才装
@@ -10,7 +11,7 @@ set -euo pipefail
 host=${1:?用法：deploy/deploy.sh <ssh 别名> [collect|dashboard|agent|evolve]…}
 shift
 [ $# -gt 0 ] || set -- collect
-paths="research deploy" group="" extra=""
+paths="research deploy config" group="" extra=""
 for part in "$@"; do
     case $part in
         collect) ;;
