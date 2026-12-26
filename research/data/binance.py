@@ -182,11 +182,7 @@ def fetch_settle_spans(client: httpx.Client, root: Path, symbol: str, spans: lis
         )  # fmt: skip
     folder = root / "lake" / "binance_um"
     tables = {
-        "funding_mark": pl.DataFrame({
-            "calc_time_ms": [r["fundingTime"] for r in marks],
-            "rate": [r["fundingRate"] for r in marks],
-            "mark": [r["markPrice"] for r in marks],
-        }),
+        "funding_mark": settle_table(marks),
         "index_1h": pl.DataFrame({"open_time_ms": [r[0] for r in index], "open": [r[1] for r in index]}),
     }  # fmt: skip
     # funding_mark 最后写：重跑时看它盖没盖住全部结算来决定要不要再取，它在就说明另一份也写好了
@@ -197,6 +193,18 @@ def fetch_settle_spans(client: httpx.Client, root: Path, symbol: str, spans: lis
         tables[kind].write_parquet(tmp)
         tmp.rename(path)
     return {kind: len(df) for kind, df in tables.items()}
+
+
+def settle_table(rows: list[dict]) -> pl.DataFrame:
+    """fundingRate 接口的返回 → 一张表。special 标出分红的那次结算，只有股票合约有，月度文件里没有这个标记。"""
+    if unknown := {r.get("rateType", "Regular") for r in rows} - {"Regular", "Special"}:
+        raise DataError(f"不认识的结算类型：{'、'.join(sorted(unknown))}")
+    return pl.DataFrame({
+        "calc_time_ms": [r["fundingTime"] for r in rows],
+        "rate": [r["fundingRate"] for r in rows],
+        "mark": [r["markPrice"] for r in rows],
+        "special": [r.get("rateType") == "Special" for r in rows],
+    })  # fmt: skip
 
 
 def round_price(text: pl.Series, price_exp: int) -> np.ndarray:
@@ -290,12 +298,18 @@ def check_traded(volume: np.ndarray, label: str) -> None:
 
 
 def snap_funding_time(calc_time_ms: np.ndarray, label: str) -> np.ndarray:
-    """资金费的结算时间在文件里有几毫秒的抖动（…800001、…600005），对齐到整分钟。偏差超过 1 秒就报错。"""
+    """资金费的结算时间对齐到整分钟。普通结算只有几毫秒的抖动（…800001、…600005），股票合约的分红结算
+    晚一秒左右（2026 年 9 到 12 月的 106 次，最晚 1.016 秒）。偏差超过 5 秒才报错。
+
+    除息那一刻，普通结算和分红结算挨着做，对齐以后落在同一分钟。第二次加 1 毫秒，时间仍然严格递增，
+    文件和接口才能一次对一次；是不是真的一次普通、一次分红，由 build_funding 查，写列文件时去掉这 1 毫秒。
+    """
     snapped = (calc_time_ms + MINUTE_MS // 2) // MINUTE_MS * MINUTE_MS
     off = np.abs(calc_time_ms - snapped)
-    if len(off) and off.max() > 1_000:
-        raise DataError(f"{label}：结算时间 {int(calc_time_ms[off.argmax()])} 离整分钟超过 1 秒")
-    if (np.diff(snapped) <= 0).any():
+    if len(off) and off.max() > 5_000:
+        raise DataError(f"{label}：结算时间 {int(calc_time_ms[off.argmax()])} 离整分钟超过 5 秒")
+    snapped[1:] += snapped[1:] == snapped[:-1]
+    if (np.diff(calc_time_ms) <= 0).any() or (np.diff(snapped) <= 0).any():
         raise DataError(f"{label}：结算时间有重复或乱序")
     return snapped
 
@@ -369,7 +383,10 @@ def fill_marks(marks: pl.DataFrame, index: pl.DataFrame, label: str) -> tuple[pl
 def build_funding(
     frames: list[pl.DataFrame], marks: pl.DataFrame, price_exp: int, label: str
 ) -> dict[str, np.ndarray]:
-    """费率来自官方月度文件，结算用的标记价格来自 REST。两边按结算时间对上，费率必须逐次相同。"""
+    """费率来自官方月度文件，结算用的标记价格来自 REST。两边按结算时间对上，费率必须逐次相同。
+
+    这个品种有过分红结算的，多一列 special：1 是分红，0 是普通资金费。没有这一列就是从来没有过。
+    """
     df = pl.concat(frames)
     time_ms = snap_funding_time(df["calc_time_ms"].to_numpy(), label)
     rate = to_fixed(df["rate"], RATE_EXP)
@@ -377,11 +394,22 @@ def build_funding(
     at = np.searchsorted(mark_time, time_ms)
     if (at == len(mark_time)).any() or (mark_time[at] != time_ms).any():
         raise DataError(f"{label}：有的结算没有标记价格，先跑 settle")
+    if "special" not in marks.columns:  # 以前取的，那时只有加密货币
+        marks = marks.with_columns(special=False)
+    has_special = marks["special"].any()  # 看整个品种，不看这一段：分几段转的，各段的列要一样
     marks = marks[at]
     if (to_fixed(marks["rate"], RATE_EXP) != rate).any():
         raise DataError(f"{label}：月度文件和接口给的费率不一样")
-    price = round_price(marks["mark"], price_exp)
-    return {"funding_time_ns": time_ms * 1_000_000, "rate": rate, "price": price}
+    special = marks["special"].cast(pl.Int64).to_numpy()
+    second = np.flatnonzero(time_ms % MINUTE_MS)
+    if (special[second] == special[second - 1]).any():
+        raise DataError(f"{label}：同一分钟结算了两次，又不是一次普通、一次分红")
+    out = {
+        "funding_time_ns": time_ms // MINUTE_MS * MINUTE_MS * 1_000_000,
+        "rate": rate,
+        "price": round_price(marks["mark"], price_exp),
+    }
+    return out | {"special": special} if has_special else out
 
 
 def convert(root: Path, symbol: str, first: str, last: str, price_exp: int) -> dict[str, int]:

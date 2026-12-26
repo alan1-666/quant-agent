@@ -142,12 +142,13 @@ def download(client: httpx.Client, root: Path, jobs: list[tuple[str, str, str]])
 
 
 def settle(client: httpx.Client, root: Path, symbol: str, spans: list[Span]) -> None:
-    """取结算用的价格。已经盖住所有结算的就跳过。"""
+    """取结算用的价格。已经盖住所有结算、也标了哪次是分红的，就跳过。"""
     path = root / "lake/binance_um/funding_mark" / f"{symbol}.parquet"
     if path.exists() and (root / "lake/binance_um/index_1h" / path.name).exists():
         times = pl.concat([load_months(root, "funding", symbol, s) for s in spans])["calc_time_ms"]
-        have, need = (bn.snap_funding_time(t.to_numpy(), symbol) for t in (pl.read_parquet(path)["calc_time_ms"], times))  # fmt: skip
-        if np.isin(need, have).all():
+        old = pl.read_parquet(path)
+        have, need = (bn.snap_funding_time(t.to_numpy(), symbol) for t in (old["calc_time_ms"], times))  # fmt: skip
+        if "special" in old.columns and np.isin(need, have).all():
             return
     bn.fetch_settle_spans(client, root, symbol, spans)
 
@@ -158,7 +159,7 @@ def settle(client: httpx.Client, root: Path, symbol: str, spans: list[Span]) -> 
 def convert(root: Path, symbol: str, spans: list[Span], price_exp: int, delisted_ms: int | None, listed_ms: int = 0) -> dict:  # fmt: skip
     """几段数据湖 → 一份列文件。delisted_ms 是下架时刻，从那一刻起的都不要：
     下架以后官方文件里还有成交量为 0 的平线，留着就等于让策略在一个不存在的市场里拿着仓位。
-    listed_ms 是上线时刻：上线那个月从这一刻算起，不从月初。"""
+    listed_ms 是上线时刻，之前的也不要：开放交易的前两三天，币安就已经有资金费的结算记录了。"""
     cut = delisted_ms or bn.month_end_ms("9998-12")
     if any(bn._month_ms(first) >= cut for first, _ in spans):
         raise bn.DataError(f"{symbol}：有一段整个在下架之后，名单不对")
@@ -178,7 +179,7 @@ def convert(root: Path, symbol: str, spans: list[Span], price_exp: int, delisted
         if t[0] != start or t[-1] != end - bn.MINUTE_MS:
             raise bn.DataError(f"{label} K 线：应该从 {start} 到 {end}，实际是 {t[0]} 到 {t[-1]}")
         f = load_months(root, "funding", symbol, (first, last))
-        f = f.filter(pl.col("calc_time_ms") <= cut)
+        f = f.filter(pl.col("calc_time_ms").is_between(listed_ms, cut))
         funding.append(bn.build_funding([f], marks, price_exp, f"{label} 资金费"))
         # 反过来也要对：接口有、文件里没有，等于少收了钱
         t = bn.snap_funding_time(marks["calc_time_ms"].to_numpy(), f"{label}（标记价格）")

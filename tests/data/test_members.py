@@ -28,7 +28,7 @@ class Binance:
 
     def __init__(self, cut=None):
         self.cut, self.calls, self.hole, self.limited, self.flaky = cut or {}, [], None, None, 0
-        self.born = 0  # 上线时刻，之前没有行情也没有结算
+        self.born = 0  # 上线时刻。之前没有行情，但是有资金费的结算记录，真的币安就是这样
         self.missing, self.no_marks_before, self.skip_funding = set(), 0, None
         self.broken = lambda url: None  # 返回一个响应或者抛异常，就代替正常的回答
 
@@ -72,7 +72,7 @@ class Binance:
         start, end = bn._month_ms(month), bn.month_end_ms(month)
         cut = self.cut.get(symbol, end)
         if "fundingRate" in name:
-            rows = [f"{t + 1},8,0.00010000" for t in range(start, end, HOURS) if t != self.skip_funding and t >= self.born]  # fmt: skip
+            rows = [f"{t + 1},8,0.00010000" for t in range(start, end, HOURS) if t != self.skip_funding]  # fmt: skip
         else:
             m = int(month[-2:])
             rows = [
@@ -221,6 +221,15 @@ def test_new_months_get_their_own_settle_prices(tmp_path):
     mb.run(net.client(), tmp_path, {"OMGUSDT": ["2021-02", "2021-03"]}, prune=False)
     funding = read_dataset(tmp_path / "col/binance_um/OMGUSDT/funding")
     assert len(funding["price"]) == (28 + 31) * 3
+
+
+def test_settle_prices_without_the_dividend_mark_are_fetched_again(tmp_path):
+    net, members = Binance(), {"OMGUSDT": ["2021-02"]}
+    mb.run(net.client(), tmp_path, members, prune=False)
+    path = tmp_path / "lake/binance_um/funding_mark/OMGUSDT.parquet"
+    bn.pl.read_parquet(path).drop("special").write_parquet(path)  # 12-26 以前取的就是这样
+    mb.run(net.client(), tmp_path, members, prune=False)
+    assert "special" in bn.pl.read_parquet(path).columns
 
 
 @pytest.mark.parametrize("lost", ["index_1h", "funding_mark"])

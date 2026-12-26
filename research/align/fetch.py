@@ -23,7 +23,15 @@ import polars as pl
 from research.align.compare import AlignError
 from research.align.load import day_range, instruments, recorded_from_path, rest_path
 from research.data import hyperliquid
-from research.data.binance import HOUR_MS, REST, DataError, _pages, build_bars, build_funding
+from research.data.binance import (
+    HOUR_MS,
+    REST,
+    DataError,
+    _pages,
+    build_bars,
+    build_funding,
+    settle_table,
+)
 from research.data.colfile import write_dataset
 
 COLUMNS = ("open", "high", "low", "close", "volume")
@@ -66,7 +74,7 @@ def _binance(client: httpx.Client, root: Path, info: dict, start_ns: int, end_ns
     rows = _pages(client, f"{REST}/fundingRate", {"symbol": symbol}, lambda r: r["fundingTime"], start, end)  # fmt: skip
     if not rows or not all(float(r["markPrice"] or 0) > 0 for r in rows):
         raise AlignError(f"{symbol}：这几天没有资金费记录，或者有的没给标记价格")
-    marks = pl.DataFrame({"calc_time_ms": [r["fundingTime"] for r in rows], "rate": [r["fundingRate"] for r in rows], "mark": [r["markPrice"] for r in rows]})  # fmt: skip
+    marks = settle_table(rows)
     return bars, build_funding([marks], marks, info["price_exp"], f"{symbol} 资金费"), {}
 
 

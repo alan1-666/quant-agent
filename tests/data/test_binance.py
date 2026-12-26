@@ -110,10 +110,15 @@ def test_minutes_must_be_contiguous():
 def test_funding_times_are_snapped_to_the_minute():
     got = bn.snap_funding_time(np.array([1790812800001, 1790841600005, 1790870399999]), "x")
     assert got.tolist() == [1790812800000, 1790841600000, 1790870400000]
-    with pytest.raises(bn.DataError, match="超过 1 秒"):
-        bn.snap_funding_time(np.array([1790812801001]), "x")
-    with pytest.raises(bn.DataError, match="重复或乱序"):
-        bn.snap_funding_time(np.array([1790812800001, 1790812800002]), "x")
+    # 除息那一刻：普通结算和分红结算差 9 毫秒，或者差 1 秒。第二次加 1 毫秒分开
+    for later in (1790812800009, 1790812801002):
+        got = bn.snap_funding_time(np.array([1790812800001, later, 1790816400001]), "x")
+        assert got.tolist() == [1790812800000, 1790812800001, 1790816400000]
+    with pytest.raises(bn.DataError, match="超过 5 秒"):
+        bn.snap_funding_time(np.array([1790812805001]), "x")
+    for bad in ([1, 2, 3], [2, 1], [1, 1]):  # 一分钟三次、倒着来、完全重复
+        with pytest.raises(bn.DataError, match="重复或乱序"):
+            bn.snap_funding_time(1790812800000 + np.array(bad), "x")
 
 
 def test_bars_with_impossible_prices_are_rejected():
@@ -248,6 +253,35 @@ def test_funding_must_match_the_settlement_prices(marks, why):
     df = pl.DataFrame(marks, schema=["calc_time_ms", "rate", "mark"], orient="row")
     with pytest.raises(bn.DataError, match=why):
         bn.build_funding([funding], df, 2, "x")
+
+
+def test_a_dividend_settlement_next_to_a_regular_one():
+    """数字是 SPYUSDT 2026-09-18 除息那次的，接口原样返回的。"""
+    rows = [
+        {"fundingTime": 1789686000001, "fundingRate": "0.00000000", "markPrice": "762.76232462", "rateType": "Regular"},
+        {"fundingTime": 1789689600001, "fundingRate": "0.00000000", "markPrice": "763.02477117", "rateType": "Regular"},
+        {"fundingTime": 1789689601002, "fundingRate": "-0.00252289", "markPrice": "763.01398045", "rateType": "Special"},
+    ]  # fmt: skip
+    file = pl.DataFrame({"calc_time_ms": [r["fundingTime"] for r in rows], "rate": [r["fundingRate"] for r in rows]})  # fmt: skip
+    got = bn.build_funding([file], bn.settle_table(rows), 2, "x")
+    hour = 1789686000000 * 1_000_000
+    assert got["funding_time_ns"].tolist() == [hour, hour + 3600 * 10**9, hour + 3600 * 10**9]
+    assert got["rate"].tolist() == [0, 0, -252289] and got["price"].tolist() == [
+        76276,
+        76302,
+        76301,
+    ]
+    assert got["special"].tolist() == [0, 0, 1]
+    # 这一段里没有分红，列也要在：分几段转的，拼起来各段的列得一样
+    assert bn.build_funding([file[:2]], bn.settle_table(rows), 2, "x")["special"].tolist() == [0, 0]
+    # 从来没有过分红的，不多这一列
+    assert "special" not in bn.build_funding([file[:2]], bn.settle_table(rows[:2]), 2, "x")
+
+    same = [r | {"rateType": "Regular"} for r in rows]
+    with pytest.raises(bn.DataError, match="同一分钟结算了两次"):
+        bn.build_funding([file], bn.settle_table(same), 2, "x")
+    with pytest.raises(bn.DataError, match="不认识的结算类型：Adjusted"):
+        bn.settle_table([rows[0] | {"rateType": "Adjusted"}])
 
 
 def test_settlements_without_a_mark_price_use_the_index():
