@@ -140,7 +140,10 @@ def installed(root: Path) -> set[str]:
 def test_deploy_without_parts_does_what_it_always_did(machine):
     r, log = machine("box")
     assert r.returncode == 0, r.stderr
-    assert "enable -q --now quant-hl-record.timer quant-hl-record-xyz.timer" in log
+    assert (
+        "enable -q --now quant-hl-record.timer quant-hl-record-xyz.timer quant-book-record.timer"
+        in log
+    )
     assert not re.search("enable.*chain-index", log)  # 单元拷过去，但等有了节点密钥再由人打开
     assert installed(machine.root) == {p.name for p in (REPO / "deploy").glob("quant-*")}
     app = machine.root / "opt/quant/app"

@@ -98,3 +98,12 @@ ssh <别名> 'systemctl enable --now quant-chain-index.timer'
 第一轮：143 个品种，新增 698,774 根，用了 39 分钟，占 11 MB，没有失败、没有洞。
 
 这次部署也是第一次用上收紧过的部署脚本：`/opt/quant` 改归 root，单元文件从只有 root 能写的 `/opt/quant-build` 里拿。原来那份录制用新代码离线检查过，没有洞；又在这台机器上连真接口试录了 BTC 和 ETH，正常。
+
+## 2026-12-26 加录两家股票合约的盘口
+
+| 单元 | 作用 |
+|---|---|
+| `quant-book-record.timer` | 每 10 分钟整触发一次 `quant-book-record.service`。漏了不补跑 |
+| `quant-book-record.service` | 存币安和 Hyperliquid 股票区全部合约的盘口，到 `/opt/quant/data/lake/books/`。有一家或有品种没取到，退出码 3 |
+
+同样只读公开接口，以 `quant` 身份运行，只能写 `/opt/quant/data`。讲解见 `book-record.md`。

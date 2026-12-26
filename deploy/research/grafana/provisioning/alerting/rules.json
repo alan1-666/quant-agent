@@ -163,7 +163,7 @@
                 "format": "table",
                 "rawQuery": true,
                 "editorMode": "code",
-                "rawSql": "select name, (not ok or at < now() - interval '1 hour')::int as value from ops_check where name in ('hl-record', 'hl-record-xyz', 'chain-index')"
+                "rawSql": "select name, (not ok or at < now() - interval '1 hour')::int as value from ops_check where name in ('hl-record', 'hl-record-xyz', 'book-record', 'chain-index')"
               }
             },
             {

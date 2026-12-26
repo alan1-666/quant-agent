@@ -22,9 +22,13 @@ def conn(database_url):
         yield c
 
 
-def lake(tmp_path, record_age_h=1.0, index_age_h=1.0, bars_age_h=1.0, chunks=3, now=None):
+def lake(tmp_path, record_age_h=1.0, index_age_h=1.0, bars_age_h=1.0, chunks=3, now=None, book_age_h=0.1):  # fmt: skip
     now = now or time.time()
-    for d, age_h in (("hyperliquid", record_age_h), ("hyperliquid_xyz", 1.0)):
+    for d, age_h in (
+        ("hyperliquid", record_age_h),
+        ("hyperliquid_xyz", 1.0),
+        ("books", book_age_h),
+    ):
         (tmp_path / "lake" / d).mkdir(parents=True)
         (tmp_path / "lake" / d / "state.json").write_text(
             json.dumps({"run_ms": (now - age_h * 3600) * 1000})
@@ -64,7 +68,7 @@ def table(conn) -> dict[str, tuple[bool, str]]:
 
 def test_a_healthy_data_machine(conn, tmp_path):
     ops.check(conn, "data", lake(tmp_path), FakeCtl())
-    names = ("hl-record", "hl-record-xyz", "chain-index", "units-data")
+    names = ("hl-record", "hl-record-xyz", "book-record", "chain-index", "units-data")
     assert table(conn) == {n: (True, "正常") for n in names}
 
 
@@ -81,6 +85,12 @@ def test_each_recorder_reports_its_own_failure(conn, tmp_path):
     t = table(conn)
     assert t["hl-record-xyz"] == (False, "上一轮录制有洞或有品种失败，看 journalctl -u quant-hl-record-xyz")  # fmt: skip
     assert t["hl-record"][0] and t["units-data"][0]
+
+
+def test_books_are_stale_after_an_hour_not_a_day(conn, tmp_path):
+    ops.check(conn, "data", lake(tmp_path, record_age_h=2, book_age_h=2), FakeCtl())
+    t = table(conn)
+    assert t["book-record"] == (False, "上次录制是 2 小时前") and t["hl-record"][0]
 
 
 def test_record_and_index_gaps_are_seen(conn, tmp_path):

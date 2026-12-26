@@ -255,23 +255,24 @@ def test_check_alerts(conn):
             (name, ok, timedelta(minutes=age_min)),
         )
 
-    names = ["hl-record", "hl-record-xyz", "chain-index", "evolve", "units-data", "units-agent"]
+    names = ["hl-record", "hl-record-xyz", "book-record", "chain-index", "evolve", "units-data", "units-agent"]  # fmt: skip
     for n in names:
         put(n)
     rules = ("data-gap", "evolve-stopped", "unit-failed")
     assert [firing(conn, r) for r in rules] == [set(), set(), set()]
     assert {r[1] for r in run(conn, "自检")} == {"正常"}
     put("hl-record-xyz", ok=False)
+    put("book-record", ok=False)
     put("chain-index", ok=False)
     put("evolve", age_min=61)  # 检查自己停了
     put("units-agent", ok=False)
     assert [firing(conn, r) for r in rules] == [
-        {"hl-record-xyz", "chain-index"},
+        {"hl-record-xyz", "book-record", "chain-index"},
         {"evolve"},
         {"units-agent"},
     ]
     assert {r[0]: r[1] for r in run(conn, "自检")} == {
-        "hl-record": "正常", "hl-record-xyz": "有问题", "chain-index": "有问题", "evolve": "检查自己停了", "units-data": "正常", "units-agent": "有问题",
+        "hl-record": "正常", "hl-record-xyz": "有问题", "book-record": "有问题", "chain-index": "有问题", "evolve": "检查自己停了", "units-data": "正常", "units-agent": "有问题",
     }  # fmt: skip
 
 

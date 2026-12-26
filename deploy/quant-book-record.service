@@ -1,0 +1,15 @@
+[Unit]
+Description=录币安和 Hyperliquid 股票合约的盘口快照（有品种没取到则退出码 3）
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=quant
+WorkingDirectory=/opt/quant/app
+ExecStart=/opt/quant/venv/bin/python -m research.data.books --root /opt/quant/data
+TimeoutStartSec=9min
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/opt/quant/data

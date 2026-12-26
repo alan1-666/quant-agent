@@ -22,8 +22,12 @@ from research.data.hyperliquid import STALE_RUN_MS
 from research.registry import store
 
 RESEARCH = Path(__file__).resolve().parents[1]
-# 录制单元 quant-<名>，各写到 lake 下哪个目录
-RECORDS = {"hl-record": "hyperliquid", "hl-record-xyz": "hyperliquid_xyz"}
+# 录制单元 quant-<名>：写到 lake 下哪个目录，多久没跑算停了
+RECORDS = {
+    "hl-record": ("hyperliquid", STALE_RUN_MS),
+    "hl-record-xyz": ("hyperliquid_xyz", STALE_RUN_MS),
+    "book-record": ("books", 3_600_000),  # 每 10 分钟一轮
+}
 STALE_INDEX_S = 26 * 3600  # 定时器每 12 小时一次
 STALE_EVOLVE_S = 2 * 3600  # 循环每轮都要调模型，这么久没有一笔就是卡住了
 STALE_HEARTBEAT_S = 20 * 60  # 平时 10 秒一次。启动时先给种子打分，那一步最多 16 分钟，期间不报
@@ -48,13 +52,14 @@ def failed_units(ctl: Systemctl) -> list[str]:
 
 
 def check_record(root: Path, now_s: float, failed: list[str], name: str) -> list[str]:
-    """Hyperliquid 录制。缺口和单个品种失败由录制服务自己查，查到会以失败结束，这里不重读一遍数据。"""
-    path = root / "lake" / RECORDS[name] / "state.json"
+    """行情和盘口录制。缺口和单个品种失败由录制服务自己查，查到会以失败结束，这里不重读一遍数据。"""
+    folder, stale_ms = RECORDS[name]
+    path = root / "lake" / folder / "state.json"
     if not path.exists():
         return ["还没有录制过"]
     problems = []
     age_ms = now_s * 1000 - json.loads(path.read_text())["run_ms"]
-    if age_ms > STALE_RUN_MS:
+    if age_ms > stale_ms:
         problems.append(f"上次录制是 {age_ms / 3_600_000:.0f} 小时前")
     if f"quant-{name}.service" in failed:
         problems.append(f"上一轮录制有洞或有品种失败，看 journalctl -u quant-{name}")

@@ -61,13 +61,13 @@ class RateLimited(Exception):
 # ---- 下载 ----
 
 
-def fetch(client: httpx.Client, url: str, params: dict | None = None, method: str = "GET", tries: int = 5) -> httpx.Response:  # fmt: skip
+def fetch(client: httpx.Client, url: str, params: dict | None = None, method: str = "GET", tries: int = 5, json: dict | None = None) -> httpx.Response:  # fmt: skip
     """断线和 5xx 隔一会儿重试；429 和 418 立刻抛 RateLimited，不重试。别的状态码交给调用方判断。"""
     for attempt in range(tries):
         if attempt:
             time.sleep(2**attempt)
         try:
-            r = client.request(method, url, params=params)
+            r = client.request(method, url, params=params, json=json)
         except httpx.TransportError:
             if attempt == tries - 1:
                 raise
@@ -76,7 +76,7 @@ def fetch(client: httpx.Client, url: str, params: dict | None = None, method: st
             wait = r.headers.get("Retry-After")
             when = f"{wait} 秒后再来" if wait else "没说要等多久，至少等 5 分钟再来"
             what = "IP 被封了" if r.status_code == 418 else "请求太频繁"
-            raise RateLimited(f"币安返回 {r.status_code}（{what}），{when}。已经下好的不会丢，到时候重跑同一条命令")  # fmt: skip
+            raise RateLimited(f"{r.url.host} 返回 {r.status_code}（{what}），{when}。已经下好的不会丢，到时候重跑同一条命令")  # fmt: skip
         if r.status_code < 500:
             break
     return r

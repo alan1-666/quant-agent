@@ -1,0 +1,10 @@
+[Unit]
+Description=每 10 分钟录一次两家股票合约的盘口（漏了的补不回来，所以不补跑）
+
+[Timer]
+OnCalendar=*:00/10
+# 默认会晚到一分钟以内。纸面记账的进出场都在整点，要卡准
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target
