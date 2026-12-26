@@ -390,6 +390,25 @@ def test_a_coin_that_only_joins_in_the_lockbox_looks_like_it_does_not_exist(cfg)
     assert [i["id"] for i in seen[0]] == [1]  # 拿 9 去试，报错和拿 999 去试一样
 
 
+def test_stock_contracts_look_like_they_do_not_exist(cfg):
+    """上线早的几只在锁箱之前有行情。它们露出来，编号中间就空着锁箱期才入选的那几个。"""
+    coins(cfg, {"BTCUSDT": (1, T0, LOCKBOX_NS), "SPYUSDT": (70, T0, LOCKBOX_NS)})
+    cfg.pool = frozenset({"BTCUSDT"})
+    seen = []
+
+    class Spy(FakeRunner):
+        def __call__(self, cfg, wasm, params, out):
+            seen.append([i["id"] for i in json.loads(cfg.refdata.read_text())["instruments"]])
+            return super().__call__(cfg, wasm, params, out)
+
+    cfg.run_backtest = Spy()
+    s = Session(cfg)
+    assert "SPY" not in json.dumps(s.ok("list_datasets"))
+    for source in ("fn a() {}", ROLLING):
+        s.ok("start_backtest", candidate_id=s.ok("submit_candidate", source=source)["id"], **RANGE)
+    assert seen == [[1], [1]]
+
+
 ROLLING = "fn rolling_members(&self) -> bool {\n    true\n}"
 
 
@@ -422,8 +441,9 @@ def test_pool_coins_only_exist_for_rolling_strategies(cfg, source, sees):
 
 
 def test_sixty_coins_fit_in_one_answer(cfg):
-    names = json.loads((REPO / "config/instruments.json").read_text())["binance_um"]
-    coins(cfg, {s: (i, T0, LOCKBOX_NS) for s, i in names.items()})
+    ids = json.loads((REPO / "config/instruments.json").read_text())["binance_um"]
+    names = json.loads((REPO / "config/universe.json").read_text())["members"]
+    coins(cfg, {s: (ids[s], T0, LOCKBOX_NS) for s in names})
     cfg.run_backtest = FakeRunner(result={
         **RESULT, "rolling": {"close_outs": 31}, "missing_minutes": dict.fromkeys(names, 1234),
         "months": [{"period": "2025-01", "return": 0.123456789012345}] * 77,

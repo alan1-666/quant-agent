@@ -3,6 +3,7 @@
     python -m research.data.binance universe --dry-run    # 要下几个文件、一共多大，不下载
     python -m research.data.binance universe [--prune]    # 下载、取结算价格、转换、写 refdata.json
     python -m research.data.binance universe --symbol LUNAUSDT
+    python -m research.data.binance stocks --to 2026-11  # 登记过编号的股票合约，从上线到那个月，做法一样
 
 一个币可以进出名单几次，几段写进同一个列文件：段内一分钟都不能缺，段和段之间断开，
 回测看到断开一天以上就当它下线。名单期内下架的，数据截到下架那一刻。
@@ -14,6 +15,7 @@ import json
 import shutil
 import sys
 from concurrent.futures import FIRST_EXCEPTION, ThreadPoolExecutor, wait
+from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
 
@@ -23,6 +25,7 @@ import polars as pl
 
 from research.data import binance as bn
 from research.data.colfile import write_dataset
+from research.stocks import identity
 
 REPO = Path(__file__).resolve().parents[2]
 Span = tuple[str, str]  # （起始月份，结束月份），含两头
@@ -152,9 +155,10 @@ def settle(client: httpx.Client, root: Path, symbol: str, spans: list[Span]) -> 
 # ---- 转换 ----
 
 
-def convert(root: Path, symbol: str, spans: list[Span], price_exp: int, delisted_ms: int | None) -> dict:  # fmt: skip
+def convert(root: Path, symbol: str, spans: list[Span], price_exp: int, delisted_ms: int | None, listed_ms: int = 0) -> dict:  # fmt: skip
     """几段数据湖 → 一份列文件。delisted_ms 是下架时刻，从那一刻起的都不要：
-    下架以后官方文件里还有成交量为 0 的平线，留着就等于让策略在一个不存在的市场里拿着仓位。"""
+    下架以后官方文件里还有成交量为 0 的平线，留着就等于让策略在一个不存在的市场里拿着仓位。
+    listed_ms 是上线时刻：上线那个月从这一刻算起，不从月初。"""
     cut = delisted_ms or bn.month_end_ms("9998-12")
     if any(bn._month_ms(first) >= cut for first, _ in spans):
         raise bn.DataError(f"{symbol}：有一段整个在下架之后，名单不对")
@@ -166,7 +170,7 @@ def convert(root: Path, symbol: str, spans: list[Span], price_exp: int, delisted
     bars, funding = [], []
     for first, last in spans:
         label = f"{symbol} {first} 到 {last}"
-        start, end = bn._month_ms(first), min(bn.month_end_ms(last), cut)
+        start, end = max(bn._month_ms(first), listed_ms), min(bn.month_end_ms(last), cut)
         k = load_months(root, "klines_1m", symbol, (first, last))
         k = k.filter(pl.col("open_time_ms") < cut)
         bars.append(bn.build_bars([k], price_exp, f"{label} K 线"))
@@ -199,20 +203,35 @@ def quietest_month(root: Path, symbol: str, member_months: list[str], lockbox: s
     return min(out)
 
 
-def main(root: Path, only: list[str] | None = None, *, dry_run: bool = False, prune: bool = False) -> None:  # fmt: skip
-    members = json.loads((REPO / "config/universe.json").read_text())["members"]
-    members = {s: m for s, m in members.items() if s not in bn.COMPLETE}
-    if only:
-        if unknown := set(only) - members.keys():
-            sys.exit(f"名单里没有 {'、'.join(sorted(unknown))}")
-        members = {s: members[s] for s in only}
+def stock_months(client: httpx.Client, last: str) -> dict[str, list[str]]:
+    """登记过编号的股票合约，各自从上线那个月到 last。"""
+    info = bn.rest(client, f"{bn.REST}/exchangeInfo", {}).raise_for_status().json()
+    listed = {s["symbol"]: s.get("onboardDate") for s in info["symbols"]}
+    ids = json.loads((REPO / "config/instruments.json").read_text())["binance_um"]
+    stocks = [s for s in ids if ("binance_um", s) in identity.load()]
+    if gone := [s for s in stocks if not listed.get(s)]:
+        raise bn.DataError(f"exchangeInfo 里没有 {'、'.join(gone)}，可能下架了")
+    return {s: bn.months(f"{datetime.fromtimestamp(listed[s] / 1000, UTC):%Y-%m}", last) for s in stocks}  # fmt: skip
+
+
+def main(root: Path, only: list[str] | None = None, *, dry_run: bool = False, prune: bool = False, stocks_to: str | None = None) -> None:  # fmt: skip
+    """stocks_to 不为空就处理股票合约，取到那个月；否则处理名单里的币。"""
     try:
         with httpx.Client(timeout=120, follow_redirects=True) as client:
+            if stocks_to:
+                members = stock_months(client, stocks_to)
+            else:
+                members = json.loads((REPO / "config/universe.json").read_text())["members"]
+                members = {s: m for s, m in members.items() if s not in bn.COMPLETE}
+            if only:
+                if unknown := set(only) - members.keys():
+                    sys.exit(f"名单里没有 {'、'.join(sorted(unknown))}")
+                members = {s: members[s] for s in only}
             if dry_run:
                 list_files(client, root, members)
             else:
                 run(client, root, members, prune)
-    except bn.RateLimited as e:
+    except (bn.RateLimited, bn.DataError) as e:
         sys.exit(str(e))
 
 
@@ -231,12 +250,14 @@ def run(client: httpx.Client, root: Path, members: dict[str, list[str]], prune: 
             if symbol not in ids:
                 raise bn.DataError(f"config/instruments.json 里没有给 {symbol} 分配编号")
             entry = bn.refdata_from_exchange_info(info, {symbol: ids[symbol]}, "0.0002", "0.0005", "0")["instruments"][0]  # fmt: skip
-            cut = next(s for s in info["symbols"] if s["symbol"] == symbol).get("deliveryDate")
+            rule = next(s for s in info["symbols"] if s["symbol"] == symbol)
+            cut, stock = rule.get("deliveryDate"), "figi" in entry
             spans = segments(span)
             download(client, root, wanted(root, {symbol: span}))
             settle(client, root, symbol, spans)
-            done = convert(root, symbol, spans, entry["price_exp"], cut)
-            entry["members"] = member_ns(spans, latest, cut or NEVER_MS)
+            done = convert(root, symbol, spans, entry["price_exp"], cut, rule["onboardDate"] if stock else 0)  # fmt: skip
+            if not stock:  # 股票合约不按名单进出，一直都能交易
+                entry["members"] = member_ns(spans, latest, cut or NEVER_MS)
             entry["slippage"] = slippage_for(quietest_month(root, symbol, span, lockbox, cut))
         except (bn.DataError, httpx.HTTPError, pl.exceptions.PolarsError) as e:
             # 一直连不上、4xx、内容解析不了，都只算这一个币的。限频不在里面，它要整个停下

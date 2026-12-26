@@ -487,10 +487,16 @@ def main(argv: list[str] | None = None) -> None:
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     p.add_argument("--root", type=Path, default=Path("data"))
     sub = p.add_subparsers(dest="cmd", required=True)
-    u = sub.add_parser("universe", help="名单里除 BTC、ETH 以外的币，只取它们在名单里的月份")
-    u.add_argument("--dry-run", action="store_true", help="只列出要下多少，不下载")
-    u.add_argument("--prune", action="store_true", help="一个币转换完就删掉它的原始压缩包")
-    u.add_argument("--symbol", action="append", help="只处理这个币，可以写几次")
+    for name, what in (
+        ("universe", "名单里除 BTC、ETH 以外的币，只取它们在名单里的月份"),
+        ("stocks", "登记过编号的股票合约，从上线那个月取到 --to"),
+    ):
+        u = sub.add_parser(name, help=what)
+        u.add_argument("--dry-run", action="store_true", help="只列出要下多少，不下载")
+        u.add_argument("--prune", action="store_true", help="一个品种转换完就删掉它的原始压缩包")
+        u.add_argument("--symbol", action="append", help="只处理这个品种，可以写几次")
+        u.set_defaults(last=None)
+    sub.choices["stocks"].add_argument("--to", dest="last", required=True, help="如 2026-11")
     for name in ("download", "settle", "convert"):
         s = sub.add_parser(name)
         s.add_argument("--symbol", required=True)
@@ -507,10 +513,10 @@ def main(argv: list[str] | None = None) -> None:
     r.add_argument("--slippage", default="0.0002")
     a = p.parse_args(argv)
 
-    if a.cmd == "universe":
+    if a.cmd in ("universe", "stocks"):
         from research.data import members  # 它反过来要用本文件的函数
 
-        members.main(a.root, a.symbol, dry_run=a.dry_run, prune=a.prune)
+        members.main(a.root, a.symbol, dry_run=a.dry_run, prune=a.prune, stocks_to=a.last)
     elif a.cmd == "download":
         with httpx.Client(timeout=120, follow_redirects=True) as client:
             for month in months(a.first, a.last):

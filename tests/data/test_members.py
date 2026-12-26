@@ -16,6 +16,7 @@ import pytest
 from research.data import binance as bn
 from research.data import members as mb
 from research.data.colfile import read_dataset
+from research.stocks import identity
 
 REPO = Path(__file__).parents[2]
 CUT = int(datetime(2022, 5, 12, 15, 30, tzinfo=UTC).timestamp() * 1000)
@@ -27,6 +28,7 @@ class Binance:
 
     def __init__(self, cut=None):
         self.cut, self.calls, self.hole, self.limited, self.flaky = cut or {}, [], None, None, 0
+        self.born = 0  # 上线时刻，之前没有行情也没有结算
         self.missing, self.no_marks_before, self.skip_funding = set(), 0, None
         self.broken = lambda url: None  # 返回一个响应或者抛异常，就代替正常的回答
 
@@ -70,12 +72,12 @@ class Binance:
         start, end = bn._month_ms(month), bn.month_end_ms(month)
         cut = self.cut.get(symbol, end)
         if "fundingRate" in name:
-            rows = [f"{t + 1},8,0.00010000" for t in range(start, end, HOURS) if t != self.skip_funding]  # fmt: skip
+            rows = [f"{t + 1},8,0.00010000" for t in range(start, end, HOURS) if t != self.skip_funding and t >= self.born]  # fmt: skip
         else:
             m = int(month[-2:])
             rows = [
                 f"{t},{m}.5,{m}.9,{m}.1,{m}.5,{int(t < cut)},0,{100 if t < cut else 0},1,0,0,0"
-                for t in range(start, end, bn.MINUTE_MS) if t != self.hole
+                for t in range(max(start, self.born), end, bn.MINUTE_MS) if t != self.hole
             ]  # fmt: skip
         out = io.BytesIO()
         with zipfile.ZipFile(out, "w", zipfile.ZIP_STORED) as z:
@@ -119,17 +121,21 @@ def test_every_member_has_an_id_and_ids_give_nothing_away():
     ids = json.loads((REPO / "config/instruments.json").read_text())
     members = json.loads((REPO / "config/universe.json").read_text())["members"]
     um = ids["binance_um"]
-    assert um.keys() == members.keys()
+    stocks = [s for s in um if ("binance_um", s) in identity.load()]
+    assert um.keys() == members.keys() | set(stocks) and len(stocks) == 12
     every = [i for venue, v in ids.items() if venue != "comment" for i in v.values()]
     assert sorted(every) == list(range(1, len(every) + 1))  # 不重复，也没有空当
     # 编号按第一次入选的先后来，锁箱期才入选的排在最后：看得见的编号里没有缺口
-    alts = sorted((s for s in um if s not in bn.COMPLETE), key=um.get)
+    alts = sorted((s for s in members if s not in bn.COMPLETE), key=um.get)
     assert [members[s][0] for s in alts] == sorted(members[s][0] for s in alts)
+    # 股票合约接在后面。它们整个不给 agent 看，所以不会露出前面的空当
+    assert min(um[s] for s in stocks) > max(um[s] for s in members)
 
 
 def test_every_member_gets_refdata_including_the_vanished_ones():
     info = json.loads((REPO / "tests/data/exchange_info.json").read_text())
     ids = json.loads((REPO / "config/instruments.json").read_text())["binance_um"]
+    ids = {s: i for s, i in ids.items() if ("binance_um", s) not in identity.load()}
     gone = json.loads((REPO / "research/data/delisted.json").read_text())["symbols"]
     listed = {s["symbol"] for s in info["symbols"]}
     assert {s["symbol"] for s in gone} == ids.keys() - listed
@@ -310,6 +316,52 @@ def test_slippage_does_not_count_the_minutes_after_delisting(tmp_path):
     mb.download(net.client(), tmp_path, mb.wanted(tmp_path, {"OMGUSDT": ["2021-02"]}))
     got = mb.quietest_month(tmp_path, "OMGUSDT", ["2021-02"], "2026-06", cut)
     assert got == 144_000  # 不截的话摊到 28 天，只剩一成
+
+
+# ---- 股票合约
+
+
+def stock_market(monkeypatch):
+    """只登记了 EWT 一只，2026-06-01 13:50 上线。"""
+    net = Binance()
+    net.born = int(datetime(2026, 6, 1, 13, 50, tzinfo=UTC).timestamp() * 1000)
+    info = json.loads((REPO / "tests/data/exchange_info.json").read_text())
+    info["symbols"].append(info["symbols"][0] | {
+        "symbol": "EWTUSDT", "underlyingType": "EQUITY", "onboardDate": net.born, "pricePrecision": 5, "quantityPrecision": 2,
+        "filters": [{"filterType": "PRICE_FILTER", "tickSize": "0.01"}, {"filterType": "LOT_SIZE", "stepSize": "0.01"},
+                    {"filterType": "MIN_NOTIONAL", "notional": "5"}],
+    })  # fmt: skip
+    net.broken = lambda url: (
+        httpx.Response(200, json=info) if url.endswith("exchangeInfo") else None
+    )
+    only = {k: v for k, v in identity.load().items() if k == ("binance_um", "EWTUSDT")}
+    monkeypatch.setattr(identity, "load", lambda: only)
+    real = httpx.Client
+    monkeypatch.setattr(httpx, "Client", lambda **kw: real(transport=httpx.MockTransport(net)))
+    return net, info
+
+
+def test_a_stock_contract_starts_the_minute_it_was_listed(tmp_path, monkeypatch):
+    net, _ = stock_market(monkeypatch)
+    bn.main(["--root", str(tmp_path), "stocks", "--to", "2026-07"])
+    bars = read_dataset(tmp_path / "col/binance_um/EWTUSDT/bars")["open_time_ns"] // 1_000_000
+    assert (bars[0], bars[-1]) == (net.born, bn.month_end_ms("2026-07") - 60_000)
+    funding = read_dataset(tmp_path / "col/binance_um/EWTUSDT/funding")["funding_time_ns"]
+    assert funding[0] // 1_000_000 == bn._month_ms("2026-06") + 2 * HOURS  # 上线那天 16 点
+    assert len(funding) == 61 * 3 - 2
+    (entry,) = json.loads((tmp_path / "refdata.json").read_text())["instruments"]
+    assert (entry["id"], entry["market"], entry["slippage"]) == (72, "EQUITY", "0.002")
+    assert "members" not in entry  # 写了的话，交易进程会当它是会进出名单的币
+
+
+def test_a_stock_contract_whose_first_minutes_are_missing_is_left_out(tmp_path, monkeypatch):
+    net, info = stock_market(monkeypatch)
+    info["symbols"][-1]["onboardDate"] -= 60_000  # 交易所说早一分钟就上线了
+    with pytest.raises(SystemExit, match="EWTUSDT.*K 线：应该从"):
+        bn.main(["--root", str(tmp_path), "stocks", "--to", "2026-06"])
+    del info["symbols"][-1]
+    with pytest.raises(SystemExit, match="exchangeInfo 里没有 EWTUSDT"):
+        bn.main(["--root", str(tmp_path), "stocks", "--to", "2026-06"])
 
 
 # ---- 只看不下、限频、重试

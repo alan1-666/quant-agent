@@ -28,9 +28,11 @@ from research.data.binance import COMPLETE
 from research.gates import params as source_params
 from research.registry import build as builder
 from research.registry import store
+from research.stocks import identity
 
 REPO = Path(__file__).resolve().parents[2]
 DAY_NS = 86_400_000_000_000
+STOCKS = frozenset(identity.load())  # （场所，品种）
 PAGE_MAX_LINES = 500
 PAGE_MAX_BYTES = 16 * 1024  # 单次返回控制在 20 KB 以内，留出字段名的余量
 RATIONALE_MAX = 4000
@@ -207,9 +209,12 @@ def _edge_ns(file: Path) -> tuple[int, int]:
 
 
 def _edges_if_visible(cfg: Config, venue: str, symbol: str) -> tuple[int, int] | None:
-    """这个品种第一根和最后一根 K 线的时间。没有行情，或者整段都在锁箱里，返回 None。"""
+    """这个品种第一根和最后一根 K 线的时间。没有行情，或者整段都在锁箱里，返回 None。
+
+    股票合约也返回 None：行情几乎全在锁箱里，只露出上线早的几只，从编号的空当就能数出锁箱期新进了几个币。
+    """
     bars = cfg.data_dir / venue / symbol / "bars/open_time_ns.bin"
-    if not bars.exists():
+    if (venue, symbol) in STOCKS or not bars.exists():
         return None
     first, last = _edge_ns(bars)
     return (first, last) if _ns_date(first) < cfg.lockbox_start else None
