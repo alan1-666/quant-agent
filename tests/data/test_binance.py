@@ -338,6 +338,18 @@ def test_refdata_rejects_unknown_symbols_and_unrepresentable_precision():
         bn.refdata_from_exchange_info(info, {"BTCUSDT": 1}, "0", "0", "0")
 
 
+def test_refdata_says_which_stock_a_contract_is():
+    info = json.loads(json.dumps(INFO))
+    contract = info["symbols"][0] | {"symbol": "JDUSDT", "underlyingType": "HK_EQUITY"}
+    info["symbols"].append(contract)
+    crypto, jd = bn.refdata_from_exchange_info(info, {"BTCUSDT": 1, "JDUSDT": 2}, "0", "0", "0")["instruments"]  # fmt: skip
+    assert "figi" not in crypto
+    assert (jd["figi"], jd["units"], jd["market"]) == ("BBG006GX54X6", "1", "HK_EQUITY")
+    contract["symbol"] = "NEWUSDT"  # 刚上架，对照表里还没有
+    with pytest.raises(bn.DataError, match="stocks.csv 里没有"):
+        bn.refdata_from_exchange_info(info, {"NEWUSDT": 3}, "0", "0", "0")
+
+
 def test_saving_one_venue_keeps_the_others(tmp_path):
     a = {"id": 1, "venue": "binance_um", "symbol": "BTCUSDT"}
     b = {"id": 3, "venue": "uniswap_v3_arb", "symbol": "WETHUSDC_500"}

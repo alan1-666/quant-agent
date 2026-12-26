@@ -423,7 +423,13 @@ def _decimals(text: str) -> int:
 def refdata_from_exchange_info(
     info: dict, ids: dict[str, int], maker_fee: str, taker_fee: str, slippage: str
 ) -> dict:
-    """从 /fapi/v1/exchangeInfo 的返回生成 refdata.json 的内容。数值全部以十进制字符串原样传递。"""
+    """从 /fapi/v1/exchangeInfo 的返回生成 refdata.json 的内容。数值全部以十进制字符串原样传递。
+
+    股票合约多三个字段，来自 config/stocks.csv：标的编号、一张几股、正股在哪个市场。
+    """
+    from research.stocks import identity  # 它反过来要用本文件的函数
+
+    stocks = identity.load()
     by_symbol = {s["symbol"]: s for s in info["symbols"]}
     out = []
     for symbol, instrument_id in sorted(ids.items(), key=lambda kv: kv[1]):
@@ -439,10 +445,18 @@ def refdata_from_exchange_info(
             raise DataError(f"{symbol}：tick {tick} 或 lot {lot} 的小数位超过了声明的精度")
         if price_exp + qty_exp > 8:
             raise DataError(f"{symbol}：价格和数量的小数位加起来超过 8，名义价值没法精确表示")
+        extra = {}
+        if s.get("underlyingType", "").endswith("EQUITY"):
+            stock = stocks.get(("binance_um", symbol))
+            if stock is None:
+                raise DataError(
+                    f"{symbol} 是股票合约，config/stocks.csv 里没有它。先跑 python -m research.stocks.identity"
+                )
+            extra = {"figi": stock.figi, "units": stock.units, "market": stock.market}
         out.append({
             "id": instrument_id, "venue": "binance_um", "kind": "perp", "symbol": symbol, "price_exp": price_exp, "qty_exp": qty_exp,
             "tick": tick, "lot": lot, "min_notional": filters["MIN_NOTIONAL"]["notional"],
-            "maker_fee": maker_fee, "taker_fee": taker_fee, "slippage": slippage,
+            "maker_fee": maker_fee, "taker_fee": taker_fee, "slippage": slippage, **extra,
         })  # fmt: skip
     return {"instruments": out}
 
