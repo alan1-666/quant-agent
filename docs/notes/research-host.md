@@ -106,4 +106,6 @@ ssh <别名> 'systemctl enable --now quant-chain-index.timer'
 | `quant-book-record.timer` | 每 10 分钟整触发一次 `quant-book-record.service`。漏了不补跑 |
 | `quant-book-record.service` | 存币安和 Hyperliquid 股票区全部合约的盘口，到 `/opt/quant/data/lake/books/`。有一家或有品种没取到，退出码 3 |
 
+头三轮（03:10 到 03:30 UTC）每轮 147 加 273 个，一个不少。原来两份录制用这一版代码检查过，都没有洞。
+
 同样只读公开接口，以 `quant` 身份运行，只能写 `/opt/quant/data`。讲解见 `book-record.md`。
