@@ -46,7 +46,8 @@ python -m research.data.binance convert  --symbol BTCUSDT --from 2026-09 --to 20
 | 下载的文件和官方校验值一致 | 报错，文件不落盘 |
 | K 线一分钟一根：没有洞、没有重复、没有乱序、都在整分钟上 | 报错，指出第一处和总共几处 |
 | 每根 K 线的最高价不低于开收盘价、最低价不高于开收盘价、价格大于 0 | 报错 |
-| 资金费的结算时间离整分钟不超过 1 秒 | 报错 |
+| 资金费的结算时间离整分钟不超过 5 秒 | 报错 |
+| 同一分钟结算两次的，正好是一次普通、一次分红（只有股票合约有） | 报错 |
 | 数据湖和列文件逐行对得上 | 测试里验证：列文件的整数除以 10^精度，等于湖里的浮点列，一位不差 |
 
 有洞时**不自动补**。补不补、怎么补是研究上的决定，不能让下载脚本悄悄替人做了。
@@ -131,3 +132,33 @@ BTCUSDT 和 ETHUSDT 的分钟线和资金费从 2020-01-01 开始，四年里一
 2. **用今天的成交额往回选。** 2023 年没人知道 PEPE 后来会火。一个币只有在入选之后的月份才有数据，策略看不到之前的行情。
 
 代价是每次入选都要重新预热，回看 28 天的策略，入选后第一个月不能交易它。
+
+## 股票合约（12-26）
+
+`config/instruments.json` 里登记了编号的股票合约，一条命令下载、取结算价格、转换。每只从上线那一刻开始：
+
+```
+python -m research.data.binance --root data stocks --to 2026-11 --dry-run   # 先看清单和大小
+python -m research.data.binance --root data stocks --to 2026-11
+```
+
+要在能访问币安接口的机器上跑。现在是在研究机上跑，再拷回本机：
+
+```
+rsync -rtz vps:/opt/quant/data/col/binance_um/ data/col/binance_um/
+ssh vps cat /opt/quant/data/refdata.json > data/refdata-vps.json
+python - <<'E'
+import json
+from pathlib import Path
+from research.data import binance as bn
+root = Path("data")
+new = json.loads((root / "refdata-vps.json").read_text())["instruments"]
+bn.save_refdata(root, [*bn.kept_refdata(root, lambda s: s not in {i["symbol"] for i in new}), *new])
+E
+```
+
+每月初补上个月的：把 `--to` 改成新的月份，两边各跑一遍上面的命令，下过的不再下。
+
+- **资金费多一列 `special`**：1 是分红那次结算，0 是普通资金费。没有分红结算过的品种没有这一列，加密货币的列文件一个字节都没变。
+- **不写 `members`**：那是给会进出名单的币用的。
+- **结果和核对见 `stocks.md`。**
